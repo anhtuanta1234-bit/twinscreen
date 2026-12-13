@@ -6,8 +6,12 @@
 
 pub mod jitter;
 pub mod rate;
+pub mod sim;
 pub mod state;
+pub mod tcp;
+pub mod udp;
 
 pub use jitter::{FrameSlot, JitterBuffer};
 pub use rate::{BitrateConfig, NetSample, RateController};
+pub use sim::{SimConfig, SimLink, SimPacket};
 pub use state::{ConnEvent, ConnState, ErrorCode, StateAction, Transition};
