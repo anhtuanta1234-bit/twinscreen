@@ -14,7 +14,9 @@ pub mod traits;
 pub use capture::DxgiCapture;
 pub use decode::MfH264Decoder;
 pub use encode::MfH264Encoder;
-pub use pipeline::{StageTiming, bgra_to_nv12, encode_decode_loop};
+pub use pipeline::{
+    LocalLoopReport, StageTiming, bgra_to_nv12, encode_decode_loop, run_local_loop_baseline,
+};
 pub use render::D3D11Renderer;
 pub use traits::{
     BackendError, BackendResult, CaptureBackend, DecodeBackend, EncodeBackend, EncodedPacket,

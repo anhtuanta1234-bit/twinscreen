@@ -5,10 +5,17 @@
 
 use std::time::Instant;
 
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+
+use crate::capture::DxgiCapture;
 use crate::decode::MfH264Decoder;
 use crate::encode::MfH264Encoder;
 use crate::traits::{
-    BackendError, BackendResult, DecodeBackend, EncodeBackend, FrameMeta, FramePayload, VideoFrame,
+    BackendError, BackendResult, CaptureBackend, DecodeBackend, EncodeBackend, FrameMeta,
+    FramePayload, VideoFrame,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -115,6 +122,115 @@ pub fn encode_decode_loop(
     Ok(t)
 }
 
+/// Đọc BGRA từ texture GPU về CPU (baseline đo lường; KHÔNG dùng cho đường sản phẩm D014).
+pub fn read_texture_bgra(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+) -> BackendResult<(Vec<u8>, u32, u32)> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    desc.MiscFlags = 0;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+
+    let mut staging: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-010 staging: {e}")))?;
+    let staging =
+        staging.ok_or_else(|| BackendError::Message("TS-PIPE-010 missing staging".into()))?;
+
+    unsafe { context.CopyResource(&staging, texture) };
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-011 map: {e}")))?;
+
+    let width = desc.Width;
+    let height = desc.Height;
+    let row_pitch = mapped.RowPitch as usize;
+    let src = mapped.pData as *const u8;
+    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    for row in 0..(height as usize) {
+        let src_row = unsafe { src.add(row * row_pitch) };
+        let dst_row = &mut out[row * (width as usize) * 4..(row + 1) * (width as usize) * 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_row, dst_row.as_mut_ptr(), (width as usize) * 4)
+        };
+    }
+    unsafe { context.Unmap(&staging, 0) };
+    Ok((out, width, height))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalLoopReport {
+    pub captured: u32,
+    pub encoded: u32,
+    pub decoded: u32,
+    pub capture_ms_total: f64,
+    pub convert_ms_total: f64,
+    pub encode_ms_total: f64,
+    pub decode_ms_total: f64,
+}
+
+/// Vòng lặp local baseline: capture (DXGI) -> readback CPU -> BGRA->NV12 -> encode -> decode.
+/// KHÔNG render, KHÔNG GPU-only. Chỉ để đo baseline trên 1 máy. [CẦN NGƯỜI TEST]
+pub fn run_local_loop_baseline(max_frames: u32) -> BackendResult<LocalLoopReport> {
+    let mut capture = DxgiCapture::new()?;
+    let (w, h) = capture.size();
+    let mut encoder = MfH264Encoder::new(w, h, 60, 8_000_000)?;
+    let mut decoder = MfH264Decoder::new()?;
+
+    let mut report = LocalLoopReport::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while report.captured < max_frames && std::time::Instant::now() < deadline {
+        let t0 = std::time::Instant::now();
+        let Some(frame) = capture.next_frame()? else {
+            continue;
+        };
+        report.capture_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+        report.captured += 1;
+
+        let bgra = match &frame.payload {
+            FramePayload::GpuTexture(tex) => {
+                let (bytes, _w, _h) = read_texture_bgra(capture.device(), capture.context(), tex)?;
+                bytes
+            }
+            FramePayload::Cpu(b) => b.clone(),
+        };
+
+        let t1 = std::time::Instant::now();
+        let nv12 = bgra_to_nv12(&bgra, w, h)?;
+        report.convert_ms_total += t1.elapsed().as_secs_f64() * 1000.0;
+
+        let nv12_frame = VideoFrame {
+            meta: FrameMeta {
+                width: w,
+                height: h,
+                timestamp_100ns: frame.meta.timestamp_100ns,
+                keyframe: report.encoded == 0,
+            },
+            payload: FramePayload::Cpu(nv12),
+        };
+
+        let t2 = std::time::Instant::now();
+        let packet = encoder.encode(&nv12_frame)?;
+        report.encode_ms_total += t2.elapsed().as_secs_f64() * 1000.0;
+        if let Some(packet) = packet {
+            report.encoded += 1;
+            let t3 = std::time::Instant::now();
+            let decoded = decoder.decode(&packet)?;
+            report.decode_ms_total += t3.elapsed().as_secs_f64() * 1000.0;
+            if decoded.is_some() {
+                report.decoded += 1;
+            }
+        }
+    }
+    Ok(report)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

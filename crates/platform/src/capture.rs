@@ -145,3 +145,17 @@ impl CaptureBackend for DxgiCapture {
         }))
     }
 }
+
+impl DxgiCapture {
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
+    }
+}
