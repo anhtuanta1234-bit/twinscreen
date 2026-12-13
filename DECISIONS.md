@@ -224,3 +224,14 @@ cho phép stage nào block thread hình; cần đo trên máy yếu để xác n
 
 **Quyết định:** dùng `reed-solomon-erasure = "1"` (FEC, qua crate `reed_solomon_erasure`) và
 `proptest = "1"` (dev-dependency cho test parser). Không thêm dependency nào ngoài danh sách.
+
+---
+
+## D016 — Dependencies của crate `secure`
+
+**Bối cảnh:** crate `secure` cần SPAKE2, HKDF-SHA256, AES-256-GCM theo mục 2 của AGENTS.md/SPEC.
+
+**Quyết định:** dùng `spake2 = "0.4"` (Ed25519 group, API `start_a/start_b` + `finish`),
+`hkdf = "0.13"`, `sha2 = "0.11"`, `aes-gcm = "0.11"`, `thiserror = "2"`. Tất cả đều nằm trong
+danh sách cho phép; không thêm dependency ngoài danh sách. Nonce 12 byte: `session_id(4) ||
+frame_id(4) || frag_index(2) || reserved(2)` (little-endian).

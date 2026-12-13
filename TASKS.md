@@ -33,7 +33,8 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
 
 - [x] `proto`: header 27 byte, tuần tự hóa TCP, ráp mảnh, FEC (Reed-Solomon), proptest. Đầu
       ra: `crates/proto/` (src: `udp.rs`, `control.rs`, `reassembly.rs`, `fec.rs`).
-- [ ] `secure`: PAKE, hkdf, AEAD, nonce.
+- [x] `secure`: SPAKE2 (PIN 6 số), HKDF-SHA256, AES-256-GCM, nonce từ (session_id, frame_id, frag_index).
+      Đầu ra: `crates/secure/` (`pake.rs`, `crypto.rs`).
 - [ ] `netcore`: UDP/TCP, jitter buffer, rate control, máy trạng thái F13, harness mạng giả lập.
 
 ## Giai đoạn 2 — Luồng hình một máy
