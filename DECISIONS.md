@@ -77,3 +77,35 @@ khi người dùng chọn "Ghi log chẩn đoán", ghi vào `%LOCALAPPDATA%\Twin
 
 **Quyết định:** `tracing` mặc định mức `INFO` cho vòng đời (kết nối, trạng thái, lỗi) và **tắt**
 cho luồng video. Không log mỗi khung hình. Tuân theo mục 5 (log nhẹ, không ghi nặng ra đĩa).
+
+---
+
+## D008 — Driver màn hình ảo: MttVDD (Virtual Display Driver)
+
+**Bối cảnh:** Cần driver IDD mã nguồn mở, Windows thấy như màn hình thật, điều khiển được từ app,
+gỡ sạch được. Khảo sát đầy đủ ở `spikes/S1-driver-khao-sat.md`.
+
+**Quyết định:** Dùng **Virtual Display Driver** (`VirtualDrivers/Virtual-Display-Driver`, driver
+`MttVDD`), giấy phép MIT, bản phát hành ký chính thức, gói driver-only ~400 KB. Đóng gói lại trong
+`driver/` của bộ phát hành kèm giấy phép gốc và ghi công.
+
+**Hệ quả:**
+- Cài/gỡ driver cần Admin một lần (`pnputil`), khớp yêu cầu mục 8.
+- Điều khiển màn hình qua named pipe `\\.\pipe\MTTVirtualDisplayPipe` (lệnh `SETDISPLAYCOUNT`),
+  đổi độ phân giải qua Windows DisplayConfig.
+- Không tự viết driver. Nếu MttVDD đổi định dạng lệnh ở bản mới thì phải ghim phiên bản
+  (`26.12.3`) và ghi lại khi nâng.
+- F12 (app chết thì màn hình biến mất) giải quyết bằng tiến trình watchdog giữ handle app, xem
+  D009.
+
+---
+
+## D009 — Dọn dẹp khi app chết: tiến trình watchdog
+
+**Quyết định:** App chính khởi động `TwinScreenWatchdog.exe` (cùng thư mục). Watchdog mở handle
+`SYNCHRONIZE` của app chính và `WaitForSingleObject`; khi app thoát (kể cả bị kill) watchdog gửi
+`SETDISPLAYCOUNT 0` rồi thoát. Không dùng service, không dùng scheduled task.
+
+**Hệ quả:** Thêm một tiến trình nhẹ (~vài MB) khi đang truyền. Chưa đo thời gian dọn thực tế —
+phải đo trong S1-b, mục tiêu ≤ 5 giây. Nếu pipe chặn tiến trình không Admin thì phải nâng quyền
+watchdog, ghi lại quyết định mới.
