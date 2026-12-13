@@ -1,5 +1,7 @@
 //! Trait cho pipeline hình. Triển khai thật nằm ở backend Windows; test dùng fake.
 
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameMeta {
     pub width: u32,
@@ -8,11 +10,18 @@ pub struct FrameMeta {
     pub keyframe: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+pub enum FramePayload {
+    /// Dữ liệu CPU (dùng cho test/fake).
+    Cpu(Vec<u8>),
+    /// Texture GPU BGRA (đường thật, giữ trên GPU).
+    GpuTexture(ID3D11Texture2D),
+}
+
+#[derive(Clone)]
 pub struct VideoFrame {
     pub meta: FrameMeta,
-    /// Dữ liệu khung (định dạng do backend quy ước; fake dùng bytes thô).
-    pub data: Vec<u8>,
+    pub payload: FramePayload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +44,7 @@ pub enum BackendError {
 pub type BackendResult<T> = Result<T, BackendError>;
 
 pub trait CaptureBackend {
-    fn next_frame(&mut self) -> BackendResult<VideoFrame>;
+    fn next_frame(&mut self) -> BackendResult<Option<VideoFrame>>;
 }
 
 pub trait EncodeBackend {
@@ -59,26 +68,30 @@ mod tests {
         n: u32,
     }
     impl CaptureBackend for FakeCapture {
-        fn next_frame(&mut self) -> BackendResult<VideoFrame> {
+        fn next_frame(&mut self) -> BackendResult<Option<VideoFrame>> {
             self.n += 1;
-            Ok(VideoFrame {
+            Ok(Some(VideoFrame {
                 meta: FrameMeta {
                     width: 2,
                     height: 2,
-                    timestamp_100ns: self.n as i64,
+                    timestamp_100ns: i64::from(self.n),
                     keyframe: self.n == 1,
                 },
-                data: vec![self.n as u8; 4],
-            })
+                payload: FramePayload::Cpu(vec![self.n as u8; 4]),
+            }))
         }
     }
 
     struct FakeEncode;
     impl EncodeBackend for FakeEncode {
         fn encode(&mut self, frame: &VideoFrame) -> BackendResult<Option<EncodedPacket>> {
+            let bytes = match &frame.payload {
+                FramePayload::Cpu(b) => b.clone(),
+                FramePayload::GpuTexture(_) => Vec::new(),
+            };
             Ok(Some(EncodedPacket {
                 meta: frame.meta,
-                bytes: frame.data.clone(),
+                bytes,
             }))
         }
         fn force_keyframe(&mut self) {}
@@ -89,7 +102,7 @@ mod tests {
         fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
             Ok(Some(VideoFrame {
                 meta: packet.meta,
-                data: packet.bytes.clone(),
+                payload: FramePayload::Cpu(packet.bytes.clone()),
             }))
         }
     }
@@ -99,7 +112,9 @@ mod tests {
     }
     impl RenderBackend for FakeRender {
         fn render(&mut self, frame: &VideoFrame) -> BackendResult<()> {
-            self.last = frame.data.first().copied();
+            if let FramePayload::Cpu(data) = &frame.payload {
+                self.last = data.first().copied();
+            }
             Ok(())
         }
     }
@@ -111,7 +126,7 @@ mod tests {
         let mut dec = FakeDecode;
         let mut ren = FakeRender { last: None };
 
-        let f = cap.next_frame().expect("cap");
+        let f = cap.next_frame().expect("cap").expect("frame");
         let p = enc.encode(&f).expect("enc").expect("packet");
         let out = dec.decode(&p).expect("dec").expect("frame");
         ren.render(&out).expect("render");

@@ -42,7 +42,7 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
 ## Giai đoạn 2 — Luồng hình một máy
 
 - [x] `platform-1`: trait + kiểu dữ liệu cho capture/encode/decode/render (test bằng fake).
-- [ ] `platform-2`: capture Desktop Duplication (Windows) theo spike S2.
+- [x] `platform-2`: capture Desktop Duplication (Windows) theo spike S2 (`crates/platform/src/capture.rs`). **[CẦN NGƯỜI TEST]** smoke chạy thật trên máy đích.
 - [ ] `platform-3`: encoder H.264 MFT async (phần cứng ưu tiên) theo D011.
 - [ ] `platform-4`: decoder H.264 + render D3D11 flip swap chain theo D012/D014.
 - [ ] `platform-5`: vòng lặp cục bộ một máy (capture->encode->decode->render) + đo độ trễ từng chặng.

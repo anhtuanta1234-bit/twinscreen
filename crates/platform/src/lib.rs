@@ -4,8 +4,11 @@
 
 #![cfg(windows)]
 
+pub mod capture;
 pub mod traits;
 
+pub use capture::DxgiCapture;
 pub use traits::{
-    CaptureBackend, DecodeBackend, EncodeBackend, FrameMeta, RenderBackend, VideoFrame,
+    BackendError, BackendResult, CaptureBackend, DecodeBackend, EncodeBackend, EncodedPacket,
+    FrameMeta, FramePayload, RenderBackend, VideoFrame,
 };
