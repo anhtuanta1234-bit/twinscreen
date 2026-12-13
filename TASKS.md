@@ -17,8 +17,9 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
       Đầu ra: `spikes/S1-driver-khao-sat.md`. Kết quả: **GO** với MttVDD (MIT, ký chính thức).
 - [~] **0.3 S1-b Spike điều khiển driver**: mã `spikes/s1-driver/` đã xanh và chạy được (kể cả
       watchdog). **Chờ người test** phần driver thật + đo thời gian. Đầu ra: `spikes/S1-bao-cao.md`.
-- [ ] **0.4 S2 Chụp + nén H.264 phần cứng**: DXGI Desktop Duplication → MFT H.264 phần cứng →
-      file `.h264`. Đo thời gian chụp/nén từng khung. Đầu ra: `spikes/S2-bao-cao.md`.
+- [x] **0.4 S2 Chụp + nén H.264**: chụp Desktop Duplication đo 81,3 khung/s; máy có 2 MFT H.264 phần
+      cứng nhưng chỉ chạy bất đồng bộ; MFT phần mềm ghi được `.h264` thô hợp lệ (246 NAL); SinkWriter
+      mã hoá phần cứng 235,5 khung/s. Đầu ra: `spikes/S2-bao-cao.md`. Độ trễ mã hoá thật để giai đoạn 2.
 - [ ] **0.5 S3 Giải nén + vẽ từ file**: MFT decode (DXVA) → D3D11 flip swap chain, đo thời gian.
       Đầu ra: `spikes/S3-bao-cao.md`.
 - [ ] **0.6 S4 So RAM giao diện**: slint vs phương án tối giản (Win32 thuần). Đầu ra:

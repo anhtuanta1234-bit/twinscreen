@@ -127,3 +127,26 @@ driver, làm mất phiên Desktop Duplication.
 
 **Hệ quả:** Đổi độ phân giải không làm gián đoạn luồng hình. Cần kiểm chứng DisplayConfig có chạy
 được khi không Admin hay không; nếu không, ghi quyết định mới.
+
+---
+
+## D011 — Đường nén H.264: MFT bất đồng bộ, dự phòng phần mềm
+
+**Bối cảnh (đo ở spike S2):** Máy phát triển có 2 MFT mã hoá H.264 phần cứng + 1 phần mềm. MFT phần
+cứng **chỉ chạy bất đồng bộ**; gọi trực tiếp đồng bộ bị từ chối `0xC00D6D77`. SinkWriter (tự lo bất
+đồng bộ) mã hoá 1080p H.264 thành công trên 200 khung/s. Chi tiết: `spikes/S2-bao-cao.md`.
+
+**Quyết định:**
+1. Đường nén chính dùng **MFT H.264 qua giao diện bất đồng bộ** (`IMFMediaEventGenerator`,
+   `METransformNeedInput`/`METransformHaveOutput`), ưu tiên MFT phần cứng
+   (`MFT_ENUM_FLAG_HARDWARE`). Đầu vào **NV12**, giữ texture/khoá GPU, không hạ ảnh về CPU.
+2. Nếu máy không có MFT phần cứng hoặc khởi tạo bất đồng bộ lỗi: **lùi về MFT phần mềm của Windows**
+   (đã kiểm chứng sinh được luồng `.h264` thô hợp lệ).
+3. Không dùng SinkWriter trong sản phẩm (nó đóng gói container và che độ trễ); chỉ dùng trong spike.
+4. Chuyển màu BGRA→NV12 bằng **Video Processor MFT** (GPU), màu BT.709, không viết bộ chuyển CPU
+   trong đường chạy thật.
+5. Đo độ trễ mã hoá thật bằng mốc thời gian khi nhận `METransformHaveOutput`; chưa có số này ở
+   giai đoạn 0.
+
+**Hệ quả:** Crate `platform` phải có lớp bọc MFT bất đồng bộ kèm hàng đợi sự kiện; phức tạp hơn gọi
+đồng bộ nhưng là điều kiện để dùng QuickSync/NVENC/AMF. Ghi lại khi có số đo độ trễ thật ở giai đoạn 2.

@@ -1,0 +1,16 @@
+[package]
+name = "s2-hwprobe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Spike độc lập, không nằm trong workspace của TwinScreen.
+[workspace]
+
+[dependencies]
+thiserror = "2"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
