@@ -1,0 +1,111 @@
+//! Render BGRA frame lên D3D11 flip swap chain.
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    IDXGIFactory2, IDXGISwapChain1,
+};
+
+use crate::traits::{BackendError, BackendResult, FramePayload, RenderBackend, VideoFrame};
+
+pub struct D3D11Renderer {
+    _device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    swapchain: IDXGISwapChain1,
+    width: u32,
+    height: u32,
+}
+
+impl D3D11Renderer {
+    pub fn new(hwnd: HWND, width: u32, height: u32) -> BackendResult<Self> {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(|e| BackendError::Message(format!("TS-REN-001 D3D11CreateDevice: {e}")))?;
+        let device =
+            device.ok_or_else(|| BackendError::Message("TS-REN-001 missing device".into()))?;
+        let context =
+            context.ok_or_else(|| BackendError::Message("TS-REN-001 missing context".into()))?;
+
+        let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }
+            .map_err(|e| BackendError::Message(format!("TS-REN-002 DXGI factory: {e}")))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: Default::default(),
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: 0,
+        };
+        let swapchain = unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) }
+            .map_err(|e| BackendError::Message(format!("TS-REN-003 swapchain: {e}")))?;
+
+        Ok(Self {
+            _device: device,
+            context,
+            swapchain,
+            width,
+            height,
+        })
+    }
+
+    fn present_bgra(&self, data: &[u8]) -> BackendResult<()> {
+        let backbuffer: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0) }
+            .map_err(|e| BackendError::Message(format!("TS-REN-010 GetBuffer: {e}")))?;
+        let pitch = self.width * 4;
+        let expected = (pitch as usize) * (self.height as usize);
+        if data.len() < expected {
+            return Err(BackendError::Message(format!(
+                "TS-REN-011 BGRA buffer quá nhỏ: {} < {expected}",
+                data.len()
+            )));
+        }
+        unsafe {
+            self.context
+                .UpdateSubresource(&backbuffer, 0, None, data.as_ptr().cast(), pitch, 0);
+        }
+        unsafe { self.swapchain.Present(0, Default::default()) }
+            .ok()
+            .map_err(|e| BackendError::Message(format!("TS-REN-012 Present: {e}")))?;
+        Ok(())
+    }
+}
+
+impl RenderBackend for D3D11Renderer {
+    fn render(&mut self, frame: &VideoFrame) -> BackendResult<()> {
+        match &frame.payload {
+            FramePayload::Cpu(data) => self.present_bgra(data),
+            FramePayload::GpuTexture(_) => Err(BackendError::Message(
+                "TS-REN-020 render GPU texture chưa nối (cần GPU color convert)".into(),
+            )),
+        }
+    }
+}

@@ -5,11 +5,15 @@
 #![cfg(windows)]
 
 pub mod capture;
+pub mod decode;
 pub mod encode;
+pub mod render;
 pub mod traits;
 
 pub use capture::DxgiCapture;
+pub use decode::MfH264Decoder;
 pub use encode::MfH264Encoder;
+pub use render::D3D11Renderer;
 pub use traits::{
     BackendError, BackendResult, CaptureBackend, DecodeBackend, EncodeBackend, EncodedPacket,
     FrameMeta, FramePayload, RenderBackend, VideoFrame,
