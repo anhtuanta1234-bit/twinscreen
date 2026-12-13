@@ -35,7 +35,9 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
       ra: `crates/proto/` (src: `udp.rs`, `control.rs`, `reassembly.rs`, `fec.rs`).
 - [x] `secure`: SPAKE2 (PIN 6 số), HKDF-SHA256, AES-256-GCM, nonce từ (session_id, frame_id, frag_index).
       Đầu ra: `crates/secure/` (`pake.rs`, `crypto.rs`).
-- [ ] `netcore`: UDP/TCP, jitter buffer, rate control, máy trạng thái F13, harness mạng giả lập.
+- [x] `netcore-1`: máy trạng thái F13 (enum + chuyển trạng thái thuần) + test.
+- [ ] `netcore-2`: jitter buffer (tối đa 2 khung) + điều khiển bitrate + test.
+- [ ] `netcore-3`: UDP/TCP khung điều khiển, harness mạng giả lập (mất gói/trễ/jitter).
 
 ## Giai đoạn 2 — Luồng hình một máy
 

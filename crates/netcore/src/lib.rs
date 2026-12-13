@@ -1,6 +1,9 @@
-//! Transport, jitter buffer, điều khiển bitrate và máy trạng thái F13.
+//! Lõi mạng thuần của TwinScreen: máy trạng thái phiên, jitter buffer, điều khiển bitrate.
 //!
-//! Phần quyết định (rate control, chuyển trạng thái, chọn khung để hiển thị) là hàm thuần để test
-//! không cần mạng thật.
+//! Logic thuần, không gọi Windows API.
 
 #![forbid(unsafe_code)]
+
+pub mod state;
+
+pub use state::{ConnEvent, ConnState, ErrorCode, StateAction, Transition};
