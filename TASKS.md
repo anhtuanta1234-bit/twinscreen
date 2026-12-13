@@ -43,7 +43,7 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
 
 - [x] `platform-1`: trait + kiểu dữ liệu cho capture/encode/decode/render (test bằng fake).
 - [x] `platform-2`: capture Desktop Duplication (Windows) theo spike S2 (`crates/platform/src/capture.rs`). **[CẦN NGƯỜI TEST]** smoke chạy thật trên máy đích.
-- [ ] `platform-3`: encoder H.264 MFT async (phần cứng ưu tiên) theo D011.
+- [~] `platform-3`: encoder H.264 MFT (đã có đường đồng bộ phần mềm, NV12 CPU, theo spike S2). Còn thiếu: async + phần cứng + input GPU (D011). **[CẦN NGƯỜI TEST]**.
 - [ ] `platform-4`: decoder H.264 + render D3D11 flip swap chain theo D012/D014.
 - [ ] `platform-5`: vòng lặp cục bộ một máy (capture->encode->decode->render) + đo độ trễ từng chặng.
 
