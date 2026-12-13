@@ -24,8 +24,9 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
       chuyển NV12→BGRA bằng CPU; chạy thật qua swap chain flip D3D11, đo được 58,4 khung/s
       (51/120 khung có output). **Chờ người test** DXVA + khung bị bỏ sót. Đầu ra:
       `spikes/S3-bao-cao.md`.
-- [ ] **0.6 S4 So RAM giao diện**: slint vs phương án tối giản (Win32 thuần). Đầu ra:
-      `spikes/S4-bao-cao.md` + đề xuất.
+- [~] **0.6 S4 So RAM giao diện**: đã chọn phương án tối giản (Win32 thuần) vì ưu tiên không tốn
+      VRAM/CPU; ghi quyết định D013. Số liệu RAM của cả hai phương án còn chờ để xác nhận.
+      Đầu ra: `spikes/S4-bao-cao.md` + đề xuất.
 - [ ] **0.7 Nộp 4 báo cáo, DỪNG** chờ duyệt driver + quyết định giao diện.
 
 ## Giai đoạn 1 — Lõi thuần (chưa chia nhỏ; sẽ chia khi tới)

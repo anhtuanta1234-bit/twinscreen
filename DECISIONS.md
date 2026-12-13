@@ -171,3 +171,26 @@ CPU để spike khép kín. Đo: `spikes/S3-bao-cao.md`.
 
 **Hệ quả:** Crate `platform` cần lớp bọc decoder MFT đồng bộ + parser access unit (AUD). Ghi lại
 khi có số đo DXVA + chuyển NV12→BGRA trên GPU.
+
+---
+
+## D013 — UI: chọn phương án tối giản (Win32 thuần) thay vì slint
+
+**Bối cảnh (điều kiện ưu tiên của người dùng):** app phải "free" và "không tốn quá nhiều VRAM/CPU",
+nhưng phải "chạy mượt" và "nhìn được hình ảnh sắc nét, không quá mờ, không khó nhìn". Hai yêu cầu
+này là hai lớp khác nhau:
+
+- Yêu cầu "không tốn VRAM/CPU" (UI): quyết định bằng footprint của framework.
+- Yêu cầu "chạy mượt, nhìn rõ" (pipeline hình): quyết định bằng cách vẽ, do S3 đã cho thấy
+  chuyển NV12→BGRA bằng CPU tốn TB 10,39 ms/khung (quá nặng, làm chậm pipeline) nên phải chuyển
+  sang GPU (Video Processor MFT); thời gian đưa lên swap chain chỉ TB 1,49 ms (cao nhất 2,80 ms).
+
+**Quyết định (mặc định, sẽ kiểm chứng khi có số liệu RAM ở S4):**
+1. Giao diện (tray + cửa sổ cài đặt): **Win32 thuần** — không dùng slint, không dependency ngoài
+   crate `windows`; đáp ứng ưu tiên "free" và "không tốn VRAM/CPU".
+2. Pipeline hình giữ D3D11 flip swap chain + MFT H.264 qua giao interface bất đồng bộ (D011/D012)
+   + chuyển NV12→BGRA bằng GPU (Video Processor MFT); không copy frame về CPU.
+3. Chọn theo thứ tự ưu tiên: (1) footprint thấp, (2) frame mượt + sắc nét.
+
+**Hệ quả:** Crate `ui` viết bằng Win32 thuần (Windows API trực tiếp qua crate `windows`);
+khi S4 chạy thực tế và có số liệu RAM cả hai phương án, có thể thay đổi nếu người dùng quyết định.
