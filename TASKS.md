@@ -15,9 +15,8 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
 - [x] **0.2 S1-a Khảo sát driver màn hình ảo**: so 6 driver IDD, ghi giấy phép, cách điều khiển
       (pipe/IOCTL/XML), cách đặt độ phân giải, cách tự gỡ khi tiến trình chết.
       Đầu ra: `spikes/S1-driver-khao-sat.md`. Kết quả: **GO** với MttVDD (MIT, ký chính thức).
-- [ ] **0.3 S1-b Spike điều khiển driver**: bật/tắt màn hình ảo, đặt 1920x1080@60, gỡ khi kill
-      tiến trình trong ≤ 5 giây. **[CẦN NGƯỜI TEST]** vì cần quyền Admin và driver thật.
-      Đầu ra: mã `spikes/s1-driver/` + `spikes/S1-bao-cao.md`.
+- [~] **0.3 S1-b Spike điều khiển driver**: mã `spikes/s1-driver/` đã xanh và chạy được (kể cả
+      watchdog). **Chờ người test** phần driver thật + đo thời gian. Đầu ra: `spikes/S1-bao-cao.md`.
 - [ ] **0.4 S2 Chụp + nén H.264 phần cứng**: DXGI Desktop Duplication → MFT H.264 phần cứng →
       file `.h264`. Đo thời gian chụp/nén từng khung. Đầu ra: `spikes/S2-bao-cao.md`.
 - [ ] **0.5 S3 Giải nén + vẽ từ file**: MFT decode (DXVA) → D3D11 flip swap chain, đo thời gian.

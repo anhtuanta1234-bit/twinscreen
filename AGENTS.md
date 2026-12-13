@@ -78,7 +78,15 @@ cargo build --workspace --release
 
 Lưu ý máy này: script `.ps1` có tiếng Việt **phải lưu UTF-8 kèm BOM**, nếu không PowerShell 5.1 đọc
 theo bảng mã ANSI và chữ bị lỗi. Máy cũng chặn chạy script nên phải gọi bằng
-`powershell -ExecutionPolicy Bypass -File`.
+`powershell -ExecutionPolicy Bypass -File`, hoặc trong shell hiện tại:
+`Set-ExecutionPolicy -Scope Process Bypass -Force; . .\tools\env.ps1`.
+
+**Cấm dùng `Get-Content`/`Set-Content` của PowerShell để sửa tệp có tiếng Việt**: PowerShell 5.1
+đọc tệp UTF-8 không BOM thành ANSI và ghi lại thành UTF-8, làm hỏng toàn bộ dấu. Dùng công cụ sửa
+tệp của agent, hoặc nếu buộc phải dùng PowerShell thì đọc/ghi bằng
+`[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8)` và
+`[IO.File]::WriteAllText($p,$s,(New-Object Text.UTF8Encoding($false)))`.
+Sau mỗi lần sửa, kiểm tra ký tự điều khiển C1 (U+0080–U+009F) — nếu có là dấu hiệu hỏng mã hoá.
 
 Sau đó commit một lần với thông điệp dạng `phase0(S2): nén H.264 phần cứng ra file`.
 

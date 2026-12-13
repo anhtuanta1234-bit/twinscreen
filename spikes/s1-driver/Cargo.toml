@@ -1,0 +1,18 @@
+﻿[package]
+name = "s1-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Spike Ä‘á»™c láº­p, khÃ´ng náº±m trong workspace cá»§a TwinScreen.
+[workspace]
+
+[dependencies]
+thiserror = "2"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_System_IO",
+] }

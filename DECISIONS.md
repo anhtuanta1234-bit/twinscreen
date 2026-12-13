@@ -109,3 +109,21 @@ gỡ sạch được. Khảo sát đầy đủ ở `spikes/S1-driver-khao-sat.md
 **Hệ quả:** Thêm một tiến trình nhẹ (~vài MB) khi đang truyền. Chưa đo thời gian dọn thực tế —
 phải đo trong S1-b, mục tiêu ≤ 5 giây. Nếu pipe chặn tiến trình không Admin thì phải nâng quyền
 watchdog, ghi lại quyết định mới.
+
+---
+
+## D010 — Đặt độ phân giải màn hình ảo
+
+**Bối cảnh:** MttVDD sinh danh sách mode từ `vdd_settings.xml` (mục `<resolutions>` +
+`g_refresh_rate`); Windows chọn mode trong danh sách đó qua DisplayConfig. Sửa XML phải nạp lại
+driver, làm mất phiên Desktop Duplication.
+
+**Quyết định (mặc định, sẽ kiểm chứng ở S1-b):**
+1. Lúc cài đặt (một lần, có Admin): ghi sẵn danh sách mode thường dùng vào XML
+   (1280x720, 1920x1080, 2560x1440, 3840x2160 × 30/60 Hz).
+2. Lúc chạy (không cần Admin): đổi độ phân giải/tần số bằng Windows DisplayConfig, **không** nạp
+   lại driver.
+3. Nếu người dùng chọn độ phân giải ngoài danh sách: báo rõ cần chạy lại bước cài đặt một lần.
+
+**Hệ quả:** Đổi độ phân giải không làm gián đoạn luồng hình. Cần kiểm chứng DisplayConfig có chạy
+được khi không Admin hay không; nếu không, ghi quyết định mới.
