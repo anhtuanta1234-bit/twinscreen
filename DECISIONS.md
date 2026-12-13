@@ -214,3 +214,13 @@ hay delay; đây là yêu cầu hiệu năng, không phải chọn driver hay UI
 
 **Hệ quả:** Crate `platform` phải có hàng đợi sự kiện cho từng stage (như MFT async) và không
 cho phép stage nào block thread hình; cần đo trên máy yếu để xác nhận 60 fps.
+
+---
+
+## D015 — Dependencies của crate `proto`
+
+**Bối cảnh:** crate `proto` cần mã hóa FEC (Reed-Solomon) và bộ sinh test ngẫu nhiên
+(proptest). Cả hai đã nằm trong danh sách thư viện được phép (mục 2 của AGENTS.md).
+
+**Quyết định:** dùng `reed-solomon-erasure = "1"` (FEC, qua crate `reed_solomon_erasure`) và
+`proptest = "1"` (dev-dependency cho test parser). Không thêm dependency nào ngoài danh sách.

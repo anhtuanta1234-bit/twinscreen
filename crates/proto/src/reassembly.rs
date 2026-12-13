@@ -1,0 +1,148 @@
+//! Ráp mảnh UDP hình thành khung theo `frame_id`, theo quy tắc nhận của SPEC.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::udp::UdpPacket;
+
+/// Một khung đã đầy đủ, payload là nối các mảnh theo thứ tự `frag_index`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub frame_id: u32,
+    pub payload: Vec<u8>,
+}
+
+struct PendingFrame {
+    frag_count: u16,
+    fragments: HashMap<u16, Vec<u8>>,
+    first_ts_us: u64,
+}
+
+/// Ráp mảnh. Bộ đệm nhận tối đa 2 khung; khung thiếu mảnh sau 2 chu kỳ khung
+/// (khoảng 33 ms ở 60 fps) thì bị bỏ.
+pub struct Reassembler {
+    expiry_us: u64,
+    max_buffer: usize,
+    pending: HashMap<u32, PendingFrame>,
+    completed: VecDeque<Frame>,
+}
+
+impl Reassembler {
+    /// `fps` là tốc độ khung của phiên (60 fps → chu kỳ ~16,67 ms, hết hạn 2 chu kỳ ≈ 33 ms).
+    pub fn new(fps: u32) -> Self {
+        let cycle_us = 1_000_000u64 / fps.max(1) as u64;
+        Reassembler {
+            expiry_us: 2 * cycle_us,
+            max_buffer: 2,
+            pending: HashMap::new(),
+            completed: VecDeque::new(),
+        }
+    }
+
+    /// Đẩy một gói vào. Trả về `Some(Frame)` khi gói này hoàn tất khung.
+    /// Gói với `frag_index >= frag_count` hoặc `frag_count == 0` bị bỏ.
+    pub fn push_packet(&mut self, pkt: &UdpPacket) -> Option<Frame> {
+        let h = &pkt.header;
+        if h.frag_count == 0 || h.frag_index >= h.frag_count {
+            return None;
+        }
+        let entry = self
+            .pending
+            .entry(h.frame_id)
+            .or_insert_with(|| PendingFrame {
+                frag_count: h.frag_count,
+                fragments: HashMap::new(),
+                first_ts_us: h.send_ts_us,
+            });
+        entry.frag_count = h.frag_count;
+        entry.fragments.insert(h.frag_index, pkt.payload.clone());
+        if entry.fragments.len() < entry.frag_count as usize {
+            return None;
+        }
+        let mut payload = Vec::new();
+        for i in 0..entry.frag_count {
+            if let Some(frag) = entry.fragments.get(&i) {
+                payload.extend_from_slice(frag);
+            }
+        }
+        let frame = Frame {
+            frame_id: h.frame_id,
+            payload,
+        };
+        self.pending.remove(&h.frame_id);
+        self.completed.push_back(frame.clone());
+        self.enforce_buffer();
+        Some(frame)
+    }
+
+    /// Gọi với thời điểm hiện tại (micro giây) để bỏ khung pending quá hạn.
+    pub fn advance_clock(&mut self, now_us: u64) {
+        self.pending
+            .retain(|_, p| now_us.saturating_sub(p.first_ts_us) <= self.expiry_us);
+    }
+
+    /// Lấy khung tiếp theo (bộ đệm giữ tối đa `max_buffer` khung, mới nhất).
+    pub fn next_frame(&mut self) -> Option<Frame> {
+        self.completed.pop_front()
+    }
+
+    /// Giữ tối đa `max_buffer` khung, bỏ khung cũ.
+    fn enforce_buffer(&mut self) {
+        while self.completed.len() > self.max_buffer {
+            self.completed.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::udp::{UDP_FLAG_LAST, UDP_MAGIC, UDP_TYPE_VIDEO, UDP_VERSION};
+
+    fn packet(frame_id: u32, frag_index: u16, frag_count: u16, payload: &[u8]) -> UdpPacket {
+        UdpPacket {
+            header: crate::udp::VideoPacketHeader {
+                magic: UDP_MAGIC,
+                version: UDP_VERSION,
+                packet_type: UDP_TYPE_VIDEO,
+                flags: if frag_index == frag_count - 1 {
+                    UDP_FLAG_LAST
+                } else {
+                    0
+                },
+                session_id: 1,
+                frame_id,
+                frag_index,
+                frag_count,
+                send_ts_us: 0,
+                payload_len: payload.len() as u16,
+            },
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn reassembles_two_fragments() {
+        let mut r = Reassembler::new(60);
+        let f = packet(10, 0, 2, b"AB");
+        assert!(r.push_packet(&f).is_none());
+        let f2 = packet(10, 1, 2, b"CD");
+        let frame = r.push_packet(&f2).expect("frame complete");
+        assert_eq!(frame.frame_id, 10);
+        assert_eq!(frame.payload, b"ABCD");
+        assert!(r.next_frame().is_some());
+    }
+
+    #[test]
+    fn drops_packet_with_bad_frag_index() {
+        let mut r = Reassembler::new(60);
+        assert!(r.push_packet(&packet(1, 5, 2, b"x")).is_none());
+    }
+
+    #[test]
+    fn expires_incomplete_frame() {
+        let mut r = Reassembler::new(60);
+        let _ = r.push_packet(&packet(2, 0, 2, b"A"));
+        r.advance_clock(100_000);
+        assert!(r.next_frame().is_none());
+    }
+}

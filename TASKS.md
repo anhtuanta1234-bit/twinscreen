@@ -31,7 +31,8 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
 
 ## Giai đoạn 1 — Lõi thuần (chưa chia nhỏ; sẽ chia khi tới)
 
-- [ ] `proto`: header 27 byte, tuần tự hóa TCP, ráp mảnh, FEC, proptest/fuzz.
+- [x] `proto`: header 27 byte, tuần tự hóa TCP, ráp mảnh, FEC (Reed-Solomon), proptest. Đầu
+      ra: `crates/proto/` (src: `udp.rs`, `control.rs`, `reassembly.rs`, `fec.rs`).
 - [ ] `secure`: PAKE, hkdf, AEAD, nonce.
 - [ ] `netcore`: UDP/TCP, jitter buffer, rate control, máy trạng thái F13, harness mạng giả lập.
 
