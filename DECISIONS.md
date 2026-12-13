@@ -194,3 +194,23 @@ này là hai lớp khác nhau:
 
 **Hệ quả:** Crate `ui` viết bằng Win32 thuần (Windows API trực tiếp qua crate `windows`);
 khi S4 chạy thực tế và có số liệu RAM cả hai phương án, có thể thay đổi nếu người dùng quyết định.
+
+---
+
+## D014 — Tiêu chuẩn hiệu năng cho máy yếu: 60 fps ổn định, không chậ/delay
+
+**Bối cảnh:** yêu cầu app chạy mượt trên máy không quá mạnh, kéo thả qua lại mượt, không bị chậ
+hay delay; đây là yêu cầu hiệu năng, không phải chọn driver hay UI.
+
+**Quyết định (mặc định):**
+1. Mục tiêu: **60 fps ổn định** (16,67 ms/frame), không frame drop; chia frame budget theo stage
+   (chụp → mã hoá → truyền → giải nén → vẽ) và tổng các stage phải < 16,67 ms.
+2. Nguyên tắc pipeline: giữ frame trên GPU, **không copy frame về CPU**; MFT encode/decode qua
+   giao interface **bất đồng bộ** (D011/D012); chỉ CPU làm trích xuất NAL, cấu hình; UI tách
+   thread, không block luồng hình.
+3. Kéo thả/zoom: UI thuần Win32 (D013) với message loop ổn định; render qua swap chain flip
+   (có phép tearing ở chế độ độ trễ thấp); không modal/blocking.
+4. Không tự claim "tất cả máy Windows chạy mượt" — việc đó là **[CẦN NGƯỜI TEST]** trên máy yếu.
+
+**Hệ quả:** Crate `platform` phải có hàng đợi sự kiện cho từng stage (như MFT async) và không
+cho phép stage nào block thread hình; cần đo trên máy yếu để xác nhận 60 fps.
