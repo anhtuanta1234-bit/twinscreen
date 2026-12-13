@@ -20,8 +20,10 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
 - [x] **0.4 S2 Chụp + nén H.264**: chụp Desktop Duplication đo 81,3 khung/s; máy có 2 MFT H.264 phần
       cứng nhưng chỉ chạy bất đồng bộ; MFT phần mềm ghi được `.h264` thô hợp lệ (246 NAL); SinkWriter
       mã hoá phần cứng 235,5 khung/s. Đầu ra: `spikes/S2-bao-cao.md`. Độ trễ mã hoá thật để giai đoạn 2.
-- [ ] **0.5 S3 Giải nén + vẽ từ file**: MFT decode (DXVA) → D3D11 flip swap chain, đo thời gian.
-      Đầu ra: `spikes/S3-bao-cao.md`.
+- [~] **0.5 S3 Giải nén + vẽ từ file**: spike dùng decoder MFT đồng bộ (phần mềm, không DXVA) và
+      chuyển NV12→BGRA bằng CPU; chạy thật qua swap chain flip D3D11, đo được 58,4 khung/s
+      (51/120 khung có output). **Chờ người test** DXVA + khung bị bỏ sót. Đầu ra:
+      `spikes/S3-bao-cao.md`.
 - [ ] **0.6 S4 So RAM giao diện**: slint vs phương án tối giản (Win32 thuần). Đầu ra:
       `spikes/S4-bao-cao.md` + đề xuất.
 - [ ] **0.7 Nộp 4 báo cáo, DỪNG** chờ duyệt driver + quyết định giao diện.

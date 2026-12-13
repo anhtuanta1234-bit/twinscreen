@@ -150,3 +150,24 @@ cứng **chỉ chạy bất đồng bộ**; gọi trực tiếp đồng bộ b�
 
 **Hệ quả:** Crate `platform` phải có lớp bọc MFT bất đồng bộ kèm hàng đợi sự kiện; phức tạp hơn gọi
 đồng bộ nhưng là điều kiện để dùng QuickSync/NVENC/AMF. Ghi lại khi có số đo độ trễ thật ở giai đoạn 2.
+
+---
+
+## D012 — Đường giải nén tối ưu cho giai đoạn 0: decoder MFT đồng bộ + tách access unit
+
+**Bối cảnh (đo ở spike S3):** Source Reader không mở được tệp `.h264` thô (không có container),
+nên spike dùng decoder MFT trực tiếp. Chọn decoder **đồng bộ** (`MFT_ENUM_FLAG_SYNCMFT`) =
+decoder phần mềm của Windows. Tái cấu trúc input thành access unit theo mốc AUD (NAL loại 9)
+rồi đẩy từng AU qua `ProcessInput`/`ProcessOutput`; decoder xuất NV12; chuyển NV12→BGRA bằng
+CPU để spike khép kín. Đo: `spikes/S3-bao-cao.md`.
+
+**Quyết định (mặc định, sẽ kiểm chứng ở giai đoạn 2):**
+1. Đường giải nén chính cho đường chạy thật (nhận NAL thô qua UDP): decoder MFT H.264 **đồng bộ**
+   (phần mềm) với input H.264, output NV12, tách access unit theo AUD.
+2. DXVA (decoder phần cứng) cần D3D manager và giao diện bất đồng bộ — chờ giai đoạn 2, khi
+   cần thiết mới dùng.
+3. Chuyển NV12→BGRA: spike dùng CPU; bản thật dùng Video Processor MFT (GPU).
+4. Không dùng Source Reader để mở `.h264` thô (không hỗ trợ); chỉ dùng với container.
+
+**Hệ quả:** Crate `platform` cần lớp bọc decoder MFT đồng bộ + parser access unit (AUD). Ghi lại
+khi có số đo DXVA + chuyển NV12→BGRA trên GPU.
