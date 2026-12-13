@@ -1,0 +1,10 @@
+﻿[package]
+name = "twinscreen-platform"
+description = "Windows-specific backends behind traits: capture, encode, decode, render, virtual display."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

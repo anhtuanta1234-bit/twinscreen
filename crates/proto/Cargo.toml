@@ -1,0 +1,10 @@
+﻿[package]
+name = "twinscreen-proto"
+description = "Wire format: control frames, UDP video packets, reassembly, FEC. Pure logic, no OS calls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -1,0 +1,43 @@
+# TASKS.md — Kế hoạch task
+
+Quy ước: một task ≤ ~300 dòng thay đổi, một commit, phải xanh đủ 4 lệnh ở `AGENTS.md`.
+Giai đoạn sau chỉ được chia nhỏ chi tiết khi tới giai đoạn đó (không nhảy cóc).
+
+Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị chặn
+
+## Giai đoạn 0 — Spike (điểm dừng bắt buộc sau khi xong)
+
+- [x] **0.0 Khung repo**: `AGENTS.md`, `SPEC.md`, `TASKS.md`, `DECISIONS.md`, `README.md`,
+      workspace Cargo rỗng, `rust-toolchain.toml`, `.gitignore`, `tools/env.ps1`, `tools/build.ps1`.
+      Xanh: fmt + clippy + test + build release.
+- [!] **0.1 Chốt toolchain build** — đang bị chặn: máy phát triển thiếu MSVC linker + Windows SDK.
+      Xem `DECISIONS.md` D003. Cần người dùng quyết định cách cài.
+- [ ] **0.2 S1-a Khảo sát driver màn hình ảo**: so 3–4 driver IDD mã nguồn mở, ghi giấy phép,
+      cách điều khiển (IOCTL/registry), cách đặt độ phân giải, cách tự gỡ khi tiến trình chết.
+      Đầu ra: `spikes/S1-driver-khao-sat.md`.
+- [ ] **0.3 S1-b Spike điều khiển driver**: bật/tắt màn hình ảo, đặt 1920x1080@60, gỡ khi kill
+      tiến trình trong ≤ 5 giây. **[CẦN NGƯỜI TEST]** vì cần quyền Admin và driver thật.
+      Đầu ra: `spikes/S1-bao-cao.md`.
+- [ ] **0.4 S2 Chụp + nén H.264 phần cứng**: DXGI Desktop Duplication → MFT H.264 phần cứng →
+      file `.h264`. Đo thời gian chụp/nén từng khung. Đầu ra: `spikes/S2-bao-cao.md`.
+- [ ] **0.5 S3 Giải nén + vẽ từ file**: MFT decode (DXVA) → D3D11 flip swap chain, đo thời gian.
+      Đầu ra: `spikes/S3-bao-cao.md`.
+- [ ] **0.6 S4 So RAM giao diện**: slint vs phương án tối giản (Win32 thuần). Đầu ra:
+      `spikes/S4-bao-cao.md` + đề xuất.
+- [ ] **0.7 Nộp 4 báo cáo, DỪNG** chờ duyệt driver + quyết định giao diện.
+
+## Giai đoạn 1 — Lõi thuần (chưa chia nhỏ; sẽ chia khi tới)
+
+- [ ] `proto`: header 27 byte, tuần tự hóa TCP, ráp mảnh, FEC, proptest/fuzz.
+- [ ] `secure`: PAKE, hkdf, AEAD, nonce.
+- [ ] `netcore`: UDP/TCP, jitter buffer, rate control, máy trạng thái F13, harness mạng giả lập.
+
+## Giai đoạn 2 — Luồng hình một máy
+
+## Giai đoạn 3 — Hai máy qua WiFi (điểm dừng bắt buộc)
+
+## Giai đoạn 4 — Tìm máy, ghép cặp, mã hóa
+
+## Giai đoạn 5 — Vai trò, tray, giao diện
+
+## Giai đoạn 6 — Đóng gói (hỏi cách ký driver trước khi làm)

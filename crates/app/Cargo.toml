@@ -1,0 +1,15 @@
+﻿[package]
+name = "twinscreen-app"
+description = "TwinScreen core process and tray icon."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "TwinScreen"
+path = "src/main.rs"
+
+[dependencies]
+tracing.workspace = true

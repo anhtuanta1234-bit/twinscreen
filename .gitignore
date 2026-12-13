@@ -1,0 +1,9 @@
+/target
+**/target
+Cargo.lock.bak
+*.pdb
+*.log
+*.h264
+*.mp4
+/spikes/**/out/
+.spikes/
