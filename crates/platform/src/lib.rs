@@ -3,3 +3,9 @@
 //! Mọi thứ ở đây nằm sau trait để phần còn lại của app không phụ thuộc Windows.
 
 #![cfg(windows)]
+
+pub mod traits;
+
+pub use traits::{
+    CaptureBackend, DecodeBackend, EncodeBackend, FrameMeta, RenderBackend, VideoFrame,
+};
