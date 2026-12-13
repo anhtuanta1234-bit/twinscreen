@@ -45,6 +45,7 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong · `[!]` bị 
 - [x] `platform-2`: capture Desktop Duplication (Windows) theo spike S2 (`crates/platform/src/capture.rs`). **[CẦN NGƯỜI TEST]** smoke chạy thật trên máy đích.
 - [~] `platform-3`: encoder H.264 MFT (đã có đường đồng bộ phần mềm, NV12 CPU, theo spike S2). Còn thiếu: async + phần cứng + input GPU (D011). **[CẦN NGƯỜI TEST]**.
 - [~] `platform-4`: decoder H.264 MFT đồng bộ (NV12 CPU) + renderer D3D11 flip swap chain (BGRA upload) baseline. Còn thiếu: DXVA/GPU NV12->BGRA (D012/D014). **[CẦN NGƯỜI TEST]**.
+- [~] `platform-5`: có hàm vòng lặp baseline encode->decode (`pipeline::encode_decode_loop`) + bộ đếm thời gian từng chặng (`StageTiming`). Còn thiếu: vòng lặp một máy thật capture->encode->decode->render và số đo thực tế. **[CẦN NGƯỜI TEST]** (cần chạy trên máy có màn hình thật; đo bằng bộ đếm trong app/`tools/measure.ps1`).
 - [ ] `platform-5`: vòng lặp cục bộ một máy (capture->encode->decode->render) + đo độ trễ từng chặng.
 
 ## Giai đoạn 3 — Hai máy qua WiFi (điểm dừng bắt buộc)
