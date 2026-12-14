@@ -14,7 +14,7 @@
     }
     *{box-sizing:border-box}
     html,body{height:100%}
-    body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:#fff;color:var(--text)}
+    body{margin:0;font-family:"Segoe UI Variable Text","Inter","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;background:#fff;color:var(--text)}
     svg{display:block}
     .app{width:100vw;height:100vh;background:#fff;display:flex;overflow:hidden}
     /* ===== Sidebar ===== */
@@ -68,6 +68,7 @@
     .in-btn.chev{right:38px}
     .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:var(--pri-soft);color:#fff;font-size:17px;font-weight:700;cursor:pointer;transition:.15s}
     .btn-conn.ready{background:var(--pri)}
+    .btn-conn:disabled{opacity:.65;cursor:wait}
     .btn-conn.ready:hover{background:var(--pri-dark)}
     .btn-conn:not(.ready):hover{background:#a5d2fc}
     .radios{display:flex;gap:30px;margin-top:14px;font-size:15px;color:#33465c}
@@ -260,17 +261,19 @@
     function renderPin(){
       document.getElementById('pinText').textContent = pinShown ? currentPin : '••••••';
     }
-    function newPin(){ currentPin = genPin(); renderPin(); log('Đã tạo mã PIN ghép cặp mới.'); }
+    function newPin(){ currentPin = genPin(); renderPin(); log('Đã tạo mã PIN ghép cặp mới.'); setStatus('Đã tạo mã PIN ghép cặp mới: ' + (pinShown ? currentPin : '••••••'), true); }
     function togglePinVisible(){ pinShown = !pinShown; renderPin(); }
     function copyText(t){
       if (navigator.clipboard) navigator.clipboard.writeText(t);
       log('Đã sao chép: ' + t);
+      setStatus('Đã sao chép mã thiết bị.', true);
     }
     function toggleStar(btn){
       btn.classList.toggle('faved');
       const svg = btn.querySelector('svg path');
       svg.setAttribute('fill', btn.classList.contains('faved') ? 'currentColor' : 'none');
       log(btn.classList.contains('faved') ? 'Đã lưu máy vào danh sách ưa thích.' : 'Đã bỏ máy khỏi danh sách ưa thích.');
+      setStatus(btn.classList.contains('faved') ? 'Đã lưu máy vào danh sách ưa thích.' : 'Đã bỏ máy khỏi danh sách ưa thích.', true);
     }
     function setStatus(text, ok){
       document.getElementById('statusText').textContent = text;
@@ -315,24 +318,64 @@
       showPanel('home', document.querySelector('[data-panel=home]'));
       fakeConnect();
     }
-    function fakeConnect(){
+    async function fakeConnect(){
+      const btn = document.getElementById('btnConnect');
       const ip = document.getElementById('target').value.trim();
       const roleEl = document.querySelector('input[name=role]:checked');
-      const role = roleEl && roleEl.value === 'recv' ? 'Máy nhận (màn hình mở rộng)' : 'Máy gửi (màn hình chính)';
-      if (!ip){ setStatus('Hãy nhập địa chỉ IP của máy còn lại trước khi bấm “Kết nối”.', false); return; }
-      setStatus('Đang thử kết nối tới ' + ip + ' với vai trò "' + role + '"... (bản xem trước)', false);
-      log('Đang thử kết nối tới ' + ip + ' với vai trò "' + role + '"...');
-      setTimeout(() => {
-        log('Chưa kết nối thật: cần máy thứ hai + mạng/driver hoàn thiện. Đây chỉ là xem trước giao diện.');
-        setStatus('Chưa kết nối thật (chỉ xem trước) — phần kết nối 2 máy sẽ hoàn thiện tiếp.', false);
-      }, 900);
+      const isRecv = roleEl && roleEl.value === 'recv';
+      const port = (document.getElementById('port').value || '9999').trim();
+      if (!isRecv && !ip){ setStatus('Hãy nhập địa chỉ IP của máy nhận trước khi bấm \u201cKết nối\u201d.', false); document.getElementById('target').focus(); return; }
+      btn.disabled = true;
+      try {
+        if (isRecv) {
+          setStatus('Đang mở cổng ' + port + ' để nghe kết nối từ máy gửi...', false);
+          log('Đang nghe kết nối trên cổng ' + port + ' (20 giây). Hãy bấm \u201cKết nối\u201d ở máy gửi.');
+          const r = await fetch('/api/listen?port=' + encodeURIComponent(port));
+          const j = await r.json();
+          log(j.text || JSON.stringify(j));
+          await pollListen();
+        } else {
+          const target = ip.includes(':') ? ip : ip + ':' + port;
+          setStatus('Đang gửi hình tới ' + target + ' (mã hóa)...', false);
+          log('Đang gửi hình tới ' + target + '...');
+          const r = await fetch('/api/send?target=' + encodeURIComponent(target));
+          const j = await r.json();
+          log((j.ok ? '' : 'Lỗi: ') + (j.text || JSON.stringify(j)));
+          setStatus(j.ok ? ('Đã gửi xong tới ' + target + '. Máy nhận chọn \u201cMáy nhận\u201d và bấm Kết nối để nghe luồng này.') : ('Gửi lỗi: ' + j.text), j.ok);
+        }
+      } catch (e) {
+        log('Không gọi được API nội bộ. Hãy chạy bằng TwinScreen.exe.');
+        setStatus('Không gọi được app nội bộ — hãy chạy bằng TwinScreen.exe.', false);
+      } finally {
+        btn.disabled = false;
+        updateConnectBtn();
+      }
+    }
+    async function pollListen(){
+      for (let i = 0; i < 10; i++) {
+        await new Promise(res => setTimeout(res, 2500));
+        try {
+          const r = await fetch('/api/listen-status');
+          const j = await r.json();
+          const text = j.text || '';
+          if (text.indexOf('XONG') === 0) {
+            log(text);
+            setStatus(text, text.indexOf('lỗi') === -1);
+            return;
+          }
+          setStatus(text || 'Đang nghe...', false);
+        } catch (e) { return; }
+      }
+      log('Vẫn đang nghe... Hãy chờ thêm hoặc bấm Kết nối lại.');
     }
     function fakeDiscover(){
       showPanel('devices', document.querySelector('[data-panel=devices]'));
       log('Đang tìm máy trong mạng LAN... (minh họa)');
+      setStatus('Đang tìm máy trong mạng LAN...', false);
       document.getElementById('stDev').textContent = 'Đang quét... (bản xem trước)';
       setTimeout(() => {
         log('Không quét thật trong bản xem trước. Khi hoàn thiện sẽ hiển thị danh sách máy.');
+        setStatus('Tìm thấy 1 máy mô phỏng để bấm thử — kết nối thật hãy nhập IP ở trang Mở rộng màn hình.', true);
         document.getElementById('stDev').textContent = 'Tìm thấy 1 máy (mô phỏng để bấm thử giao diện):';
         document.getElementById('foundList').innerHTML =
           '<div class="dev-row"><div class="dic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div><div><div class="dn">Laptop phụ (mô phỏng)</div><div class="di">192.168.1.10 • TwinScreen đang mở</div></div><button class="btn btn-pri" onclick="connectTo(\\'192.168.1.10\\')">Kết nối</button></div>';

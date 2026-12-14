@@ -1,7 +1,14 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
-use crate::{PREVIEW_HTML, run_local_loop_mode_capture, run_loopback_mode_capture};
+use std::sync::Mutex;
+
+use crate::{
+    PREVIEW_HTML, run_local_loop_mode_capture, run_loopback_mode_capture, run_net_recv_capture,
+    run_net_send_capture,
+};
+
+static LISTEN_STATE: Mutex<String> = Mutex::new(String::new());
 
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
@@ -25,11 +32,13 @@ pub fn serve() -> Result<(), String> {
             Ok(n) => n,
         };
         let req = String::from_utf8_lossy(&buf[..n]);
-        let path = req
+        let raw_path = req
             .lines()
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
-            .unwrap_or("/");
+            .unwrap_or("/")
+            .to_string();
+        let path = raw_path.split('?').next().unwrap_or("/");
 
         if path == "/favicon.ico" {
             let resp = format!(
@@ -62,6 +71,49 @@ pub fn serve() -> Result<(), String> {
                 };
                 ("200 OK", "application/json; charset=utf-8", body)
             }
+            "/api/send" => {
+                let mut target =
+                    query_param(&raw_path, "target").unwrap_or_else(|| "127.0.0.1".to_string());
+                if !target.contains(':') {
+                    let port = query_param(&raw_path, "port").unwrap_or_else(|| "9999".to_string());
+                    target = format!("{target}:{port}");
+                }
+                let body = match run_net_send_capture(&target) {
+                    Ok(s) => json_ok(&s),
+                    Err(e) => json_err(&e),
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/listen" => {
+                let port: u16 = query_param(&raw_path, "port")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(9999);
+                if let Ok(mut st) = LISTEN_STATE.lock() {
+                    *st = format!("ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi.");
+                }
+                std::thread::spawn(move || {
+                    let msg = match run_net_recv_capture(port, 20) {
+                        Ok(s) => format!("XONG: {s}"),
+                        Err(e) => format!("XONG (lỗi): {e}"),
+                    };
+                    if let Ok(mut st) = LISTEN_STATE.lock() {
+                        *st = msg;
+                    }
+                });
+                let body = json_ok(&format!(
+                    "Đã bắt đầu nghe UDP cổng {port} trong 20 giây. Hãy bấm Kết nối ở máy gửi."
+                ));
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/listen-status" => {
+                let st = LISTEN_STATE.lock().map(|s| s.clone()).unwrap_or_default();
+                let body = json_ok(if st.is_empty() {
+                    "Chưa nghe kết nối nào."
+                } else {
+                    &st
+                });
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
             _ => (
                 "404 Not Found",
                 "text/plain; charset=utf-8",
@@ -78,6 +130,37 @@ pub fn serve() -> Result<(), String> {
         let _ = stream.flush();
     }
     Ok(())
+}
+
+fn query_param(path: &str, key: &str) -> Option<String> {
+    let qs = path.split('?').nth(1)?;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(url_decode(v));
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn json_ok(text: &str) -> String {

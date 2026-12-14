@@ -612,23 +612,19 @@ fn run_loopback_mode() -> Result<(), String> {
     Ok(())
 }
 
-fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
-    let port: u16 = get_arg(args, "--port")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(9999);
+pub(crate) fn run_net_recv_capture(port: u16, seconds: u64) -> Result<String, String> {
     let key = derive_session_key(b"twinscreen-loopback-test-secret").map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind UDP {port}: {e}"))?;
     sock.set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
-    println!("Đang nghe UDP 0.0.0.0:{port} (timeout 30s)...");
     let mut reasm = Reassembler::new(60);
     let mut decoder: Option<MfH264Decoder> = None;
     let mut packets: u32 = 0;
     let mut reassembled: u32 = 0;
     let mut decoded: u32 = 0;
     let mut buf = vec![0u8; UDP_MAX_TOTAL + 64];
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     while std::time::Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
@@ -678,14 +674,22 @@ fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
             Err(e) => return Err(format!("recv UDP: {e}")),
         }
     }
-    println!("packets={packets}");
-    println!("reassembled={reassembled}");
-    println!("decoded={decoded}");
+    Ok(format!(
+        "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={decoded}"
+    ))
+}
+
+fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
+    let port: u16 = get_arg(args, "--port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9999);
+    let summary = run_net_recv_capture(port, 30)?;
+    println!("{summary}");
     Ok(())
 }
 
-fn run_net_send_mode(args: &[String]) -> Result<(), String> {
-    let target = get_arg(args, "--target").unwrap_or_else(|| "127.0.0.1:9999".to_string());
+pub(crate) fn run_net_send_capture(target: &str) -> Result<String, String> {
+    let target = target.to_string();
     let key = derive_session_key(b"twinscreen-loopback-test-secret").map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
@@ -697,7 +701,6 @@ fn run_net_send_mode(args: &[String]) -> Result<(), String> {
     let max_payload = UDP_MAX_TOTAL - 27 - 16;
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    println!("Gửi tới {target} ...");
     while sent_frames < 120 && std::time::Instant::now() < deadline {
         let Some(frame) = capture.next_frame().map_err(|e| e.to_string())? else {
             continue;
@@ -758,7 +761,14 @@ fn run_net_send_mode(args: &[String]) -> Result<(), String> {
         frame_id = frame_id.wrapping_add(1);
         sent_frames += 1;
     }
-    println!("sent_frames={sent_frames}");
-    println!("sent_packets={sent_packets}");
+    Ok(format!(
+        "Đã gửi hình tới {target}: sent_frames={sent_frames}, sent_packets={sent_packets}"
+    ))
+}
+
+fn run_net_send_mode(args: &[String]) -> Result<(), String> {
+    let target = get_arg(args, "--target").unwrap_or_else(|| "127.0.0.1:9999".to_string());
+    let summary = run_net_send_capture(&target)?;
+    println!("{summary}");
     Ok(())
 }
