@@ -3,6 +3,8 @@ use std::net::TcpListener;
 
 use crate::{PREVIEW_HTML, run_local_loop_mode_capture, run_loopback_mode_capture};
 
+const FAVICON: &[u8] = include_bytes!("../app.ico");
+
 pub fn serve() -> Result<(), String> {
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Không mở cổng nội bộ: {e}"))?;
@@ -28,6 +30,17 @@ pub fn serve() -> Result<(), String> {
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .unwrap_or("/");
+
+        if path == "/favicon.ico" {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/x-icon\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                FAVICON.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(FAVICON);
+            let _ = stream.flush();
+            continue;
+        }
 
         let (status, content_type, body) = match path {
             "/" | "/index.html" => (

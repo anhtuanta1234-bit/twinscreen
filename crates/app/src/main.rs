@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 //! Tiến trình lõi của TwinScreen: tray icon, vòng đời, điều phối hai vai trò.
 
 use std::net::UdpSocket;
