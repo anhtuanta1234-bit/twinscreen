@@ -1,6 +1,7 @@
 //! Tiến trình lõi của TwinScreen: tray icon, vòng đời, điều phối hai vai trò.
 
 use std::net::UdpSocket;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use twinscreen_platform::{
@@ -15,10 +16,32 @@ use twinscreen_proto::udp::{
 };
 use twinscreen_secure::{SessionCipher, derive_session_key, nonce_from_packet};
 
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL, MessageBoxW,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HMENU,
+    IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW,
+    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
+
+const ID_BTN_LOCAL: isize = 1001;
+const ID_BTN_LOOPBACK: isize = 1002;
+const ID_BTN_SEND: isize = 1003;
+const ID_BTN_RECV: isize = 1004;
+const ID_EDIT_LOG: isize = 2001;
+const ID_EDIT_IP: isize = 2002;
+const ID_EDIT_PORT: isize = 2003;
+const WM_APP_RESULT: u32 = WM_APP + 1;
+
+static RESULT_TEXT: OnceLock<Mutex<String>> = OnceLock::new();
+static LOG_HWND: OnceLock<isize> = OnceLock::new();
+
+fn result_store() -> &'static Mutex<String> {
+    RESULT_TEXT.get_or_init(|| Mutex::new(String::new()))
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -35,7 +58,6 @@ fn main() {
     };
     if let Err(e) = res {
         eprintln!("Lỗi: {e}");
-        show_msg("TwinScreen - Lỗi", &format!("Lỗi: {e}"));
         std::process::exit(1);
     }
 }
@@ -48,63 +70,354 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-fn show_msg(title: &str, text: &str) {
-    let t = to_wide(title);
-    let m = to_wide(text);
-    unsafe {
-        let _ = MessageBoxW(
-            None,
-            PCWSTR(m.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
-}
-
-fn ask_yes_no_cancel(title: &str, text: &str) -> u32 {
-    let t = to_wide(title);
-    let m = to_wide(text);
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(m.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            MB_YESNOCANCEL | MB_ICONINFORMATION,
-        )
-        .0 as u32
-    }
-}
-
 fn run_gui_mode() -> Result<(), String> {
-    loop {
-        let choice = ask_yes_no_cancel(
-            "TwinScreen (bản thử nghiệm)",
-            "TwinScreen - bản xem trước (chưa hoàn chỉnh)\n\nBấm YES = Chạy thử local-loop (capture/encode/decode)\nBấm NO = Chạy thử loopback (mã hóa + phân mảnh + decode)\nBấm CANCEL = Thoát\n\nLưu ý: chưa có kết nối 2 máy thật, chưa cài driver ảo, chưa render màn hình mở rộng. [CẦN NGƯỜI TEST]",
-        );
-        // IDYES=6, IDNO=7, IDCANCEL=2
-        if choice == 6 {
-            show_msg(
-                "TwinScreen",
-                "Đang chạy local-loop... Bấm OK để bắt đầu (có thể mất vài giây).",
-            );
-            match run_local_loop_mode_capture() {
-                Ok(s) => show_msg("Kết quả local-loop", &s),
-                Err(e) => show_msg("Lỗi local-loop", &e),
-            }
-        } else if choice == 7 {
-            show_msg(
-                "TwinScreen",
-                "Đang chạy loopback... Bấm OK để bắt đầu (có thể mất vài giây).",
-            );
-            match run_loopback_mode_capture() {
-                Ok(s) => show_msg("Kết quả loopback", &s),
-                Err(e) => show_msg("Lỗi loopback", &e),
-            }
-        } else {
-            break;
+    unsafe {
+        let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let class_name = w!("TwinScreenMainWindow");
+        let wc = WNDCLASSW {
+            hCursor: LoadCursorW(None, IDC_ARROW).map_err(|e| format!("LoadCursorW: {e}"))?,
+            hInstance: HINSTANCE(hinstance.0),
+            lpszClassName: class_name,
+            lpfnWndProc: Some(wndproc),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH::default(),
+            ..Default::default()
+        };
+        let atom = RegisterClassW(&wc);
+        if atom == 0 {
+            return Err("Không đăng ký được lớp cửa sổ".to_string());
+        }
+        let title = to_wide("TwinScreen - Màn hình mở rộng qua WiFi (bản xem trước)");
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            860,
+            620,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW: {e}"))?;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
     Ok(())
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let _ = create_controls(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as isize;
+            match id {
+                ID_BTN_LOCAL => start_task(
+                    "Đang chạy local-loop... vui lòng đợi.\r\n",
+                    TaskKind::LocalLoop,
+                ),
+                ID_BTN_LOOPBACK => start_task(
+                    "Đang chạy loopback (mã hóa + phân mảnh + decode)... vui lòng đợi.\r\n",
+                    TaskKind::Loopback,
+                ),
+                ID_BTN_SEND => set_status(
+                    "Chưa sẵn sàng: cần máy thứ hai/driver/mạng thật. (CLI: --net-send --target IP:PORT) [CẦN NGƯỜI TEST]",
+                ),
+                ID_BTN_RECV => set_status(
+                    "Chưa sẵn sàng: cần máy thứ hai/driver/mạng thật. (CLI: --net-recv --port PORT) [CẦN NGƯỜI TEST]",
+                ),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_RESULT => {
+            if let Ok(g) = result_store().lock() {
+                set_status(&g);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TaskKind {
+    LocalLoop,
+    Loopback,
+}
+
+fn start_task(msg: &str, kind: TaskKind) {
+    set_status(msg);
+    std::thread::spawn(move || {
+        let text = match kind {
+            TaskKind::LocalLoop => {
+                run_local_loop_mode_capture().unwrap_or_else(|e| format!("Lỗi: {e}"))
+            }
+            TaskKind::Loopback => {
+                run_loopback_mode_capture().unwrap_or_else(|e| format!("Lỗi: {e}"))
+            }
+        };
+        if let Ok(mut g) = result_store().lock() {
+            *g = text;
+        }
+        if let Some(h) = LOG_HWND.get() {
+            unsafe {
+                let _ = PostMessageW(HWND(*h as _), WM_APP_RESULT, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
+    let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+    let hinst = HINSTANCE(hinstance.0);
+    let btn = w!("BUTTON");
+    let stat = w!("STATIC");
+    let edit = w!("EDIT");
+
+    mk(
+        hwnd,
+        hinst,
+        stat,
+        "TwinScreen - Biến laptop thứ hai thành màn hình mở rộng (bản xem trước)",
+        20,
+        15,
+        800,
+        24,
+        0,
+        0,
+        0,
+    );
+    mk(
+        hwnd,
+        hinst,
+        stat,
+        "Trạng thái: Chưa kết nối (chưa cần máy thứ hai/driver để xem giao diện).",
+        20,
+        42,
+        800,
+        22,
+        0,
+        0,
+        0,
+    );
+
+    mk(
+        hwnd,
+        hinst,
+        stat,
+        "Máy này (Gửi màn hình):",
+        20,
+        78,
+        300,
+        22,
+        0,
+        0,
+        0,
+    );
+    mk(hwnd, hinst, stat, "IP máy nhận:", 20, 106, 90, 22, 0, 0, 0);
+    mk(
+        hwnd,
+        hinst,
+        edit,
+        "127.0.0.1",
+        115,
+        102,
+        160,
+        26,
+        ID_EDIT_IP,
+        0x00010000,
+        0x00000200,
+    );
+    mk(hwnd, hinst, stat, "Cổng:", 290, 106, 45, 22, 0, 0, 0);
+    mk(
+        hwnd,
+        hinst,
+        edit,
+        "9999",
+        340,
+        102,
+        80,
+        26,
+        ID_EDIT_PORT,
+        0x00010000,
+        0x00000200,
+    );
+    mk(
+        hwnd,
+        hinst,
+        btn,
+        "Bắt đầu gửi (chưa sẵn sàng)",
+        440,
+        100,
+        240,
+        30,
+        ID_BTN_SEND,
+        0x00010000,
+        0,
+    );
+
+    mk(
+        hwnd,
+        hinst,
+        stat,
+        "Máy khác (Nhận màn hình):",
+        20,
+        145,
+        300,
+        22,
+        0,
+        0,
+        0,
+    );
+    mk(
+        hwnd,
+        hinst,
+        btn,
+        "Bắt đầu nhận (chưa sẵn sàng)",
+        440,
+        140,
+        240,
+        30,
+        ID_BTN_RECV,
+        0x00010000,
+        0,
+    );
+
+    mk(
+        hwnd,
+        hinst,
+        stat,
+        "Chức năng chạy thử ngay (1 máy, không cần driver/máy thứ hai):",
+        20,
+        190,
+        700,
+        22,
+        0,
+        0,
+        0,
+    );
+    mk(
+        hwnd,
+        hinst,
+        btn,
+        "Chạy thử local-loop",
+        20,
+        218,
+        200,
+        34,
+        ID_BTN_LOCAL,
+        0x00010000,
+        0,
+    );
+    mk(
+        hwnd,
+        hinst,
+        btn,
+        "Chạy thử loopback (mã hóa)",
+        240,
+        218,
+        240,
+        34,
+        ID_BTN_LOOPBACK,
+        0x00010000,
+        0,
+    );
+
+    mk(
+        hwnd,
+        hinst,
+        stat,
+        "Nhật ký / kết quả:",
+        20,
+        268,
+        200,
+        22,
+        0,
+        0,
+        0,
+    );
+    let log = mk(
+        hwnd,
+        hinst,
+        edit,
+        "TwinScreen đã sẵn sàng (bản xem trước).\r\n\r\n- Đây là giao diện xem trước, chưa kết nối 2 máy thật.\r\n- Bấm 'Chạy thử local-loop' để đo capture/encode/decode trên máy này.\r\n- Bấm 'Chạy thử loopback' để thử phân mảnh + mã hóa AES-GCM + decode.\r\n- Các nút Gửi/Nhận sẽ dùng khi có máy thứ hai và hoàn thiện mạng/driver.\r\n\r\n[CẦN NGƯỜI TEST] Kết nối 2 máy thật, driver ảo MttVDD, ký driver/đóng gói sẽ làm sau.\r\n",
+        20,
+        292,
+        800,
+        260,
+        ID_EDIT_LOG,
+        0x0004u32 | 0x0040u32 | 0x0800u32 | 0x00200000u32 | 0x00010000u32,
+        0x00000200,
+    );
+
+    let _ = LOG_HWND.set(log.0 as isize);
+    let _ = SendMessageW(
+        log,
+        0x00CFu32, /* EM_SETREADONLY */
+        WPARAM(1),
+        LPARAM(0),
+    );
+    Ok(())
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mk(
+    parent: HWND,
+    hinst: HINSTANCE,
+    class: PCWSTR,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: isize,
+    extra_style: u32,
+    ex: u32,
+) -> HWND {
+    let txt = to_wide(text);
+    let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(extra_style);
+    let exs = WINDOW_EX_STYLE(ex);
+    let res = CreateWindowExW(
+        exs,
+        class,
+        PCWSTR(txt.as_ptr()),
+        style,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        HMENU(id as _),
+        hinst,
+        None,
+    );
+    res.unwrap_or_default()
+}
+
+fn set_status(text: &str) {
+    if let Some(h) = LOG_HWND.get() {
+        let w = to_wide(text);
+        unsafe {
+            let _ = SetWindowTextW(HWND(*h as _), PCWSTR(w.as_ptr()));
+        }
+    }
 }
 
 fn get_arg(args: &[String], key: &str) -> Option<String> {
@@ -145,31 +458,33 @@ fn run_local_loop_mode() -> Result<(), String> {
 fn run_local_loop_mode_capture() -> Result<String, String> {
     let r = run_local_loop_baseline(120).map_err(|e| e.to_string())?;
     let mut s = String::new();
-    s.push_str("Kết quả local-loop (baseline, 1 máy)\n");
+    s.push_str("Kết quả local-loop (baseline, 1 máy)\r\n");
     s.push_str(&format!(
-        "captured={}\nencoded={}\ndecoded={}\n",
+        "captured={}\r\nencoded={}\r\ndecoded={}\r\n",
         r.captured, r.encoded, r.decoded
     ));
     if r.captured > 0 {
         s.push_str(&format!(
-            "capture_avg_ms={:.3}\nconvert_avg_ms={:.3}\n",
+            "capture_avg_ms={:.3}\r\nconvert_avg_ms={:.3}\r\n",
             r.capture_ms_total / r.captured as f64,
             r.convert_ms_total / r.captured as f64
         ));
     }
     if r.encoded > 0 {
         s.push_str(&format!(
-            "encode_avg_ms={:.3}\n",
+            "encode_avg_ms={:.3}\r\n",
             r.encode_ms_total / r.encoded as f64
         ));
     }
     if r.decoded > 0 {
         s.push_str(&format!(
-            "decode_avg_ms={:.3}\n",
+            "decode_avg_ms={:.3}\r\n",
             r.decode_ms_total / r.decoded as f64
         ));
     }
-    s.push_str("\nGhi chú: baseline CPU/sync, chưa phải đường GPU tối ưu (D014). [CẦN NGƯỜI TEST]");
+    s.push_str(
+        "\r\nGhi chú: baseline CPU/sync, chưa phải đường GPU tối ưu (D014). [CẦN NGƯỜI TEST]\r\n",
+    );
     Ok(s)
 }
 
@@ -280,7 +595,7 @@ fn run_loopback_mode_capture() -> Result<String, String> {
         }
     }
     Ok(format!(
-        "Kết quả loopback (mã hóa + phân mảnh UDP + ráp mảnh + decode, 1 máy)\ncaptured={captured}\nencoded={encoded}\npackets={packets}\nreassembled={reassembled}\ndecoded={decoded}\nmax_payload={max_payload}\n\nGhi chú: không socket thật/không render/không 2 máy. [CẦN NGƯỜI TEST]"
+        "Kết quả loopback (mã hóa + phân mảnh UDP + ráp mảnh + decode, 1 máy)\r\ncaptured={captured}\r\nencoded={encoded}\r\npackets={packets}\r\nreassembled={reassembled}\r\ndecoded={decoded}\r\nmax_payload={max_payload}\r\n\r\nGhi chú: không socket thật/không render/không 2 máy. [CẦN NGƯỜI TEST]\r\n"
     ))
 }
 
