@@ -105,6 +105,11 @@ fn json_string(s: &str) -> String {
     out
 }
 
+fn screen_size() -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
 fn open_app_window(url: &str) -> Result<(), String> {
     let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
     let edge2 = r"C:\Program Files\Microsoft\Edge\Application\msedge.exe";
@@ -116,8 +121,16 @@ fn open_app_window(url: &str) -> Result<(), String> {
         None
     };
     if let Some(b) = browser {
+        let (win_w, win_h) = (980, 640);
+        let (sw, sh) = screen_size();
+        let x = (sw - win_w).max(0) / 2;
+        let y = (sh - win_h).max(0) / 2;
         std::process::Command::new(b)
-            .args([format!("--app={url}"), "--window-size=1240,820".to_string()])
+            .args([
+                format!("--app={url}"),
+                format!("--window-size={win_w},{win_h}"),
+                format!("--window-position={x},{y}"),
+            ])
             .spawn()
             .map_err(|e| format!("Không mở được giao diện: {e}"))?;
     } else {

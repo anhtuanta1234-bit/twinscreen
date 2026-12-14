@@ -7,195 +7,308 @@
   <link rel="icon" href="/favicon.ico" type="image/x-icon" />
   <style>
     :root{
-      --bg:#0b1020; --bg2:#121a2f; --card:#151d35cc; --card2:#18233f;
-      --line:#2a355a; --text:#ecf2ff; --muted:#a9b7d6;
-      --pri:#5b8cff; --pri2:#7aa2ff; --ok:#35c98b; --warn:#ffbf69;
-      --danger:#ff6b7a; --shadow:0 10px 30px rgba(0,0,0,.28);
-      --radius:18px;
+      --bg:#ffffff; --side:#f2f7fc; --card:#eef4fa; --card2:#f7fbff;
+      --line:#e1ebf4; --text:#1d2b3a; --muted:#7d8fa3; --muted2:#9fb0c2;
+      --pri:#2f9bff; --pri-dark:#1b8bf5; --pri-soft:#bfe2ff;
+      --ok:#2fbf71; --warn:#f5a623;
+      --radius:14px; --shadow:0 12px 40px rgba(35,85,140,.16);
     }
-    *{box-sizing:border-box} body{margin:0;font-family:Segoe UI,Inter,system-ui,-apple-system,sans-serif;background:radial-gradient(1200px 500px at 10% -10%,#223a7a55,transparent),linear-gradient(180deg,#0a1020,#0d1428 40%,#0a1020);color:var(--text);min-height:100vh}
-    .wrap{max-width:1180px;margin:0 auto;padding:28px 22px 40px}
-    .top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px}
-    .brand{display:flex;align-items:center;gap:14px}
-    .logo{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,#6ea0ff,#4f7df0 45%,#35c98b);box-shadow:0 8px 24px rgba(91,140,255,.35);display:grid;place-items:center;font-weight:800;font-size:20px}
-    h1{margin:0;font-size:28px;letter-spacing:.2px} .sub{color:var(--muted);margin-top:4px;font-size:14px}
-    .pill{padding:8px 14px;border-radius:999px;background:#1a2442;border:1px solid #31406f;color:#cfe0ff;font-size:13px;display:inline-flex;align-items:center;gap:8px}
-    .dot{width:9px;height:9px;border-radius:50%;background:var(--warn);box-shadow:0 0 0 4px rgba(255,191,105,.12)}
-    .grid{display:grid;grid-template-columns:1.2fr .8fr;gap:18px}
-    .card{background:linear-gradient(180deg,var(--card),#121a2fe8);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);backdrop-filter:blur(6px)}
-    .card .hd{padding:18px 20px 0;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-    .card h2{margin:0;font-size:18px} .card p{margin:6px 0 0;color:var(--muted);font-size:13px;line-height:1.5}
-    .card .bd{padding:18px 20px 20px}
-    .row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+    *{box-sizing:border-box}
+    html,body{height:100%}
+    body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:#e8eff6;color:var(--text);display:grid;place-items:center}
+    .app{width:980px;height:640px;max-width:100vw;max-height:100vh;background:var(--bg);display:flex;overflow:hidden;border-radius:10px;box-shadow:var(--shadow)}
+    /* ===== Sidebar trái (giống mẫu DeskIn) ===== */
+    .side{width:248px;flex:0 0 248px;background:var(--side);padding:26px 16px 16px;display:flex;flex-direction:column}
+    .brand{padding:2px 10px 0}
+    .ver{font-size:11px;color:var(--muted2);text-align:right;margin-bottom:2px}
+    .logo-row{display:flex;align-items:center;gap:10px}
+    .logo{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,#5db4ff,#1f8ef5);color:#fff;display:grid;place-items:center;font-size:19px;box-shadow:0 6px 16px rgba(47,155,255,.35)}
+    .logo-name{font-size:25px;font-weight:800;letter-spacing:.2px;color:#20344a}
+    .logo-name span{color:var(--pri)}
+    .nav{margin-top:30px;display:grid;gap:6px}
+    .nav button{display:flex;align-items:center;gap:12px;width:100%;padding:13px 16px;border:0;border-radius:12px;background:transparent;color:#5b7187;font-size:15px;font-weight:600;cursor:pointer;text-align:left;transition:.15s}
+    .nav button:hover{background:#e7f0f9}
+    .nav button.active{background:#fff;color:var(--pri-dark);box-shadow:0 2px 10px rgba(35,85,140,.08)}
+    .nav .ic{width:22px;text-align:center;font-size:17px;flex:0 0 22px}
+    .side-foot{margin-top:auto}
+    .me{display:flex;align-items:center;gap:10px;padding:6px 10px 12px}
+    .avatar{width:38px;height:38px;border-radius:10px;background:var(--pri);color:#fff;display:grid;place-items:center;font-size:18px}
+    .me .nm{font-size:14px;font-weight:700;color:#33465c}
+    .me .tag{display:inline-block;margin-top:2px;font-size:10px;font-weight:700;color:#fff;background:var(--pri);border-radius:5px;padding:1px 7px}
+    .side-btn{width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;background:#fff;color:#5b7187;font-size:13px;cursor:pointer}
+    .side-btn:hover{border-color:var(--pri-soft);color:var(--pri-dark)}
+    /* ===== Nội dung phải ===== */
+    .main{flex:1;padding:30px 34px 22px;overflow-y:auto;background:#fff}
+    .main h2{margin:0 0 16px;font-size:21px;color:#20344a}
+    .main h2.mt{margin-top:28px}
+    .two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+    .box{background:var(--card);border-radius:var(--radius);padding:16px 18px}
+    .box .lb{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}
+    .box .val{margin-top:8px;font-size:24px;font-weight:600;letter-spacing:1px;color:#20344a;display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .box .val.mono{font-family:Consolas,ui-monospace,monospace;font-size:21px}
+    .icon-btn{border:0;background:transparent;cursor:pointer;color:#8aa0b5;font-size:16px;padding:4px 6px;border-radius:8px}
+    .icon-btn:hover{color:var(--pri-dark);background:#fff}
+    .switch{margin-left:auto;width:38px;height:21px;border-radius:999px;background:var(--pri);position:relative;cursor:pointer;flex:0 0 38px}
+    .switch::after{content:"";position:absolute;top:2.5px;right:3px;width:16px;height:16px;border-radius:50%;background:#fff}
+    .check{display:flex;gap:9px;align-items:flex-start;margin-top:14px;font-size:13.5px;color:#5b7187;line-height:1.5}
+    .check input{margin-top:3px;width:15px;height:15px;accent-color:var(--pri)}
+    .connect-row{display:flex;gap:12px;margin-top:4px}
+    .connect-row input{flex:1;padding:15px 16px;border:1.5px solid var(--line);border-radius:12px;font-size:15px;outline:none;color:var(--text);background:#fff;transition:.15s}
+    .connect-row input:focus{border-color:var(--pri);box-shadow:0 0 0 4px rgba(47,155,255,.14)}
+    .btn-conn{padding:0 34px;border:0;border-radius:12px;background:var(--pri-soft);color:#fff;font-size:16px;font-weight:700;cursor:pointer;transition:.15s}
+    .btn-conn:hover{background:var(--pri)}
+    .radios{display:flex;gap:26px;margin-top:16px;font-size:14.5px;color:#33465c}
+    .radios label{display:flex;align-items:center;gap:8px;cursor:pointer}
+    .radios input{width:17px;height:17px;accent-color:var(--pri)}
+    .ready{margin-top:14px;font-size:13.5px;color:#6d8398;display:flex;align-items:center;gap:7px}
+    .ready .shield{color:var(--ok);font-size:15px}
+    .banner{margin-top:24px;border-radius:var(--radius);padding:18px 20px;background:linear-gradient(90deg,#e8f4ff,#f2f9ff);border:1px solid #d7e9fb;display:flex;align-items:center;gap:16px}
+    .banner .t1{font-size:16px;font-weight:800;color:#20344a}
+    .banner .t2{font-size:13px;color:#5b7187;margin-top:3px;line-height:1.55}
+    .banner .btn-white{margin-left:auto;flex:0 0 auto;padding:11px 20px;border:0;border-radius:999px;background:#fff;color:var(--pri-dark);font-weight:700;font-size:14px;cursor:pointer;box-shadow:0 4px 14px rgba(35,85,140,.12)}
+    .banner .btn-white:hover{color:#0f6fd6}
+    .hint{font-size:12.5px;color:var(--muted2);margin-top:10px;line-height:1.6}
+    .status-line{margin-top:18px;padding:12px 16px;border-radius:12px;background:var(--card2);border:1px solid var(--line);font-size:13.5px;color:#5b7187;display:flex;gap:10px;align-items:center}
+    .dot{width:9px;height:9px;border-radius:50%;background:var(--warn);flex:0 0 9px}
+    .dot.ok{background:var(--ok)}
+    .row-btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+    .btn{padding:12px 18px;border-radius:11px;border:1px solid var(--line);background:#fff;color:#33465c;font-size:14px;font-weight:700;cursor:pointer;transition:.15s}
+    .btn:hover{border-color:var(--pri-soft);color:var(--pri-dark);transform:translateY(-1px)}
+    .btn-pri{background:var(--pri);border-color:var(--pri);color:#fff}
+    .btn-pri:hover{background:var(--pri-dark);color:#fff}
+    .logbox{margin-top:14px;background:#f4f9fd;border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-height:210px;font-family:Consolas,ui-monospace,monospace;font-size:12.5px;line-height:1.75;color:#3d5872;white-space:pre-wrap}
     .field{margin-bottom:14px}
-    label{display:block;font-size:13px;color:#d7e4ff;margin-bottom:7px;font-weight:600}
-    input,select{width:100%;padding:13px 14px;border-radius:12px;border:1px solid #34456f;background:#0f1730;color:var(--text);outline:none;font-size:14px;transition:.18s}
-    input:focus,select:focus{border-color:#6a95ff;box-shadow:0 0 0 4px rgba(91,140,255,.14)}
-    .hint{font-size:12px;color:var(--muted);margin-top:6px}
-    .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:8px}
-    .btn{border:0;border-radius:12px;padding:12px 16px;font-size:14px;font-weight:700;cursor:pointer;transition:.18s;display:inline-flex;align-items:center;gap:8px}
-    .btn:hover{transform:translateY(-1px)} .btn:active{transform:translateY(0)}
-    .btn-pri{background:linear-gradient(180deg,var(--pri2),var(--pri));color:white;box-shadow:0 8px 20px rgba(91,140,255,.28)}
-    .btn-sec{background:#1a2544;color:#e7efff;border:1px solid #36508a}
-    .btn-ghost{background:transparent;color:#d6e4ff;border:1px solid #34456f}
-    .btn-ok{background:linear-gradient(180deg,#49d89a,#2fbe82);color:#062516}
-    .status{display:grid;gap:12px}
-    .stat{padding:14px 14px;border-radius:14px;background:#101935;border:1px solid #2a365d}
-    .stat .k{font-size:12px;color:var(--muted);margin-bottom:6px} .stat .v{font-size:15px;font-weight:700}
-    .badge{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;font-size:12px;font-weight:700}
-    .b-warn{background:#3a2f14;color:#ffd58f;border:1px solid #6a5420}
-    .b-ok{background:#123225;color:#8ef0c4;border:1px solid #1f6a4e}
-    .log{margin-top:18px}
-    .logbox{background:#0a1122;border:1px solid #2a365d;border-radius:14px;padding:14px;min-height:170px;font-family:Consolas,ui-monospace,monospace;font-size:12.5px;line-height:1.7;color:#cfe0ff;white-space:pre-wrap}
-    .muted{color:var(--muted)}
-    .split{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}
-    .mini{padding:14px 16px;border-radius:14px;background:#101935;border:1px solid #2a365d}
-    .mini h3{margin:0 0 6px;font-size:14px} .mini p{margin:0;color:var(--muted);font-size:13px;line-height:1.6}
-    .footer{margin-top:18px;color:#93a6cb;font-size:12px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
-    .hero-note{margin-top:14px;padding:12px 14px;border-radius:12px;background:#13203f;border:1px dashed #3a5592;color:#cfe0ff;font-size:13px;line-height:1.6}
-    @media (max-width:980px){.grid,.split,.row{grid-template-columns:1fr}.top{flex-direction:column;align-items:flex-start}}
+    .field label{display:block;font-size:13.5px;font-weight:600;color:#33465c;margin-bottom:7px}
+    .field select,.field input{width:100%;padding:13px 14px;border:1.5px solid var(--line);border-radius:11px;font-size:14px;outline:none;background:#fff;color:var(--text)}
+    .field select:focus,.field input:focus{border-color:var(--pri);box-shadow:0 0 0 4px rgba(47,155,255,.14)}
+    .mini{padding:16px 18px;border-radius:var(--radius);background:var(--card2);border:1px solid var(--line);margin-bottom:12px}
+    .mini h3{margin:0 0 6px;font-size:15px;color:#20344a}
+    .mini p{margin:0;font-size:13.5px;color:#5b7187;line-height:1.6}
+    .btn-conn.ready{background:var(--pri)}
+    .btn-conn.ready:hover{background:var(--pri-dark)}
+    .tgl-row{display:flex;align-items:center;gap:12px;padding:14px 18px;border-radius:var(--radius);background:var(--card2);border:1px solid var(--line);margin-bottom:12px}
+    .tgl-row .tt{font-size:14.5px;font-weight:700;color:#20344a}
+    .tgl-row .ts{font-size:12.5px;color:#7d8fa3;margin-top:2px;line-height:1.5}
+    .tgl{margin-left:auto;width:44px;height:24px;border-radius:999px;background:#cbd9e8;position:relative;cursor:pointer;flex:0 0 44px;transition:.15s}
+    .tgl::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.15s}
+    .tgl.on{background:var(--pri)}
+    .tgl.on::after{left:23px}
+    .dev-row{display:flex;align-items:center;gap:12px;padding:13px 16px;border-radius:12px;background:#fff;border:1px solid var(--line);margin-top:10px}
+    .dev-row .dic{width:38px;height:38px;border-radius:10px;background:var(--card);display:grid;place-items:center;font-size:18px}
+    .dev-row .dn{font-size:14.5px;font-weight:700;color:#20344a}
+    .dev-row .di{font-size:12.5px;color:#7d8fa3}
+    .dev-row .btn{margin-left:auto;padding:9px 16px}
+    .panel{display:none}
+    .panel.active{display:block}
+    ::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#cfdfef;border-radius:8px}
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="top">
+  <div class="app">
+    <!-- Sidebar -->
+    <aside class="side">
       <div class="brand">
-        <div class="logo">T</div>
-        <div>
-          <h1>TwinScreen</h1>
-          <div class="sub">Biến laptop thứ hai thành màn hình mở rộng qua WiFi — nhanh, nhẹ, dễ dùng.</div>
+        <div class="ver">v0.1.0</div>
+        <div class="logo-row">
+          <div class="logo">▣</div>
+          <div class="logo-name">Twin<span>Screen</span></div>
         </div>
       </div>
-      <div class="pill"><span class="dot" id="dot"></span><span id="pillText">Chưa kết nối (bản xem trước)</span></div>
-    </div>
-
-    <div class="grid">
-      <div class="card">
-        <div class="hd">
+      <nav class="nav">
+        <button class="active" data-panel="home" onclick="showPanel('home',this)"><span class="ic">🖥️</span> Mở rộng màn hình</button>
+        <button data-panel="devices" onclick="showPanel('devices',this)"><span class="ic">💻</span> Thiết bị của tôi</button>
+        <button data-panel="test" onclick="showPanel('test',this)"><span class="ic">⚡</span> Chạy thử</button>
+        <button data-panel="settings" onclick="showPanel('settings',this)"><span class="ic">⚙️</span> Cài đặt</button>
+      </nav>
+      <div class="side-foot">
+        <div class="me">
+          <div class="avatar">👤</div>
           <div>
-            <h2>Kết nối màn hình</h2>
-            <p>Chọn vai trò cho máy này, nhập địa chỉ máy còn lại rồi bấm kết nối. (Giao diện xem trước — chưa cần máy thứ hai.)</p>
-          </div>
-          <span class="badge b-warn" id="modeBadge">Bản xem trước</span>
-        </div>
-        <div class="bd">
-          <div class="row">
-            <div class="field">
-              <label for="role">Vai trò của máy này</label>
-              <select id="role">
-                <option value="send">Máy gửi (chia sẻ màn hình)</option>
-                <option value="recv">Máy nhận (màn hình mở rộng)</option>
-              </select>
-              <div class="hint">Máy gửi là máy chính; máy nhận là laptop phụ.</div>
-            </div>
-            <div class="field">
-              <label for="quality">Chất lượng</label>
-              <select id="quality">
-                <option value="balanced" selected>Cân bằng (khuyên dùng)</option>
-                <option value="sharp">Nét hơn (tốn băng thông hơn)</option>
-                <option value="smooth">Mượt hơn (ưu tiên độ trễ thấp)</option>
-              </select>
-              <div class="hint">Có thể đổi sau khi kết nối.</div>
-            </div>
-          </div>
-          <div class="row">
-            <div class="field">
-              <label for="ip">Địa chỉ IP máy còn lại</label>
-              <input id="ip" value="192.168.1.10" placeholder="Ví dụ: 192.168.1.10" />
-            </div>
-            <div class="field">
-              <label for="port">Cổng</label>
-              <input id="port" value="9999" placeholder="9999" />
-            </div>
-          </div>
-          <div class="field">
-            <label for="pin">Mã PIN ghép cặp (6 số)</label>
-            <input id="pin" value="123456" placeholder="Nhập mã PIN" />
-            <div class="hint">PIN dùng để ghép cặp an toàn giữa 2 máy (sẽ hoạt động khi có máy thứ hai).</div>
-          </div>
-          <div class="actions">
-            <button class="btn btn-pri" onclick="fakeConnect()">Kết nối</button>
-            <button class="btn btn-sec" onclick="fakeDiscover()">Tìm máy trong mạng</button>
-            <button class="btn btn-ghost" onclick="runLocal()">Chạy thử local-loop</button>
-            <button class="btn btn-ghost" onclick="runLoopback()">Chạy thử loopback</button>
-          </div>
-          <div class="hero-note">
-            <strong>Lưu ý:</strong> Đây là bản xem trước giao diện. Các nút “Kết nối/Tìm máy” đang ở chế độ minh họa (chưa cần máy thứ hai). Phần kết nối thật, driver ảo MttVDD và đóng gói sẽ hoàn thiện ở bước sau.
+            <div class="nm">Máy này</div>
+            <span class="tag">Miễn phí</span>
           </div>
         </div>
+        <button class="side-btn" onclick="showPanel('test',document.querySelector('[data-panel=test]'))">Trung tâm chạy thử</button>
       </div>
+    </aside>
 
-      <div class="card">
-        <div class="hd">
+    <!-- Nội dung -->
+    <main class="main">
+      <!-- ===== Panel: Mở rộng màn hình ===== -->
+      <section class="panel active" id="panel-home">
+        <h2>Thiết bị này</h2>
+        <div class="two">
+          <div class="box">
+            <div class="lb">Mã thiết bị</div>
+            <div class="val"><span id="devCode">--- --- ---</span><button class="icon-btn" title="Sao chép" onclick="copyText(document.getElementById('devCode').textContent.replaceAll(' ',''))">⧉</button></div>
+          </div>
+          <div class="box">
+            <div class="lb">⚠️ Mã PIN ghép cặp <span class="switch" id="pinSwitch" onclick="togglePinVisible()" title="Hiện/ẩn PIN"></span></div>
+            <div class="val mono"><span id="pinText">••••••</span><span><button class="icon-btn" title="Hiện/ẩn PIN" onclick="togglePinVisible()">👁</button><button class="icon-btn" title="Đổi PIN mới" onclick="newPin()">↻</button></span></div>
+          </div>
+        </div>
+        <label class="check"><input type="checkbox" id="confirmPin" onchange="onConfirmPin()" /> Cần xác nhận PIN ở máy còn lại trước khi kết nối</label>
+
+        <h2 class="mt">Kết nối tới máy còn lại</h2>
+        <div class="connect-row">
+          <input id="target" placeholder="Nhập địa chỉ IP máy còn lại (ví dụ: 192.168.1.10)" />
+          <button class="btn-conn" id="btnConnect" onclick="fakeConnect()">Kết nối</button>
+        </div>
+        <div class="radios">
+          <label><input type="radio" name="role" value="send" checked /> Máy gửi (màn hình chính)</label>
+          <label><input type="radio" name="role" value="recv" /> Máy nhận (màn hình mở rộng)</label>
+        </div>
+        <div class="ready"><span class="shield">🛡️</span><span id="readyText">Sẵn sàng kết nối (mã hóa đầu cuối được kích hoạt) — bản xem trước giao diện</span></div>
+
+        <div class="banner">
           <div>
-            <h2>Trạng thái</h2>
-            <p>Tổng quan nhanh để bạn biết app đang ở chế độ nào.</p>
+            <div class="t1">Biến laptop thứ hai thành màn hình mở rộng</div>
+            <div class="t2">Chỉ cần cùng mạng WiFi, mở TwinScreen trên cả hai máy và kết nối bằng PIN. Không cần cáp, không cần cài thêm phần mềm khác ngoài driver màn hình ảo đã cài sẵn.</div>
           </div>
+          <button class="btn-white" onclick="fakeDiscover()">Tìm máy</button>
         </div>
-        <div class="bd status">
-          <div class="stat"><div class="k">Trạng thái kết nối</div><div class="v" id="stConn">Chưa kết nối</div></div>
-          <div class="stat"><div class="k">Thiết bị</div><div class="v" id="stDev">Chưa phát hiện máy khác</div></div>
-          <div class="stat"><div class="k">Chế độ</div><div class="v" id="stMode">Xem trước giao diện</div></div>
-          <div class="stat"><div class="k">Bảo mật</div><div class="v">AES-256-GCM + PIN (khi kết nối thật)</div></div>
-        </div>
-      </div>
-    </div>
 
-    <div class="split">
-      <div class="card">
-        <div class="hd"><div><h2>Nhật ký</h2><p>Thông tin hoạt động hiển thị ở đây.</p></div></div>
-        <div class="bd"><div class="logbox" id="log">[Sẵn sàng] TwinScreen đã mở giao diện xem trước.
-[Mẹo] Bạn có thể bấm “Chạy thử local-loop” hoặc “Chạy thử loopback” để xem luồng chẩn đoán (khi chạy qua app).
-[Chưa cần] Không cần máy thứ hai, không cần driver ở bước xem giao diện này.</div></div>
-      </div>
-      <div class="card">
-        <div class="hd"><div><h2>Tính năng dự kiến</h2><p>Những gì app sẽ có khi hoàn chỉnh.</p></div></div>
-        <div class="bd">
-          <div class="mini" style="margin-bottom:12px"><h3>🔌 Kết nối 2 máy qua WiFi</h3><p>Gửi hình màn hình sang laptop thứ hai, dùng làm màn hình mở rộng.</p></div>
-          <div class="mini" style="margin-bottom:12px"><h3>⚡ Ưu tiên mượt và nhẹ</h3><p>Tối ưu CPU/GPU/RAM, hướng tới kéo thả mượt, độ trễ thấp.</p></div>
-          <div class="mini"><h3>🔒 An toàn</h3><p>Ghép cặp bằng PIN, mã hóa dữ liệu khi truyền.</p></div>
-        </div>
-      </div>
-    </div>
+        <div class="status-line"><span class="dot" id="dot"></span><span id="statusText">Chưa kết nối — chọn vai trò, nhập địa chỉ IP máy còn lại rồi bấm “Kết nối”. (Bản xem trước: phần kết nối thật sẽ hoàn thiện tiếp.)</span></div>
+        <p class="hint">TwinScreen v0.1.0 (bản xem trước giao diện) • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói. Chưa cần máy thứ hai ở bước xem giao diện này.</p>
+      </section>
 
-    <div class="footer">
-      <div>TwinScreen v0.1.0 (bản xem trước giao diện) • [CẦN NGƯỜI TEST] kết nối 2 máy thật / driver / đóng gói</div>
-      <div class="muted">Giao diện minh họa — chưa truyền màn hình thật</div>
-    </div>
+      <!-- ===== Panel: Thiết bị của tôi ===== -->
+      <section class="panel" id="panel-devices">
+        <h2>Thiết bị của tôi</h2>
+        <div class="mini"><h3>💻 Máy này</h3><p>Mã thiết bị: <b id="devCode2">---</b> • Vai trò mặc định: <span id="roleText2">Máy gửi (màn hình chính)</span></p></div>
+        <div class="mini"><h3>🔍 Máy trong mạng LAN</h3><p id="stDev">Chưa phát hiện máy khác.</p><div id="foundList"></div></div>
+        <div class="row-btns">
+          <button class="btn btn-pri" onclick="fakeDiscover()">Tìm máy trong mạng</button>
+          <button class="btn" onclick="showPanel('home',document.querySelector('[data-panel=home]'))">Về trang kết nối</button>
+        </div>
+        <p class="hint">Danh sách máy thật sẽ hiện ở đây khi tính năng dò tìm trên mạng được hoàn thiện. Hiện tại đây là bản xem trước giao diện.</p>
+      </section>
+
+      <!-- ===== Panel: Chạy thử ===== -->
+      <section class="panel" id="panel-test">
+        <h2>Chạy thử trên máy này</h2>
+        <p style="margin:0;font-size:13.5px;color:#7d8fa3;line-height:1.6">Hai nút dưới đây chạy luồng kiểm tra thật ngay trên máy này (không cần máy thứ hai, không cần driver).</p>
+        <div class="row-btns">
+          <button class="btn btn-pri" onclick="runLocal()">Chạy thử local-loop</button>
+          <button class="btn" onclick="runLoopback()">Chạy thử loopback (mã hóa)</button>
+        </div>
+        <div class="row-btns" style="margin-top:12px">
+          <button class="btn" onclick="copyLog()">Sao chép nhật ký</button>
+          <button class="btn" onclick="clearLog()">Xóa nhật ký</button>
+        </div>
+        <div class="logbox" id="log">[Sẵn sàng] TwinScreen đã mở giao diện xem trước.
+[Mẹo] Bấm “Chạy thử local-loop” hoặc “Chạy thử loopback” để xem kết quả kiểm tra thật.</div>
+      </section>
+
+      <!-- ===== Panel: Cài đặt ===== -->
+      <section class="panel" id="panel-settings">
+        <h2>Cài đặt</h2>
+        <div class="field">
+          <label for="quality">Chất lượng hình ảnh</label>
+          <select id="quality">
+            <option value="balanced" selected>Cân bằng (khuyên dùng)</option>
+            <option value="sharp">Nét hơn (tốn băng thông hơn)</option>
+            <option value="smooth">Mượt hơn (ưu tiên độ trễ thấp)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="port">Cổng kết nối</label>
+          <input id="port" value="9999" />
+        </div>
+        <div class="tgl-row"><div><div class="tt">Tự động tìm máy trong mạng</div><div class="ts">Quét tìm TwinScreen đang mở trên cùng mạng WiFi/LAN.</div></div><div class="tgl on" onclick="this.classList.toggle('on');log('Đã đổi tùy chọn: Tự động tìm máy.')"></div></div>
+        <div class="tgl-row"><div><div class="tt">Mã hóa đầu cuối</div><div class="ts">Mã hóa AES-256-GCM toàn bộ hình ảnh truyền đi. Khuyên nên bật.</div></div><div class="tgl on" onclick="this.classList.toggle('on');log('Đã đổi tùy chọn: Mã hóa đầu cuối.')"></div></div>
+        <div class="tgl-row"><div><div class="tt">Tự mở driver màn hình ảo (máy nhận)</div><div class="ts">Tự bật driver khi có kết nối tới. Chỉ áp dụng ở bản hoàn chỉnh.</div></div><div class="tgl" onclick="this.classList.toggle('on');log('Đã đổi tùy chọn: Tự mở driver màn hình ảo (bản xem trước, chưa áp dụng thật).')"></div></div>
+        <div class="row-btns"><button class="btn btn-pri" onclick="saveSettings()">Lưu cài đặt</button></div>
+        <div class="mini" style="margin-top:14px"><h3>🔒 Bảo mật</h3><p>Ghép cặp bằng PIN 6 số, mã hóa AES-256-GCM khi truyền hình. Được kích hoạt khi kết nối thật.</p></div>
+        <div class="mini"><h3>🖥️ Driver màn hình ảo</h3><p>Ở bản hoàn chỉnh, app sẽ tự bật/tắt driver màn hình ảo phía máy nhận. Bước xem giao diện này không cần driver.</p></div>
+      </section>
+    </main>
   </div>
 
   <script>
     const logEl = document.getElementById('log');
+    let currentPin = '';
+    let pinShown = false;
+
+    function genPin(){ return String(Math.floor(100000 + Math.random()*900000)); }
+    function genCode(){
+      const d = () => String(Math.floor(100 + Math.random()*900));
+      return d() + ' ' + d() + ' ' + d();
+    }
+    function renderPin(){
+      document.getElementById('pinText').textContent = pinShown ? currentPin : '••••••';
+    }
+    function newPin(){ currentPin = genPin(); renderPin(); log('Đã tạo mã PIN ghép cặp mới.'); }
+    function togglePinVisible(){ pinShown = !pinShown; renderPin(); }
+    function copyText(t){
+      if (navigator.clipboard) navigator.clipboard.writeText(t);
+      log('Đã sao chép: ' + t);
+    }
+    function setStatus(text, ok){
+      document.getElementById('statusText').textContent = text;
+      document.getElementById('dot').className = ok ? 'dot ok' : 'dot';
+    }
+    function showPanel(name, btn){
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.getElementById('panel-' + name).classList.add('active');
+      document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+    }
     function log(msg){
       const t = new Date().toLocaleTimeString('vi-VN');
-      logEl.textContent += `\n[${t}] ${msg}`;
+      logEl.textContent += '\n[' + t + '] ' + msg;
       logEl.scrollTop = logEl.scrollHeight;
     }
-    function setPill(text, ok){
-      document.getElementById('pillText').textContent = text;
-      const dot = document.getElementById('dot');
-      dot.style.background = ok ? 'var(--ok)' : 'var(--warn)';
-      dot.style.boxShadow = ok ? '0 0 0 4px rgba(53,201,139,.12)' : '0 0 0 4px rgba(255,191,105,.12)';
+    function onConfirmPin(){
+      const v = document.getElementById('confirmPin').checked;
+      document.getElementById('readyText').textContent = v
+        ? 'Sẵn sàng kết nối — máy còn lại cần nhập đúng PIN để xác nhận'
+        : 'Sẵn sàng kết nối (mã hóa đầu cuối được kích hoạt) — bản xem trước giao diện';
+      if (v) setStatus('Đã bật xác nhận PIN: máy còn lại phải nhập đúng mã PIN.', false);
+    }
+    function saveSettings(){
+      const q = document.getElementById('quality').value;
+      const port = document.getElementById('port').value.trim() || '9999';
+      try { localStorage.setItem('ts-settings', JSON.stringify({q, port})); } catch(e) {}
+      log('Đã lưu cài đặt: chất lượng="' + q + '", cổng=' + port + '.');
+      setStatus('Đã lưu cài đặt.', true);
+    }
+    function copyLog(){
+      if (navigator.clipboard) navigator.clipboard.writeText(logEl.textContent);
+      log('Đã sao chép nhật ký.');
+    }
+    function clearLog(){ logEl.textContent = '[Sẵn sàng] Nhật ký đã được xóa.'; }
+    function connectTo(ip){
+      document.getElementById('target').value = ip;
+      updateConnectBtn();
+      showPanel('home', document.querySelector('[data-panel=home]'));
+      fakeConnect();
+    }
+    function updateConnectBtn(){
+      const has = document.getElementById('target').value.trim().length > 0;
+      document.getElementById('btnConnect').classList.toggle('ready', has);
     }
     function fakeConnect(){
-      const ip = document.getElementById('ip').value.trim();
-      const port = document.getElementById('port').value.trim();
-      const role = document.getElementById('role').value === 'send' ? 'Máy gửi' : 'Máy nhận';
-      log(`(Minh họa) Đang thử kết nối tới ${ip}:${port} với vai trò "${role}"...`);
-      setPill('Đang kết nối (minh họa)...', false);
-      document.getElementById('stConn').textContent = 'Đang thử kết nối (minh họa)';
+      const ip = document.getElementById('target').value.trim();
+      const roleEl = document.querySelector('input[name=role]:checked');
+      const role = roleEl && roleEl.value === 'recv' ? 'Máy nhận (màn hình mở rộng)' : 'Máy gửi (màn hình chính)';
+      if (!ip){ setStatus('Hãy nhập địa chỉ IP của máy còn lại trước khi bấm “Kết nối”.', false); return; }
+      setStatus('Đang thử kết nối tới ' + ip + ' với vai trò "' + role + '"... (bản xem trước)', false);
+      log('Đang thử kết nối tới ' + ip + ' với vai trò "' + role + '"...');
       setTimeout(() => {
         log('Chưa kết nối thật: cần máy thứ hai + mạng/driver hoàn thiện. Đây chỉ là xem trước giao diện.');
-        document.getElementById('stConn').textContent = 'Chưa kết nối thật (chỉ xem trước)';
-        setPill('Chưa kết nối (bản xem trước)', false);
+        setStatus('Chưa kết nối thật (chỉ xem trước) — phần kết nối 2 máy sẽ hoàn thiện tiếp.', false);
+        document.getElementById('stDev').textContent = 'Tìm thấy 1 máy (mô phỏng để bấm thử giao diện):';
+        document.getElementById('foundList').innerHTML =
+          '<div class="dev-row"><div class="dic">💻</div><div><div class="dn">Laptop phụ (mô phỏng)</div><div class="di">192.168.1.10 • TwinScreen đang mở</div></div><button class="btn btn-pri" onclick="connectTo(\'192.168.1.10\')">Kết nối</button></div>';
       }, 900);
     }
     function fakeDiscover(){
       log('Đang tìm máy trong mạng LAN... (minh họa)');
-      document.getElementById('stDev').textContent = 'Đang quét... (minh họa)';
+      document.getElementById('stDev').textContent = 'Đang quét... (bản xem trước)';
       setTimeout(() => {
         log('Không quét thật trong bản xem trước. Khi hoàn thiện sẽ hiển thị danh sách máy.');
-        document.getElementById('stDev').textContent = 'Chưa phát hiện (bản xem trước)';
+        document.getElementById('stDev').textContent = 'Chưa phát hiện máy khác (bản xem trước).';
       }, 900);
     }
     async function runLocal(){
@@ -218,6 +331,16 @@
         log('Không gọi được API nội bộ. Hãy chạy bằng TwinScreen.exe để chạy thử thật.');
       }
     }
+    // Khởi tạo mã thiết bị + PIN
+    const code = genCode();
+    document.getElementById('devCode').textContent = code;
+    document.getElementById('devCode2').textContent = code;
+    currentPin = genPin();
+    renderPin();
+    document.getElementById('target').addEventListener('input', updateConnectBtn);
+    document.querySelectorAll('input[name=role]').forEach(r => r.addEventListener('change', () => {
+      document.getElementById('roleText2').textContent = r.value === 'recv' ? 'Máy nhận (màn hình mở rộng)' : 'Máy gửi (màn hình chính)';
+    }));
   </script>
 </body>
 </html>
