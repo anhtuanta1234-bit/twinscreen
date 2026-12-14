@@ -831,6 +831,7 @@ name = "twinscreen-app"
 version = "0.1.0"
 dependencies = [
  "twinscreen-platform",
+ "twinscreen-proto",
 ]
 
 [[package]]

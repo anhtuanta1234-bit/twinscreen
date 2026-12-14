@@ -54,7 +54,10 @@ impl Reassembler {
                 first_ts_us: h.send_ts_us,
             });
         entry.frag_count = h.frag_count;
-        entry.fragments.insert(h.frag_index, pkt.payload.clone());
+        let data_len = (h.payload_len as usize).min(pkt.payload.len());
+        entry
+            .fragments
+            .insert(h.frag_index, pkt.payload[..data_len].to_vec());
         if entry.fragments.len() < entry.frag_count as usize {
             return None;
         }

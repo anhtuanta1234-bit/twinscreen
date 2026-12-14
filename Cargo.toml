@@ -17,9 +17,6 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
 
-[workspace.dependencies]
-tracing = "0.1"
-
 [profile.release]
 opt-level = 3
 lto = "thin"
