@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TwinScreen</title>
+  <style>
+    :root{
+      --bg:#0b1020; --bg2:#121a2f; --card:#151d35cc; --card2:#18233f;
+      --line:#2a355a; --text:#ecf2ff; --muted:#a9b7d6;
+      --pri:#5b8cff; --pri2:#7aa2ff; --ok:#35c98b; --warn:#ffbf69;
+      --danger:#ff6b7a; --shadow:0 10px 30px rgba(0,0,0,.28);
+      --radius:18px;
+    }
+    *{box-sizing:border-box} body{margin:0;font-family:Segoe UI,Inter,system-ui,-apple-system,sans-serif;background:radial-gradient(1200px 500px at 10% -10%,#223a7a55,transparent),linear-gradient(180deg,#0a1020,#0d1428 40%,#0a1020);color:var(--text);min-height:100vh}
+    .wrap{max-width:1180px;margin:0 auto;padding:28px 22px 40px}
+    .top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px}
+    .brand{display:flex;align-items:center;gap:14px}
+    .logo{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,#6ea0ff,#4f7df0 45%,#35c98b);box-shadow:0 8px 24px rgba(91,140,255,.35);display:grid;place-items:center;font-weight:800;font-size:20px}
+    h1{margin:0;font-size:28px;letter-spacing:.2px} .sub{color:var(--muted);margin-top:4px;font-size:14px}
+    .pill{padding:8px 14px;border-radius:999px;background:#1a2442;border:1px solid #31406f;color:#cfe0ff;font-size:13px;display:inline-flex;align-items:center;gap:8px}
+    .dot{width:9px;height:9px;border-radius:50%;background:var(--warn);box-shadow:0 0 0 4px rgba(255,191,105,.12)}
+    .grid{display:grid;grid-template-columns:1.2fr .8fr;gap:18px}
+    .card{background:linear-gradient(180deg,var(--card),#121a2fe8);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);backdrop-filter:blur(6px)}
+    .card .hd{padding:18px 20px 0;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+    .card h2{margin:0;font-size:18px} .card p{margin:6px 0 0;color:var(--muted);font-size:13px;line-height:1.5}
+    .card .bd{padding:18px 20px 20px}
+    .row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+    .field{margin-bottom:14px}
+    label{display:block;font-size:13px;color:#d7e4ff;margin-bottom:7px;font-weight:600}
+    input,select{width:100%;padding:13px 14px;border-radius:12px;border:1px solid #34456f;background:#0f1730;color:var(--text);outline:none;font-size:14px;transition:.18s}
+    input:focus,select:focus{border-color:#6a95ff;box-shadow:0 0 0 4px rgba(91,140,255,.14)}
+    .hint{font-size:12px;color:var(--muted);margin-top:6px}
+    .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:8px}
+    .btn{border:0;border-radius:12px;padding:12px 16px;font-size:14px;font-weight:700;cursor:pointer;transition:.18s;display:inline-flex;align-items:center;gap:8px}
+    .btn:hover{transform:translateY(-1px)} .btn:active{transform:translateY(0)}
+    .btn-pri{background:linear-gradient(180deg,var(--pri2),var(--pri));color:white;box-shadow:0 8px 20px rgba(91,140,255,.28)}
+    .btn-sec{background:#1a2544;color:#e7efff;border:1px solid #36508a}
+    .btn-ghost{background:transparent;color:#d6e4ff;border:1px solid #34456f}
+    .btn-ok{background:linear-gradient(180deg,#49d89a,#2fbe82);color:#062516}
+    .status{display:grid;gap:12px}
+    .stat{padding:14px 14px;border-radius:14px;background:#101935;border:1px solid #2a365d}
+    .stat .k{font-size:12px;color:var(--muted);margin-bottom:6px} .stat .v{font-size:15px;font-weight:700}
+    .badge{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;font-size:12px;font-weight:700}
+    .b-warn{background:#3a2f14;color:#ffd58f;border:1px solid #6a5420}
+    .b-ok{background:#123225;color:#8ef0c4;border:1px solid #1f6a4e}
+    .log{margin-top:18px}
+    .logbox{background:#0a1122;border:1px solid #2a365d;border-radius:14px;padding:14px;min-height:170px;font-family:Consolas,ui-monospace,monospace;font-size:12.5px;line-height:1.7;color:#cfe0ff;white-space:pre-wrap}
+    .muted{color:var(--muted)}
+    .split{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}
+    .mini{padding:14px 16px;border-radius:14px;background:#101935;border:1px solid #2a365d}
+    .mini h3{margin:0 0 6px;font-size:14px} .mini p{margin:0;color:var(--muted);font-size:13px;line-height:1.6}
+    .footer{margin-top:18px;color:#93a6cb;font-size:12px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    .hero-note{margin-top:14px;padding:12px 14px;border-radius:12px;background:#13203f;border:1px dashed #3a5592;color:#cfe0ff;font-size:13px;line-height:1.6}
+    @media (max-width:980px){.grid,.split,.row{grid-template-columns:1fr}.top{flex-direction:column;align-items:flex-start}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div class="brand">
+        <div class="logo">T</div>
+        <div>
+          <h1>TwinScreen</h1>
+          <div class="sub">Biến laptop thứ hai thành màn hình mở rộng qua WiFi — nhanh, nhẹ, dễ dùng.</div>
+        </div>
+      </div>
+      <div class="pill"><span class="dot" id="dot"></span><span id="pillText">Chưa kết nối (bản xem trước)</span></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="hd">
+          <div>
+            <h2>Kết nối màn hình</h2>
+            <p>Chọn vai trò cho máy này, nhập địa chỉ máy còn lại rồi bấm kết nối. (Giao diện xem trước — chưa cần máy thứ hai.)</p>
+          </div>
+          <span class="badge b-warn" id="modeBadge">Bản xem trước</span>
+        </div>
+        <div class="bd">
+          <div class="row">
+            <div class="field">
+              <label for="role">Vai trò của máy này</label>
+              <select id="role">
+                <option value="send">Máy gửi (chia sẻ màn hình)</option>
+                <option value="recv">Máy nhận (màn hình mở rộng)</option>
+              </select>
+              <div class="hint">Máy gửi là máy chính; máy nhận là laptop phụ.</div>
+            </div>
+            <div class="field">
+              <label for="quality">Chất lượng</label>
+              <select id="quality">
+                <option value="balanced" selected>Cân bằng (khuyên dùng)</option>
+                <option value="sharp">Nét hơn (tốn băng thông hơn)</option>
+                <option value="smooth">Mượt hơn (ưu tiên độ trễ thấp)</option>
+              </select>
+              <div class="hint">Có thể đổi sau khi kết nối.</div>
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label for="ip">Địa chỉ IP máy còn lại</label>
+              <input id="ip" value="192.168.1.10" placeholder="Ví dụ: 192.168.1.10" />
+            </div>
+            <div class="field">
+              <label for="port">Cổng</label>
+              <input id="port" value="9999" placeholder="9999" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="pin">Mã PIN ghép cặp (6 số)</label>
+            <input id="pin" value="123456" placeholder="Nhập mã PIN" />
+            <div class="hint">PIN dùng để ghép cặp an toàn giữa 2 máy (sẽ hoạt động khi có máy thứ hai).</div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-pri" onclick="fakeConnect()">Kết nối</button>
+            <button class="btn btn-sec" onclick="fakeDiscover()">Tìm máy trong mạng</button>
+            <button class="btn btn-ghost" onclick="runLocal()">Chạy thử local-loop</button>
+            <button class="btn btn-ghost" onclick="runLoopback()">Chạy thử loopback</button>
+          </div>
+          <div class="hero-note">
+            <strong>Lưu ý:</strong> Đây là bản xem trước giao diện. Các nút “Kết nối/Tìm máy” đang ở chế độ minh họa (chưa cần máy thứ hai). Phần kết nối thật, driver ảo MttVDD và đóng gói sẽ hoàn thiện ở bước sau.
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="hd">
+          <div>
+            <h2>Trạng thái</h2>
+            <p>Tổng quan nhanh để bạn biết app đang ở chế độ nào.</p>
+          </div>
+        </div>
+        <div class="bd status">
+          <div class="stat"><div class="k">Trạng thái kết nối</div><div class="v" id="stConn">Chưa kết nối</div></div>
+          <div class="stat"><div class="k">Thiết bị</div><div class="v" id="stDev">Chưa phát hiện máy khác</div></div>
+          <div class="stat"><div class="k">Chế độ</div><div class="v" id="stMode">Xem trước giao diện</div></div>
+          <div class="stat"><div class="k">Bảo mật</div><div class="v">AES-256-GCM + PIN (khi kết nối thật)</div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="hd"><div><h2>Nhật ký</h2><p>Thông tin hoạt động hiển thị ở đây.</p></div></div>
+        <div class="bd"><div class="logbox" id="log">[Sẵn sàng] TwinScreen đã mở giao diện xem trước.
+[Mẹo] Bạn có thể bấm “Chạy thử local-loop” hoặc “Chạy thử loopback” để xem luồng chẩn đoán (khi chạy qua app).
+[Chưa cần] Không cần máy thứ hai, không cần driver ở bước xem giao diện này.</div></div>
+      </div>
+      <div class="card">
+        <div class="hd"><div><h2>Tính năng dự kiến</h2><p>Những gì app sẽ có khi hoàn chỉnh.</p></div></div>
+        <div class="bd">
+          <div class="mini" style="margin-bottom:12px"><h3>🔌 Kết nối 2 máy qua WiFi</h3><p>Gửi hình màn hình sang laptop thứ hai, dùng làm màn hình mở rộng.</p></div>
+          <div class="mini" style="margin-bottom:12px"><h3>⚡ Ưu tiên mượt và nhẹ</h3><p>Tối ưu CPU/GPU/RAM, hướng tới kéo thả mượt, độ trễ thấp.</p></div>
+          <div class="mini"><h3>🔒 An toàn</h3><p>Ghép cặp bằng PIN, mã hóa dữ liệu khi truyền.</p></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div>TwinScreen v0.1.0 (bản xem trước giao diện) • [CẦN NGƯỜI TEST] kết nối 2 máy thật / driver / đóng gói</div>
+      <div class="muted">Giao diện minh họa — chưa truyền màn hình thật</div>
+    </div>
+  </div>
+
+  <script>
+    const logEl = document.getElementById('log');
+    function log(msg){
+      const t = new Date().toLocaleTimeString('vi-VN');
+      logEl.textContent += `\n[${t}] ${msg}`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function setPill(text, ok){
+      document.getElementById('pillText').textContent = text;
+      const dot = document.getElementById('dot');
+      dot.style.background = ok ? 'var(--ok)' : 'var(--warn)';
+      dot.style.boxShadow = ok ? '0 0 0 4px rgba(53,201,139,.12)' : '0 0 0 4px rgba(255,191,105,.12)';
+    }
+    function fakeConnect(){
+      const ip = document.getElementById('ip').value.trim();
+      const port = document.getElementById('port').value.trim();
+      const role = document.getElementById('role').value === 'send' ? 'Máy gửi' : 'Máy nhận';
+      log(`(Minh họa) Đang thử kết nối tới ${ip}:${port} với vai trò "${role}"...`);
+      setPill('Đang kết nối (minh họa)...', false);
+      document.getElementById('stConn').textContent = 'Đang thử kết nối (minh họa)';
+      setTimeout(() => {
+        log('Chưa kết nối thật: cần máy thứ hai + mạng/driver hoàn thiện. Đây chỉ là xem trước giao diện.');
+        document.getElementById('stConn').textContent = 'Chưa kết nối thật (chỉ xem trước)';
+        setPill('Chưa kết nối (bản xem trước)', false);
+      }, 900);
+    }
+    function fakeDiscover(){
+      log('Đang tìm máy trong mạng LAN... (minh họa)');
+      document.getElementById('stDev').textContent = 'Đang quét... (minh họa)';
+      setTimeout(() => {
+        log('Không quét thật trong bản xem trước. Khi hoàn thiện sẽ hiển thị danh sách máy.');
+        document.getElementById('stDev').textContent = 'Chưa phát hiện (bản xem trước)';
+      }, 900);
+    }
+    function runLocal(){
+      log('Yêu cầu chạy local-loop. Nếu bạn mở file này trực tiếp, hãy chạy app TwinScreen.exe để thực thi thật.');
+      alert('Đây là bản xem trước giao diện.\n\nĐể chạy thử thật, hãy mở TwinScreen.exe và bấm "Chạy thử local-loop".');
+    }
+    function runLoopback(){
+      log('Yêu cầu chạy loopback. Nếu bạn mở file này trực tiếp, hãy chạy app TwinScreen.exe để thực thi thật.');
+      alert('Đây là bản xem trước giao diện.\n\nĐể chạy thử thật, hãy mở TwinScreen.exe và bấm "Chạy thử loopback (mã hóa)".');
+    }
+  </script>
+</body>
+</html>

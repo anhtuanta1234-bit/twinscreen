@@ -53,8 +53,10 @@ fn main() {
         run_net_recv_mode(&args)
     } else if args.iter().any(|a| a == "--net-send") {
         run_net_send_mode(&args)
-    } else {
+    } else if args.iter().any(|a| a == "--native-ui") {
         run_gui_mode()
+    } else {
+        open_preview_ui()
     };
     if let Err(e) = res {
         eprintln!("Lỗi: {e}");
@@ -68,6 +70,20 @@ fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+const PREVIEW_HTML: &str = include_str!("../ui/index.html");
+
+fn open_preview_ui() -> Result<(), String> {
+    let mut path = std::env::temp_dir();
+    path.push("TwinScreen-preview-ui.html");
+    std::fs::write(&path, PREVIEW_HTML)
+        .map_err(|e| format!("Không ghi được file giao diện tạm: {e}"))?;
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", &path.to_string_lossy()])
+        .spawn()
+        .map_err(|e| format!("Không mở được trình duyệt: {e}"))?;
+    Ok(())
 }
 
 fn run_gui_mode() -> Result<(), String> {
