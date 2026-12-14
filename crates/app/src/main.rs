@@ -16,6 +16,8 @@ use twinscreen_proto::udp::{
 };
 use twinscreen_secure::{SessionCipher, derive_session_key, nonce_from_packet};
 
+mod server;
+
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -56,7 +58,7 @@ fn main() {
     } else if args.iter().any(|a| a == "--native-ui") {
         run_gui_mode()
     } else {
-        open_preview_ui()
+        server::serve()
     };
     if let Err(e) = res {
         eprintln!("Lỗi: {e}");
@@ -72,36 +74,7 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-const PREVIEW_HTML: &str = include_str!("../ui/index.html");
-
-fn open_preview_ui() -> Result<(), String> {
-    let mut path = std::env::temp_dir();
-    path.push("TwinScreen-preview-ui.html");
-    std::fs::write(&path, PREVIEW_HTML)
-        .map_err(|e| format!("Không ghi được file giao diện tạm: {e}"))?;
-    let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
-    let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
-    let edge2 = r"C:\Program Files\Microsoft\Edge\Application\msedge.exe";
-    let browser = if std::path::Path::new(edge).exists() {
-        Some(edge)
-    } else if std::path::Path::new(edge2).exists() {
-        Some(edge2)
-    } else {
-        None
-    };
-    if let Some(b) = browser {
-        std::process::Command::new(b)
-            .args([format!("--app={url}"), "--window-size=1240,820".to_string()])
-            .spawn()
-            .map_err(|e| format!("Không mở được giao diện: {e}"))?;
-    } else {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()
-            .map_err(|e| format!("Không mở được giao diện: {e}"))?;
-    }
-    Ok(())
-}
+pub(crate) const PREVIEW_HTML: &str = include_str!("../ui/index.html");
 
 fn run_gui_mode() -> Result<(), String> {
     unsafe {
@@ -488,7 +461,7 @@ fn run_local_loop_mode() -> Result<(), String> {
     Ok(())
 }
 
-fn run_local_loop_mode_capture() -> Result<String, String> {
+pub(crate) fn run_local_loop_mode_capture() -> Result<String, String> {
     let r = run_local_loop_baseline(120).map_err(|e| e.to_string())?;
     let mut s = String::new();
     s.push_str("Kết quả local-loop (baseline, 1 máy)\r\n");
@@ -521,7 +494,7 @@ fn run_local_loop_mode_capture() -> Result<String, String> {
     Ok(s)
 }
 
-fn run_loopback_mode_capture() -> Result<String, String> {
+pub(crate) fn run_loopback_mode_capture() -> Result<String, String> {
     let key = derive_session_key(b"twinscreen-loopback-test-secret").map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let mut capture = DxgiCapture::new().map_err(|e| e.to_string())?;
