@@ -62,64 +62,64 @@
         <div class="logo">T</div>
         <div>
           <h1>TwinScreen</h1>
-          <div class="sub">Biß║┐n laptop thß╗⌐ hai th├ánh m├án h├¼nh mß╗ƒ rß╗Öng qua WiFi ΓÇö nhanh, nhß║╣, dß╗à d├╣ng.</div>
+          <div class="sub">Biến laptop thứ hai thành màn hình mở rộng qua WiFi — nhanh, nhẹ, dễ dùng.</div>
         </div>
       </div>
-      <div class="pill"><span class="dot" id="dot"></span><span id="pillText">Ch╞░a kß║┐t nß╗æi (bß║ún xem tr╞░ß╗¢c)</span></div>
+      <div class="pill"><span class="dot" id="dot"></span><span id="pillText">Chưa kết nối (bản xem trước)</span></div>
     </div>
 
     <div class="grid">
       <div class="card">
         <div class="hd">
           <div>
-            <h2>Kß║┐t nß╗æi m├án h├¼nh</h2>
-            <p>Chß╗ìn vai tr├▓ cho m├íy n├áy, nhß║¡p ─æß╗ïa chß╗ë m├íy c├▓n lß║íi rß╗ôi bß║Ñm kß║┐t nß╗æi. (Giao diß╗çn xem tr╞░ß╗¢c ΓÇö ch╞░a cß║ºn m├íy thß╗⌐ hai.)</p>
+            <h2>Kết nối màn hình</h2>
+            <p>Chọn vai trò cho máy này, nhập địa chỉ máy còn lại rồi bấm kết nối. (Giao diện xem trước — chưa cần máy thứ hai.)</p>
           </div>
-          <span class="badge b-warn" id="modeBadge">Bß║ún xem tr╞░ß╗¢c</span>
+          <span class="badge b-warn" id="modeBadge">Bản xem trước</span>
         </div>
         <div class="bd">
           <div class="row">
             <div class="field">
-              <label for="role">Vai tr├▓ cß╗ºa m├íy n├áy</label>
+              <label for="role">Vai trò của máy này</label>
               <select id="role">
-                <option value="send">M├íy gß╗¡i (chia sß║╗ m├án h├¼nh)</option>
-                <option value="recv">M├íy nhß║¡n (m├án h├¼nh mß╗ƒ rß╗Öng)</option>
+                <option value="send">Máy gửi (chia sẻ màn hình)</option>
+                <option value="recv">Máy nhận (màn hình mở rộng)</option>
               </select>
-              <div class="hint">M├íy gß╗¡i l├á m├íy ch├¡nh; m├íy nhß║¡n l├á laptop phß╗Ñ.</div>
+              <div class="hint">Máy gửi là máy chính; máy nhận là laptop phụ.</div>
             </div>
             <div class="field">
-              <label for="quality">Chß║Ñt l╞░ß╗úng</label>
+              <label for="quality">Chất lượng</label>
               <select id="quality">
-                <option value="balanced" selected>C├ón bß║▒ng (khuy├¬n d├╣ng)</option>
-                <option value="sharp">N├⌐t h╞ín (tß╗æn b─âng th├┤ng h╞ín)</option>
-                <option value="smooth">M╞░ß╗út h╞ín (╞░u ti├¬n ─æß╗Ö trß╗à thß║Ñp)</option>
+                <option value="balanced" selected>Cân bằng (khuyên dùng)</option>
+                <option value="sharp">Nét hơn (tốn băng thông hơn)</option>
+                <option value="smooth">Mượt hơn (ưu tiên độ trễ thấp)</option>
               </select>
-              <div class="hint">C├│ thß╗â ─æß╗òi sau khi kß║┐t nß╗æi.</div>
+              <div class="hint">Có thể đổi sau khi kết nối.</div>
             </div>
           </div>
           <div class="row">
             <div class="field">
-              <label for="ip">─Éß╗ïa chß╗ë IP m├íy c├▓n lß║íi</label>
-              <input id="ip" value="192.168.1.10" placeholder="V├¡ dß╗Ñ: 192.168.1.10" />
+              <label for="ip">Địa chỉ IP máy còn lại</label>
+              <input id="ip" value="192.168.1.10" placeholder="Ví dụ: 192.168.1.10" />
             </div>
             <div class="field">
-              <label for="port">Cß╗òng</label>
+              <label for="port">Cổng</label>
               <input id="port" value="9999" placeholder="9999" />
             </div>
           </div>
           <div class="field">
-            <label for="pin">M├ú PIN gh├⌐p cß║╖p (6 sß╗æ)</label>
-            <input id="pin" value="123456" placeholder="Nhß║¡p m├ú PIN" />
-            <div class="hint">PIN d├╣ng ─æß╗â gh├⌐p cß║╖p an to├án giß╗»a 2 m├íy (sß║╜ hoß║ít ─æß╗Öng khi c├│ m├íy thß╗⌐ hai).</div>
+            <label for="pin">Mã PIN ghép cặp (6 số)</label>
+            <input id="pin" value="123456" placeholder="Nhập mã PIN" />
+            <div class="hint">PIN dùng để ghép cặp an toàn giữa 2 máy (sẽ hoạt động khi có máy thứ hai).</div>
           </div>
           <div class="actions">
-            <button class="btn btn-pri" onclick="fakeConnect()">Kß║┐t nß╗æi</button>
-            <button class="btn btn-sec" onclick="fakeDiscover()">T├¼m m├íy trong mß║íng</button>
-            <button class="btn btn-ghost" onclick="runLocal()">Chß║íy thß╗¡ local-loop</button>
-            <button class="btn btn-ghost" onclick="runLoopback()">Chß║íy thß╗¡ loopback</button>
+            <button class="btn btn-pri" onclick="fakeConnect()">Kết nối</button>
+            <button class="btn btn-sec" onclick="fakeDiscover()">Tìm máy trong mạng</button>
+            <button class="btn btn-ghost" onclick="runLocal()">Chạy thử local-loop</button>
+            <button class="btn btn-ghost" onclick="runLoopback()">Chạy thử loopback</button>
           </div>
           <div class="hero-note">
-            <strong>L╞░u ├╜:</strong> ─É├óy l├á bß║ún xem tr╞░ß╗¢c giao diß╗çn. C├íc n├║t ΓÇ£Kß║┐t nß╗æi/T├¼m m├íyΓÇ¥ ─æang ß╗ƒ chß║┐ ─æß╗Ö minh hß╗ìa (ch╞░a cß║ºn m├íy thß╗⌐ hai). Phß║ºn kß║┐t nß╗æi thß║¡t, driver ß║úo MttVDD v├á ─æ├│ng g├│i sß║╜ ho├án thiß╗çn ß╗ƒ b╞░ß╗¢c sau.
+            <strong>Lưu ý:</strong> Đây là bản xem trước giao diện. Các nút “Kết nối/Tìm máy” đang ở chế độ minh họa (chưa cần máy thứ hai). Phần kết nối thật, driver ảo MttVDD và đóng gói sẽ hoàn thiện ở bước sau.
           </div>
         </div>
       </div>
@@ -127,39 +127,39 @@
       <div class="card">
         <div class="hd">
           <div>
-            <h2>Trß║íng th├íi</h2>
-            <p>Tß╗òng quan nhanh ─æß╗â bß║ín biß║┐t app ─æang ß╗ƒ chß║┐ ─æß╗Ö n├áo.</p>
+            <h2>Trạng thái</h2>
+            <p>Tổng quan nhanh để bạn biết app đang ở chế độ nào.</p>
           </div>
         </div>
         <div class="bd status">
-          <div class="stat"><div class="k">Trß║íng th├íi kß║┐t nß╗æi</div><div class="v" id="stConn">Ch╞░a kß║┐t nß╗æi</div></div>
-          <div class="stat"><div class="k">Thiß║┐t bß╗ï</div><div class="v" id="stDev">Ch╞░a ph├ít hiß╗çn m├íy kh├íc</div></div>
-          <div class="stat"><div class="k">Chß║┐ ─æß╗Ö</div><div class="v" id="stMode">Xem tr╞░ß╗¢c giao diß╗çn</div></div>
-          <div class="stat"><div class="k">Bß║úo mß║¡t</div><div class="v">AES-256-GCM + PIN (khi kß║┐t nß╗æi thß║¡t)</div></div>
+          <div class="stat"><div class="k">Trạng thái kết nối</div><div class="v" id="stConn">Chưa kết nối</div></div>
+          <div class="stat"><div class="k">Thiết bị</div><div class="v" id="stDev">Chưa phát hiện máy khác</div></div>
+          <div class="stat"><div class="k">Chế độ</div><div class="v" id="stMode">Xem trước giao diện</div></div>
+          <div class="stat"><div class="k">Bảo mật</div><div class="v">AES-256-GCM + PIN (khi kết nối thật)</div></div>
         </div>
       </div>
     </div>
 
     <div class="split">
       <div class="card">
-        <div class="hd"><div><h2>Nhß║¡t k├╜</h2><p>Th├┤ng tin hoß║ít ─æß╗Öng hiß╗ân thß╗ï ß╗ƒ ─æ├óy.</p></div></div>
-        <div class="bd"><div class="logbox" id="log">[Sß║╡n s├áng] TwinScreen ─æ├ú mß╗ƒ giao diß╗çn xem tr╞░ß╗¢c.
-[Mß║╣o] Bß║ín c├│ thß╗â bß║Ñm ΓÇ£Chß║íy thß╗¡ local-loopΓÇ¥ hoß║╖c ΓÇ£Chß║íy thß╗¡ loopbackΓÇ¥ ─æß╗â xem luß╗ông chß║⌐n ─æo├ín (khi chß║íy qua app).
-[Ch╞░a cß║ºn] Kh├┤ng cß║ºn m├íy thß╗⌐ hai, kh├┤ng cß║ºn driver ß╗ƒ b╞░ß╗¢c xem giao diß╗çn n├áy.</div></div>
+        <div class="hd"><div><h2>Nhật ký</h2><p>Thông tin hoạt động hiển thị ở đây.</p></div></div>
+        <div class="bd"><div class="logbox" id="log">[Sẵn sàng] TwinScreen đã mở giao diện xem trước.
+[Mẹo] Bạn có thể bấm “Chạy thử local-loop” hoặc “Chạy thử loopback” để xem luồng chẩn đoán (khi chạy qua app).
+[Chưa cần] Không cần máy thứ hai, không cần driver ở bước xem giao diện này.</div></div>
       </div>
       <div class="card">
-        <div class="hd"><div><h2>T├¡nh n─âng dß╗▒ kiß║┐n</h2><p>Nhß╗»ng g├¼ app sß║╜ c├│ khi ho├án chß╗ënh.</p></div></div>
+        <div class="hd"><div><h2>Tính năng dự kiến</h2><p>Những gì app sẽ có khi hoàn chỉnh.</p></div></div>
         <div class="bd">
-          <div class="mini" style="margin-bottom:12px"><h3>≡ƒöî Kß║┐t nß╗æi 2 m├íy qua WiFi</h3><p>Gß╗¡i h├¼nh m├án h├¼nh sang laptop thß╗⌐ hai, d├╣ng l├ám m├án h├¼nh mß╗ƒ rß╗Öng.</p></div>
-          <div class="mini" style="margin-bottom:12px"><h3>ΓÜí ╞»u ti├¬n m╞░ß╗út v├á nhß║╣</h3><p>Tß╗æi ╞░u CPU/GPU/RAM, h╞░ß╗¢ng tß╗¢i k├⌐o thß║ú m╞░ß╗út, ─æß╗Ö trß╗à thß║Ñp.</p></div>
-          <div class="mini"><h3>≡ƒöÆ An to├án</h3><p>Gh├⌐p cß║╖p bß║▒ng PIN, m├ú h├│a dß╗» liß╗çu khi truyß╗ün.</p></div>
+          <div class="mini" style="margin-bottom:12px"><h3>🔌 Kết nối 2 máy qua WiFi</h3><p>Gửi hình màn hình sang laptop thứ hai, dùng làm màn hình mở rộng.</p></div>
+          <div class="mini" style="margin-bottom:12px"><h3>⚡ Ưu tiên mượt và nhẹ</h3><p>Tối ưu CPU/GPU/RAM, hướng tới kéo thả mượt, độ trễ thấp.</p></div>
+          <div class="mini"><h3>🔒 An toàn</h3><p>Ghép cặp bằng PIN, mã hóa dữ liệu khi truyền.</p></div>
         </div>
       </div>
     </div>
 
     <div class="footer">
-      <div>TwinScreen v0.1.0 (bß║ún xem tr╞░ß╗¢c giao diß╗çn) ΓÇó [Cß║ªN NG╞»ß╗£I TEST] kß║┐t nß╗æi 2 m├íy thß║¡t / driver / ─æ├│ng g├│i</div>
-      <div class="muted">Giao diß╗çn minh hß╗ìa ΓÇö ch╞░a truyß╗ün m├án h├¼nh thß║¡t</div>
+      <div>TwinScreen v0.1.0 (bản xem trước giao diện) • [CẦN NGƯỜI TEST] kết nối 2 máy thật / driver / đóng gói</div>
+      <div class="muted">Giao diện minh họa — chưa truyền màn hình thật</div>
     </div>
   </div>
 
@@ -179,22 +179,22 @@
     function fakeConnect(){
       const ip = document.getElementById('ip').value.trim();
       const port = document.getElementById('port').value.trim();
-      const role = document.getElementById('role').value === 'send' ? 'M├íy gß╗¡i' : 'M├íy nhß║¡n';
-      log(`(Minh hß╗ìa) ─Éang thß╗¡ kß║┐t nß╗æi tß╗¢i ${ip}:${port} vß╗¢i vai tr├▓ "${role}"...`);
-      setPill('─Éang kß║┐t nß╗æi (minh hß╗ìa)...', false);
-      document.getElementById('stConn').textContent = '─Éang thß╗¡ kß║┐t nß╗æi (minh hß╗ìa)';
+      const role = document.getElementById('role').value === 'send' ? 'Máy gửi' : 'Máy nhận';
+      log(`(Minh họa) Đang thử kết nối tới ${ip}:${port} với vai trò "${role}"...`);
+      setPill('Đang kết nối (minh họa)...', false);
+      document.getElementById('stConn').textContent = 'Đang thử kết nối (minh họa)';
       setTimeout(() => {
-        log('Ch╞░a kß║┐t nß╗æi thß║¡t: cß║ºn m├íy thß╗⌐ hai + mß║íng/driver ho├án thiß╗çn. ─É├óy chß╗ë l├á xem tr╞░ß╗¢c giao diß╗çn.');
-        document.getElementById('stConn').textContent = 'Ch╞░a kß║┐t nß╗æi thß║¡t (chß╗ë xem tr╞░ß╗¢c)';
-        setPill('Ch╞░a kß║┐t nß╗æi (bß║ún xem tr╞░ß╗¢c)', false);
+        log('Chưa kết nối thật: cần máy thứ hai + mạng/driver hoàn thiện. Đây chỉ là xem trước giao diện.');
+        document.getElementById('stConn').textContent = 'Chưa kết nối thật (chỉ xem trước)';
+        setPill('Chưa kết nối (bản xem trước)', false);
       }, 900);
     }
     function fakeDiscover(){
-      log('─Éang t├¼m m├íy trong mß║íng LAN... (minh hß╗ìa)');
-      document.getElementById('stDev').textContent = '─Éang qu├⌐t... (minh hß╗ìa)';
+      log('Đang tìm máy trong mạng LAN... (minh họa)');
+      document.getElementById('stDev').textContent = 'Đang quét... (minh họa)';
       setTimeout(() => {
-        log('Kh├┤ng qu├⌐t thß║¡t trong bß║ún xem tr╞░ß╗¢c. Khi ho├án thiß╗çn sß║╜ hiß╗ân thß╗ï danh s├ích m├íy.');
-        document.getElementById('stDev').textContent = 'Ch╞░a ph├ít hiß╗çn (bß║ún xem tr╞░ß╗¢c)';
+        log('Không quét thật trong bản xem trước. Khi hoàn thiện sẽ hiển thị danh sách máy.');
+        document.getElementById('stDev').textContent = 'Chưa phát hiện (bản xem trước)';
       }, 900);
     }
     async function runLocal(){
