@@ -79,10 +79,27 @@ fn open_preview_ui() -> Result<(), String> {
     path.push("TwinScreen-preview-ui.html");
     std::fs::write(&path, PREVIEW_HTML)
         .map_err(|e| format!("Không ghi được file giao diện tạm: {e}"))?;
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", &path.to_string_lossy()])
-        .spawn()
-        .map_err(|e| format!("Không mở được trình duyệt: {e}"))?;
+    let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
+    let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+    let edge2 = r"C:\Program Files\Microsoft\Edge\Application\msedge.exe";
+    let browser = if std::path::Path::new(edge).exists() {
+        Some(edge)
+    } else if std::path::Path::new(edge2).exists() {
+        Some(edge2)
+    } else {
+        None
+    };
+    if let Some(b) = browser {
+        std::process::Command::new(b)
+            .args([format!("--app={url}"), "--window-size=1240,820".to_string()])
+            .spawn()
+            .map_err(|e| format!("Không mở được giao diện: {e}"))?;
+    } else {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn()
+            .map_err(|e| format!("Không mở được giao diện: {e}"))?;
+    }
     Ok(())
 }
 
