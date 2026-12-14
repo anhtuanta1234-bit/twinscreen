@@ -612,8 +612,8 @@ fn run_loopback_mode() -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn run_net_recv_capture(port: u16, seconds: u64) -> Result<String, String> {
-    let key = derive_session_key(b"twinscreen-loopback-test-secret").map_err(|e| e.to_string())?;
+pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result<String, String> {
+    let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind UDP {port}: {e}"))?;
     sock.set_read_timeout(Some(Duration::from_secs(2)))
@@ -683,14 +683,14 @@ fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
     let port: u16 = get_arg(args, "--port")
         .and_then(|s| s.parse().ok())
         .unwrap_or(9999);
-    let summary = run_net_recv_capture(port, 30)?;
+    let summary = run_net_recv_capture(port, 30, "twinscreen-loopback-test-secret")?;
     println!("{summary}");
     Ok(())
 }
 
-pub(crate) fn run_net_send_capture(target: &str) -> Result<String, String> {
+pub(crate) fn run_net_send_capture(target: &str, pin: &str) -> Result<String, String> {
     let target = target.to_string();
-    let key = derive_session_key(b"twinscreen-loopback-test-secret").map_err(|e| e.to_string())?;
+    let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
     let mut capture = DxgiCapture::new().map_err(|e| e.to_string())?;
@@ -768,7 +768,7 @@ pub(crate) fn run_net_send_capture(target: &str) -> Result<String, String> {
 
 fn run_net_send_mode(args: &[String]) -> Result<(), String> {
     let target = get_arg(args, "--target").unwrap_or_else(|| "127.0.0.1:9999".to_string());
-    let summary = run_net_send_capture(&target)?;
+    let summary = run_net_send_capture(&target, "twinscreen-loopback-test-secret")?;
     println!("{summary}");
     Ok(())
 }

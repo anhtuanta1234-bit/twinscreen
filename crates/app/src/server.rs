@@ -82,7 +82,10 @@ pub fn serve() -> Result<(), String> {
                     let port = query_param(&raw_path, "port").unwrap_or_else(|| "9999".to_string());
                     target = format!("{target}:{port}");
                 }
-                let body = match run_net_send_capture(&target) {
+                let pin = query_param(&raw_path, "pin")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
+                let body = match run_net_send_capture(&target, &pin) {
                     Ok(s) => json_ok(&s),
                     Err(e) => json_err(&e),
                 };
@@ -95,8 +98,11 @@ pub fn serve() -> Result<(), String> {
                 if let Ok(mut st) = LISTEN_STATE.lock() {
                     *st = format!("ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi.");
                 }
+                let pin = query_param(&raw_path, "pin")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
                 std::thread::spawn(move || {
-                    let msg = match run_net_recv_capture(port, 20) {
+                    let msg = match run_net_recv_capture(port, 20, &pin) {
                         Ok(s) => format!("XONG: {s}"),
                         Err(e) => format!("XONG (lỗi): {e}"),
                     };
