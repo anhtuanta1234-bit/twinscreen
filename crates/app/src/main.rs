@@ -15,6 +15,11 @@ use twinscreen_proto::udp::{
 };
 use twinscreen_secure::{SessionCipher, derive_session_key, nonce_from_packet};
 
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL, MessageBoxW,
+};
+use windows::core::PCWSTR;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let res = if args.iter().any(|a| a == "--local-loop") {
@@ -26,15 +31,80 @@ fn main() {
     } else if args.iter().any(|a| a == "--net-send") {
         run_net_send_mode(&args)
     } else {
-        println!(
-            "TwinScreen: --local-loop | --loopback | --net-recv --port 9999 | --net-send --target 127.0.0.1:9999"
-        );
-        Ok(())
+        run_gui_mode()
     };
     if let Err(e) = res {
         eprintln!("Lỗi: {e}");
+        show_msg("TwinScreen - Lỗi", &format!("Lỗi: {e}"));
         std::process::exit(1);
     }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn show_msg(title: &str, text: &str) {
+    let t = to_wide(title);
+    let m = to_wide(text);
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(m.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+fn ask_yes_no_cancel(title: &str, text: &str) -> u32 {
+    let t = to_wide(title);
+    let m = to_wide(text);
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(m.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_YESNOCANCEL | MB_ICONINFORMATION,
+        )
+        .0 as u32
+    }
+}
+
+fn run_gui_mode() -> Result<(), String> {
+    loop {
+        let choice = ask_yes_no_cancel(
+            "TwinScreen (bản thử nghiệm)",
+            "TwinScreen - bản xem trước (chưa hoàn chỉnh)\n\nBấm YES = Chạy thử local-loop (capture/encode/decode)\nBấm NO = Chạy thử loopback (mã hóa + phân mảnh + decode)\nBấm CANCEL = Thoát\n\nLưu ý: chưa có kết nối 2 máy thật, chưa cài driver ảo, chưa render màn hình mở rộng. [CẦN NGƯỜI TEST]",
+        );
+        // IDYES=6, IDNO=7, IDCANCEL=2
+        if choice == 6 {
+            show_msg(
+                "TwinScreen",
+                "Đang chạy local-loop... Bấm OK để bắt đầu (có thể mất vài giây).",
+            );
+            match run_local_loop_mode_capture() {
+                Ok(s) => show_msg("Kết quả local-loop", &s),
+                Err(e) => show_msg("Lỗi local-loop", &e),
+            }
+        } else if choice == 7 {
+            show_msg(
+                "TwinScreen",
+                "Đang chạy loopback... Bấm OK để bắt đầu (có thể mất vài giây).",
+            );
+            match run_loopback_mode_capture() {
+                Ok(s) => show_msg("Kết quả loopback", &s),
+                Err(e) => show_msg("Lỗi loopback", &e),
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn get_arg(args: &[String], key: &str) -> Option<String> {
@@ -72,7 +142,38 @@ fn run_local_loop_mode() -> Result<(), String> {
     Ok(())
 }
 
-fn run_loopback_mode() -> Result<(), String> {
+fn run_local_loop_mode_capture() -> Result<String, String> {
+    let r = run_local_loop_baseline(120).map_err(|e| e.to_string())?;
+    let mut s = String::new();
+    s.push_str("Kết quả local-loop (baseline, 1 máy)\n");
+    s.push_str(&format!(
+        "captured={}\nencoded={}\ndecoded={}\n",
+        r.captured, r.encoded, r.decoded
+    ));
+    if r.captured > 0 {
+        s.push_str(&format!(
+            "capture_avg_ms={:.3}\nconvert_avg_ms={:.3}\n",
+            r.capture_ms_total / r.captured as f64,
+            r.convert_ms_total / r.captured as f64
+        ));
+    }
+    if r.encoded > 0 {
+        s.push_str(&format!(
+            "encode_avg_ms={:.3}\n",
+            r.encode_ms_total / r.encoded as f64
+        ));
+    }
+    if r.decoded > 0 {
+        s.push_str(&format!(
+            "decode_avg_ms={:.3}\n",
+            r.decode_ms_total / r.decoded as f64
+        ));
+    }
+    s.push_str("\nGhi chú: baseline CPU/sync, chưa phải đường GPU tối ưu (D014). [CẦN NGƯỜI TEST]");
+    Ok(s)
+}
+
+fn run_loopback_mode_capture() -> Result<String, String> {
     let key = derive_session_key(b"twinscreen-loopback-test-secret").map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let mut capture = DxgiCapture::new().map_err(|e| e.to_string())?;
@@ -178,12 +279,14 @@ fn run_loopback_mode() -> Result<(), String> {
             }
         }
     }
-    println!("captured={captured}");
-    println!("encoded={encoded}");
-    println!("packets={packets}");
-    println!("reassembled={reassembled}");
-    println!("decoded={decoded}");
-    println!("max_payload={max_payload}");
+    Ok(format!(
+        "Kết quả loopback (mã hóa + phân mảnh UDP + ráp mảnh + decode, 1 máy)\ncaptured={captured}\nencoded={encoded}\npackets={packets}\nreassembled={reassembled}\ndecoded={decoded}\nmax_payload={max_payload}\n\nGhi chú: không socket thật/không render/không 2 máy. [CẦN NGƯỜI TEST]"
+    ))
+}
+
+fn run_loopback_mode() -> Result<(), String> {
+    let s = run_loopback_mode_capture()?;
+    print!("{s}");
     Ok(())
 }
 
@@ -324,9 +427,9 @@ fn run_net_send_mode(args: &[String]) -> Result<(), String> {
                 send_ts_us: frame_id as u64 * 16_667,
                 payload_len: chunk.len() as u16,
             };
-            let mut buf = header.encode().to_vec();
-            buf.extend_from_slice(&enc);
-            sock.send_to(&buf, &target)
+            let mut out = header.encode().to_vec();
+            out.extend_from_slice(&enc);
+            sock.send_to(&out, &target)
                 .map_err(|e| format!("send UDP: {e}"))?;
             sent_packets += 1;
         }

@@ -15,3 +15,13 @@ path = "src/main.rs"
 twinscreen-platform = { path = "../platform" }
 twinscreen-proto = { path = "../proto" }
 twinscreen-secure = { path = "../secure" }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+]
