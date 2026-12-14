@@ -121,15 +121,18 @@ fn open_app_window(url: &str) -> Result<(), String> {
         None
     };
     if let Some(b) = browser {
-        let (win_w, win_h) = (980, 640);
+        let (win_w, win_h) = (900, 600);
         let (sw, sh) = screen_size();
         let x = (sw - win_w).max(0) / 2;
         let y = (sh - win_h).max(0) / 2;
+        let profile = std::env::temp_dir().join("TwinScreenEdgeProfile");
         std::process::Command::new(b)
             .args([
                 format!("--app={url}"),
+                format!("--user-data-dir={}", profile.display()),
                 format!("--window-size={win_w},{win_h}"),
                 format!("--window-position={x},{y}"),
+                "--no-first-run".to_string(),
             ])
             .spawn()
             .map_err(|e| format!("Không mở được giao diện: {e}"))?;
