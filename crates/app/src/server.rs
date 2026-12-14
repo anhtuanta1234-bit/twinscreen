@@ -71,6 +71,10 @@ pub fn serve() -> Result<(), String> {
                 };
                 ("200 OK", "application/json; charset=utf-8", body)
             }
+            "/api/local-ip" => {
+                let body = json_ok(&local_lan_ip());
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
             "/api/send" => {
                 let mut target =
                     query_param(&raw_path, "target").unwrap_or_else(|| "127.0.0.1".to_string());
@@ -161,6 +165,17 @@ fn url_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn local_lan_ip() -> String {
+    use std::net::UdpSocket;
+    match UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+        s.connect("8.8.8.8:80")?;
+        s.local_addr()
+    }) {
+        Ok(addr) => addr.ip().to_string(),
+        Err(_) => "127.0.0.1".to_string(),
+    }
 }
 
 fn json_ok(text: &str) -> String {

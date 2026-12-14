@@ -159,8 +159,8 @@
         <h2>Thiết bị này</h2>
         <div class="two">
           <div class="box">
-            <div class="lb">Mã thiết bị</div>
-            <div class="val"><span id="devCode">--- --- ---</span><button class="icon-btn" title="Sao chép mã thiết bị" onclick="copyText(document.getElementById('devCode').textContent.replaceAll(' ',''))"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 5.5v7A2.5 2.5 0 0 0 6 15h2.5"/></svg></button></div>
+            <div class="lb">Địa chỉ IP của máy này</div>
+            <div class="val"><span id="devCode">Đang lấy IP...</span><button class="icon-btn" title="Sao chép mã thiết bị" onclick="copyText(document.getElementById('devCode').textContent.replaceAll(' ',''))"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 5.5v7A2.5 2.5 0 0 0 6 15h2.5"/></svg></button></div>
           </div>
           <div class="box">
             <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z" fill="#ffb940"/><path d="M12 10v5" stroke="#7a5200" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="#7a5200"/></svg> Mã PIN ghép cặp <span class="switch" id="pinSwitch" onclick="togglePinVisible()" title="Hiện/ẩn PIN"></span></div>
@@ -200,7 +200,7 @@
       <!-- Panel: Thiết bị của tôi -->
       <section class="panel" id="panel-devices">
         <h2>Thiết bị của tôi</h2>
-        <div class="mini"><h3>Máy này</h3><p>Mã thiết bị: <b id="devCode2">---</b> • Vai trò mặc định: <span id="roleText2">Máy gửi (màn hình chính)</span></p></div>
+        <div class="mini"><h3>Máy này</h3><p>Địa chỉ IP: <b id="devCode2">Đang lấy IP...</b> • Vai trò mặc định: <span id="roleText2">Máy gửi (màn hình chính)</span></p></div>
         <div class="mini"><h3>Máy trong mạng LAN</h3><p id="stDev">Chưa phát hiện máy khác.</p><div id="foundList"></div></div>
         <div class="row-btns">
           <button class="btn btn-pri" onclick="fakeDiscover()">Tìm máy trong mạng</button>
@@ -266,7 +266,7 @@
     function copyText(t){
       if (navigator.clipboard) navigator.clipboard.writeText(t);
       log('Đã sao chép: ' + t);
-      setStatus('Đã sao chép mã thiết bị.', true);
+      setStatus('Đã sao chép địa chỉ IP của máy này.', true);
     }
     function toggleStar(btn){
       btn.classList.toggle('faved');
@@ -401,9 +401,16 @@
         log('Không gọi được API nội bộ. Hãy chạy bằng TwinScreen.exe để chạy thử thật.');
       }
     }
-    const code = genCode();
-    document.getElementById('devCode').textContent = code;
-    document.getElementById('devCode2').textContent = code;
+    // Hiển thị IP LAN thật của máy này, không sinh số ngẫu nhiên.
+    fetch('/api/local-ip')
+      .then(r => r.json())
+      .then(j => {
+        if (j.ok && j.text) {
+          document.getElementById('devCode').textContent = j.text;
+          document.getElementById('devCode2').textContent = j.text;
+        }
+      })
+      .catch(() => {});
     currentPin = genPin();
     renderPin();
     document.getElementById('target').addEventListener('input', updateConnectBtn);
