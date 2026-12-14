@@ -14,3 +14,4 @@ path = "src/main.rs"
 [dependencies]
 twinscreen-platform = { path = "../platform" }
 twinscreen-proto = { path = "../proto" }
+twinscreen-secure = { path = "../secure" }

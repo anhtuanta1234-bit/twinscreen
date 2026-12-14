@@ -7,9 +7,10 @@ use twinscreen_platform::{
 };
 use twinscreen_proto::reassembly::Reassembler;
 use twinscreen_proto::udp::{
-    AEAD_TAG_LEN, UDP_FLAG_KEYFRAME, UDP_FLAG_LAST, UDP_HEADER_LEN, UDP_MAGIC, UDP_MAX_TOTAL,
-    UDP_TYPE_VIDEO, UDP_VERSION, UdpPacket, VideoPacketHeader,
+    UDP_FLAG_KEYFRAME, UDP_FLAG_LAST, UDP_MAGIC, UDP_MAX_TOTAL, UDP_TYPE_VIDEO, UDP_VERSION,
+    UdpPacket, VideoPacketHeader,
 };
+use twinscreen_secure::{SessionCipher, derive_session_key, nonce_from_packet};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -27,8 +28,6 @@ fn main() {
 }
 
 fn run_local_loop_mode() {
-    // Baseline đo trên 1 máy: capture -> readback CPU -> NV12 -> encode -> decode.
-    // KHÔNG phải đường sản phẩm D014. [CẦN NGƯỜI TEST]
     match run_local_loop_baseline(120) {
         Ok(r) => {
             println!("captured={}", r.captured);
@@ -59,8 +58,11 @@ fn run_local_loop_mode() {
 }
 
 fn run_loopback_mode() {
-    // Phase 3 baseline: capture -> encode -> phân mảnh UDP -> ráp mảnh -> decode.
-    // Không mã hóa, không socket thật, không render. [CẦN NGƯỜI TEST]
+    // Phase 3 baseline: capture -> encode -> phân mảnh UDP -> mã hóa AES-GCM -> ráp mảnh -> giải mã -> decode.
+    // Không socket thật, không render. [CẦN NGƯỜI TEST]
+    let key = derive_session_key(b"twinscreen-loopback-test-secret").expect("key");
+    let cipher = SessionCipher::new(&key);
+
     let mut capture = match DxgiCapture::new() {
         Ok(c) => c,
         Err(e) => {
@@ -91,7 +93,7 @@ fn run_loopback_mode() {
     let mut reassembled: u32 = 0;
     let mut decoded: u32 = 0;
     let mut frame_id: u32 = 0;
-    let max_payload = UDP_MAX_TOTAL - UDP_HEADER_LEN - AEAD_TAG_LEN;
+    let max_payload = UDP_MAX_TOTAL - 27 - 16; // header + tag
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while captured < 120 && std::time::Instant::now() < deadline {
@@ -157,6 +159,14 @@ fn run_loopback_mode() {
             if i == chunks.len() - 1 {
                 flags |= UDP_FLAG_LAST;
             }
+            let nonce = nonce_from_packet(1, frame_id, i as u16);
+            let enc = match cipher.encrypt(&nonce, &[], chunk) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Lỗi mã hóa: {e}");
+                    std::process::exit(1);
+                }
+            };
             let pkt = UdpPacket {
                 header: VideoPacketHeader {
                     magic: UDP_MAGIC,
@@ -170,11 +180,22 @@ fn run_loopback_mode() {
                     send_ts_us: frame_id as u64 * 16_667,
                     payload_len: chunk.len() as u16,
                 },
-                // Không có tag AEAD trong baseline loopback (chưa mã hóa).
-                payload: chunk.to_vec(),
+                payload: enc,
             };
             packets += 1;
-            if let Some(f) = reasm.push_packet(&pkt) {
+            // Giải mã rồi ráp mảnh.
+            let pt = match cipher.decrypt(&nonce, &[], &pkt.payload) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Lỗi giải mã: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let dec_pkt = UdpPacket {
+                header: pkt.header,
+                payload: pt,
+            };
+            if let Some(f) = reasm.push_packet(&dec_pkt) {
                 completed = Some(f);
             }
         }
