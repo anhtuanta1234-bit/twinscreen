@@ -125,7 +125,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.1.0</div>
+      <div class="ver">v0.2.0</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -187,6 +187,13 @@
           <label class="check" style="margin-top:2px"><input type="checkbox" id="confirmPin" onchange="onConfirmPin()" /> <span>Cần xác nhận đúng mã PIN của máy còn lại trước khi kết nối</span></label>
           <div class="hint" style="margin-top:8px">Nhập sai PIN thì máy nhận không giải mã được hình. Máy nhận phải bấm Kết nối (nghe) trước, máy gửi bấm Kết nối sau.</div>
         </div>
+        <div id="updateBanner" style="display:none;margin-top:14px;padding:14px 18px;border-radius:13px;background:#fff6da;border:1px solid #f2dd9a">
+          <span id="updateText" style="display:block;font-size:14px;color:#5b4a12;line-height:1.55"></span>
+          <span style="display:inline-flex;gap:8px;margin-top:10px">
+            <button class="btn btn-pri" onclick="doUpdate()">Cập nhật ngay</button>
+            <button class="btn" onclick="document.getElementById('updateBanner').style.display='none'">Để sau</button>
+          </span>
+        </div>
         <div class="connect-row" style="margin-top:16px">
           <button class="btn-conn" id="btnConnect" onclick="fakeConnect()">Kết nối</button>
           <button class="btn" id="btnStop" style="display:none;height:52px" onclick="stopSend()">Dừng gửi</button>
@@ -205,7 +212,7 @@
           </div>
           <button class="btn-buy" onclick="fakeDiscover()">Tìm máy ngay</button>
         </div>
-        <p class="hint">TwinScreen v0.1.0 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
+        <p class="hint">TwinScreen v0.2.0 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
       </section>
 
       <!-- Panel: Thiết bị của tôi -->
@@ -373,6 +380,45 @@
         updateConnectBtn();
       }
     }
+    let localVersion = '0.0.0';
+    let pendingUpdate = null;
+    function verCmp(a, b){
+      const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        const d = (pa[i] || 0) - (pb[i] || 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    }
+    async function checkUpdate(host){
+      if (!host) return;
+      const h = host.split(':')[0].trim();
+      if (!h) return;
+      try {
+        const r = await fetch('http://' + h + ':17890/api/version');
+        if (!r.ok) return;
+        const j = await r.json();
+        if (j.version && verCmp(j.version, localVersion) > 0) {
+          pendingUpdate = { host: h, version: j.version };
+          document.getElementById('updateText').textContent =
+            'Có phiên bản mới ' + j.version + ' ở máy ' + h + ' (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.';
+          document.getElementById('updateBanner').style.display = '';
+          log('Phát hiện bản mới ' + j.version + ' ở máy ' + h + '.');
+        }
+      } catch (e) { /* máy kia chưa mở app - bỏ qua */ }
+    }
+    async function doUpdate(){
+      if (!pendingUpdate) return;
+      setStatus('Đang tải bản mới ' + pendingUpdate.version + ' từ máy ' + pendingUpdate.host + '...', false);
+      try {
+        const r = await fetch('/api/update-from?host=' + encodeURIComponent(pendingUpdate.host));
+        const j = await r.json();
+        log((j.ok ? '' : 'Lỗi cập nhật: ') + (j.text || JSON.stringify(j)));
+        if (j.ok) setStatus('Đã tải xong bản mới. Ứng dụng sẽ tự đóng rồi mở lại bằng bản mới.', true);
+      } catch (e) {
+        setStatus('Tải bản mới thất bại. Hãy kiểm tra hai máy cùng mạng và thử lại.', false);
+      }
+    }
     async function pollSend(target){
       const t0 = Date.now();
       for (let i = 0; i < 360; i++) {
@@ -458,7 +504,18 @@
       .catch(() => {});
     currentPin = genPin();
     renderPin();
-    document.getElementById('target').addEventListener('input', updateConnectBtn);
+    document.getElementById('target').addEventListener('input', e => {
+      updateConnectBtn();
+      clearTimeout(window._ucT);
+      window._ucT = setTimeout(() => checkUpdate(e.target.value.trim()), 800);
+    });
+    // Lấy phiên bản của chính app này để đối chiếu khi có bản mới ở máy còn lại.
+    fetch('/api/version').then(r => r.json()).then(j => {
+      try {
+        const m = JSON.parse(j.text || '{}');
+        if (m.version) localVersion = m.version;
+      } catch(e) {}
+    }).catch(() => {});
     document.querySelectorAll('input[name=role]').forEach(r => r.addEventListener('change', () => {
       document.getElementById('roleText2').textContent = r.value === 'recv' ? 'Máy nhận (màn hình mở rộng)' : 'Máy gửi (màn hình chính)';
     }));

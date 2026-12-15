@@ -235,3 +235,11 @@ cho phép stage nào block thread hình; cần đo trên máy yếu để xác n
 `hkdf = "0.13"`, `sha2 = "0.11"`, `aes-gcm = "0.11"`, `thiserror = "2"`. Tất cả đều nằm trong
 danh sách cho phép; không thêm dependency ngoài danh sách. Nonce 12 byte: `session_id(4) ||
 frame_id(4) || frag_index(2) || reserved(2)` (little-endian).
+
+---
+
+## D017 — Tự cập nhật qua mạng LAN (không cần chép file exe)
+
+**Bối cảnh:** người dùng không muốn mỗi lần có bản mới lại chép file exe sang máy còn lại (kể cả khi hai máy ở xa nhau trên cùng mạng). Chưa có hạ tầng máy chủ internet/GitHub Releases và không được thêm dependency ngoài danh sách cho phép.
+
+**Quyết định:** mỗi tiến trình TwinScreen phát manifest phiên bản (phiên bản + dung lượng exe) và chính file exe đang chạy qua cổng TCP LAN cố định 17890, chỉ gồm hai đường GET `/api/version` và `/api/download-exe` (kèm CORS `*` để giao diện đọc được). Giao diện tự kiểm tra máy còn lại theo IP đã nhập; nếu phiên bản kia mới hơn thì hiện banner kèm nút **Cập nhật ngay**. Bấm cập nhật: backend nội bộ tải exe từ máy kia, ghi file tạm + một file .bat cập nhật, khởi động lại app bằng bản mới. Chưa ký số bản cập nhật. [CẦN NGƯỜI TEST] trên hai máy thật qua WiFi/LAN.

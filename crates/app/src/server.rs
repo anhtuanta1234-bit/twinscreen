@@ -21,6 +21,7 @@ pub fn serve() -> Result<(), String> {
     let addr = listener
         .local_addr()
         .map_err(|e| format!("Không lấy địa chỉ cổng nội bộ: {e}"))?;
+    std::thread::spawn(serve_lan);
     let url = format!("http://127.0.0.1:{}/", addr.port());
     open_app_window(&url)?;
 
@@ -76,6 +77,22 @@ pub fn serve() -> Result<(), String> {
             }
             "/api/local-ip" => {
                 let body = json_ok(&local_lan_ip());
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/version" => {
+                let body = json_ok(&version_manifest());
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/update-from" => {
+                let host = query_param(&raw_path, "host").unwrap_or_default();
+                let body = if host.trim().is_empty() {
+                    json_err("Thiếu địa chỉ máy chứa bản mới.")
+                } else {
+                    match download_update(host.trim()) {
+                        Ok(s) => json_ok(&s),
+                        Err(e) => json_err(&e),
+                    }
+                };
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/send" => {
@@ -255,6 +272,121 @@ fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+pub(crate) fn version_manifest() -> String {
+    let size = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    format!(
+        "{{\"version\":\"{}\",\"exe_size\":{size}}}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Cổng LAN chỉ-đọc 17890: phát manifest phiên bản và file exe của chính tiến trình này
+/// để máy còn lại tự kiểm tra và tải bản cập nhật (xem DECISIONS D017).
+fn serve_lan() {
+    let listener = match TcpListener::bind("0.0.0.0:17890") {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let mut buf = [0u8; 4096];
+        let n = match stream.read(&mut buf) {
+            Ok(0) | Err(_) => continue,
+            Ok(n) => n,
+        };
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path == "/api/version" {
+            let body = version_manifest();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else if path == "/api/download-exe" {
+            let exe = match std::env::current_exe().and_then(std::fs::read) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                exe.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&exe);
+            let _ = stream.flush();
+        } else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        }
+    }
+}
+
+/// Tải exe bản mới từ máy còn lại (cổng 17890), xếp lịch thay file khi app tắt rồi mở lại.
+fn download_update(host: &str) -> Result<String, String> {
+    use std::net::TcpStream;
+    let mut conn = TcpStream::connect(format!("{host}:17890")).map_err(|e| {
+        format!("không nối được tới máy {host}:17890 (máy kia đã mở app chưa?): {e}")
+    })?;
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .map_err(|e| format!("đặt timeout: {e}"))?;
+    conn.write_all(b"GET /api/download-exe HTTP/1.0\r\nHost: x\r\n\r\n")
+        .map_err(|e| format!("gửi yêu cầu tải bản mới: {e}"))?;
+    let mut raw = Vec::new();
+    conn.read_to_end(&mut raw)
+        .map_err(|e| format!("nhận bản mới: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "phản hồi tải bản mới không hợp lệ".to_string())?;
+    let body = &raw[split + 4..];
+    if body.len() < 2 || body[0] != b'M' || body[1] != b'Z' {
+        return Err("file tải về không phải chương trình Windows hợp lệ".to_string());
+    }
+    let exe_path = std::env::current_exe().map_err(|e| format!("không rõ đường dẫn app: {e}"))?;
+    let dir = exe_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let update_path = dir.join("TwinScreen-update.exe");
+    std::fs::write(&update_path, body).map_err(|e| format!("ghi file bản mới: {e}"))?;
+    let bat_path = std::env::temp_dir().join("TwinScreen-update.bat");
+    let bat = format!(
+        "@echo off\r\ntimeout /t 2 /nobreak >nul\r\ncopy /y \"{}\" \"{}\" >nul\r\nstart \"\" \"{}\"\r\ndel \"{}\" >nul 2>&1\r\ndel \"%~f0\" >nul 2>&1\r\n",
+        update_path.display(),
+        exe_path.display(),
+        exe_path.display(),
+        update_path.display()
+    );
+    std::fs::write(&bat_path, bat).map_err(|e| format!("ghi kịch bản cập nhật: {e}"))?;
+    std::process::Command::new("cmd")
+        .args(["/C", &bat_path.to_string_lossy()])
+        .spawn()
+        .map_err(|e| format!("khởi chạy cập nhật: {e}"))?;
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        std::process::exit(0);
+    });
+    Ok(format!(
+        "Đã tải bản cập nhật ({} byte). App sẽ tự đóng, thay file rồi mở lại bằng bản mới.",
+        body.len()
+    ))
 }
 
 fn screen_size() -> (i32, i32) {
