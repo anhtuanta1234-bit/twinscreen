@@ -70,7 +70,8 @@
     .in-btn:hover{color:var(--pri-dark)}
     .in-btn.faved{color:var(--gold)}
     .in-btn.chev{right:38px}
-    .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:var(--pri-soft);color:#fff;font-size:17px;font-weight:700;cursor:pointer;transition:.15s}
+    .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:var(--pri-soft);color:#fff;font-size:17px;font-weight:700;cursor:pointer;transition:.15s;text-align:center}
+    .connect-row .btn-conn{flex:1}
     .btn-conn.ready{background:var(--pri)}
     .btn-conn:disabled{background:#1787f0;opacity:.95;cursor:wait;color:#fff}
     .btn-conn.ready:hover{background:var(--pri-dark)}
@@ -90,7 +91,7 @@
     .status-line{margin-top:12px;font-size:13.5px;color:#8498ab;display:flex;gap:9px;align-items:center;line-height:1.5}
     .dot{width:9px;height:9px;border-radius:50%;background:var(--warn);flex:0 0 9px}
     .dot.ok{background:var(--ok)}
-    .hint{font-size:11.5px;color:var(--muted2);margin-top:6px}
+    .hint{font-size:11.5px;color:var(--muted2);margin-top:6px;overflow-wrap:break-word}
     .row-btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
     .btn{padding:12px 20px;border-radius:11px;border:1.5px solid var(--line);background:#fff;color:#33465c;font-size:14.5px;font-weight:700;cursor:pointer;transition:.15s}
     .btn:hover{border-color:var(--pri-soft);color:var(--pri-dark);transform:translateY(-1px)}
