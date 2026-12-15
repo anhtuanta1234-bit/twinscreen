@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use twinscreen_platform::{
     CaptureBackend, DecodeBackend, DxgiCapture, EncodeBackend, FrameMeta, FramePayload,
-    MfH264Decoder, MfH264Encoder, VideoFrame, bgra_to_nv12, nv12_to_bgra, read_texture_bgra,
+    MfH264Decoder, MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra,
     run_local_loop_baseline,
 };
 use twinscreen_proto::reassembly::Reassembler;
@@ -668,14 +668,10 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
                         };
                         if let Ok(Some(frame)) = dec.decode(&dp) {
                             decoded += 1;
-                            if let FramePayload::Cpu(nv12) = &frame.payload
-                                && frame.meta.width > 0
-                                && let Ok(bgra) =
-                                    nv12_to_bgra(nv12, frame.meta.width, frame.meta.height)
-                                && display
-                                    .tx
-                                    .try_send((bgra, frame.meta.width, frame.meta.height))
-                                    .is_ok()
+                            let (fw, fh) = (frame.meta.width, frame.meta.height);
+                            if let FramePayload::Cpu(nv12) = frame.payload
+                                && fw > 0
+                                && display.tx.try_send((nv12, fw, fh)).is_ok()
                             {
                                 displayed += 1;
                             }
@@ -707,6 +703,20 @@ fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn scale_bgra(bgra: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = (y * sh / dh).min(sh - 1);
+        for x in 0..dw {
+            let sx = (x * sw / dw).min(sw - 1);
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&bgra[si..si + 4]);
+        }
+    }
+    out
+}
+
 pub(crate) fn run_net_send_capture(
     target: &str,
     pin: &str,
@@ -722,7 +732,12 @@ pub(crate) fn run_net_send_capture(
     let driver_note = match driver::set_virtual_display_count(1) {
         Ok(()) => {
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            "đã bật 1 màn hình ảo".to_string()
+            match driver::apply_extend_topology() {
+                Ok(()) => "đã bật 1 màn hình ảo + tự chuyển Extend".to_string(),
+                Err(e) => format!(
+                    "đã bật màn hình ảo nhưng chưa tự Extend được ({e}) - nhấn Win+P chọn Extend"
+                ),
+            }
         }
         Err(e) => format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
     };
@@ -730,7 +745,10 @@ pub(crate) fn run_net_send_capture(
         Ok(c) => c,
         Err(_) => DxgiCapture::new().map_err(|e| e.to_string())?,
     };
-    let (w, h) = capture.size();
+    let (cap_w, cap_h) = capture.size();
+    let scale = (1920.0 / cap_w as f32).min(1080.0 / cap_h as f32).min(1.0);
+    let w = (((cap_w as f32 * scale) as u32) & !1).max(2);
+    let h = (((cap_h as f32 * scale) as u32) & !1).max(2);
     let mut encoder = MfH264Encoder::new(w, h, 60, 8_000_000).map_err(|e| e.to_string())?;
     let mut sent_frames: u32 = 0;
     let mut sent_packets: u32 = 0;
@@ -769,6 +787,11 @@ pub(crate) fn run_net_send_capture(
                     .0
             }
             FramePayload::Cpu(b) => b.clone(),
+        };
+        let bgra = if w != cap_w || h != cap_h {
+            scale_bgra(&bgra, cap_w, cap_h, w, h)
+        } else {
+            bgra
         };
         let nv12 = bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())?;
         let nv12_frame = VideoFrame {

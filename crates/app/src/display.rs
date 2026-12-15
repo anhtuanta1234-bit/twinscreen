@@ -10,16 +10,18 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Duration;
 
-use twinscreen_platform::{D3D11Renderer, FrameMeta, FramePayload, RenderBackend, VideoFrame};
+use twinscreen_platform::{
+    D3D11Renderer, FrameMeta, FramePayload, RenderBackend, VideoFrame, nv12_to_bgra,
+};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW, WS_CAPTION,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_VISIBLE,
+    GWL_STYLE, GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SWP_FRAMECHANGED, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW,
+    WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -41,6 +43,31 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn set_fullscreen(hwnd: HWND, on: bool) {
+    let style: u32 = if on {
+        WS_POPUP.0
+    } else {
+        (WS_OVERLAPPED | WS_CAPTION | WS_MINIMIZEBOX).0
+    };
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+    if on {
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_FRAMECHANGED);
+    } else {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280,
+            760,
+            SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
 unsafe extern "system" fn display_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -59,24 +86,9 @@ unsafe extern "system" fn display_wndproc(
         WM_LBUTTONDBLCLK => {
             let is_full = FULLSCREEN.with(|c| c.get());
             unsafe {
-                if is_full {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOP,
-                        CW_USEDEFAULT,
-                        CW_USEDEFAULT,
-                        1280,
-                        760,
-                        SWP_FRAMECHANGED,
-                    );
-                    FULLSCREEN.with(|c| c.set(false));
-                } else {
-                    let sw = GetSystemMetrics(SM_CXSCREEN);
-                    let sh = GetSystemMetrics(SM_CYSCREEN);
-                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_FRAMECHANGED);
-                    FULLSCREEN.with(|c| c.set(true));
-                }
+                set_fullscreen(hwnd, !is_full);
             }
+            FULLSCREEN.with(|c| c.set(!is_full));
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -144,24 +156,9 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
     };
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOP,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE,
-        );
+        // Tự mở toàn màn hình ngay khi có hình đầu tiên.
+        set_fullscreen(hwnd, true);
+        FULLSCREEN.with(|c| c.set(true));
         let _ = SetForegroundWindow(hwnd);
     }
 
@@ -204,9 +201,10 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
                 }
             }
         }
-        if let Some((bgra, w, h)) = pending.take()
+        if let Some((nv12, w, h)) = pending.take()
             && w == frame_w
             && h == frame_h
+            && let Ok(bgra) = nv12_to_bgra(&nv12, w, h)
         {
             let frame = VideoFrame {
                 meta: FrameMeta {

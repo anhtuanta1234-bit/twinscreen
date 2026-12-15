@@ -50,3 +50,14 @@ pub fn set_virtual_display_count(n: u32) -> Result<(), String> {
     result?;
     Ok(())
 }
+
+/// Đặt topology Extend (tương đương Win+P > Extend) mà không cần người dùng bấm phím.
+pub fn apply_extend_topology() -> Result<(), String> {
+    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_TOPOLOGY_EXTEND, SetDisplayConfig};
+    let code = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("SetDisplayConfig Extend lỗi (mã {code})"))
+    }
+}
