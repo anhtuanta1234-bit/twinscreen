@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice,
-    IDXGIOutput1, IDXGIResource,
+    IDXGIOutput, IDXGIOutput1, IDXGIResource,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Interface;
@@ -27,6 +27,16 @@ pub struct DxgiCapture {
 
 impl DxgiCapture {
     pub fn new() -> BackendResult<Self> {
+        Self::new_inner(false)
+    }
+
+    /// Chụp đầu ra cuối cùng của bộ điều hợp (thường là màn hình ảo vừa bật ở máy gửi).
+    /// [CẦN NGƯỜI TEST] xác nhận thứ tự liệt kê trên máy thật có driver MttVDD.
+    pub fn new_last_output() -> BackendResult<Self> {
+        Self::new_inner(true)
+    }
+
+    fn new_inner(pick_last: bool) -> BackendResult<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .map_err(|e| BackendError::Message(format!("TS-CAP-001 COM init: {e}")))?;
@@ -58,8 +68,19 @@ impl DxgiCapture {
             .map_err(|e| BackendError::Message(format!("TS-CAP-003 QI IDXGIDevice: {e}")))?;
         let adapter = unsafe { dxgi.GetAdapter() }
             .map_err(|e| BackendError::Message(format!("TS-CAP-003 adapter: {e}")))?;
-        let output = unsafe { adapter.EnumOutputs(0) }
-            .map_err(|e| BackendError::Message(format!("TS-CAP-003 output: {e}")))?;
+        let output: IDXGIOutput = if pick_last {
+            let mut last: Option<IDXGIOutput> = None;
+            for i in 0..16u32 {
+                match unsafe { adapter.EnumOutputs(i) } {
+                    Ok(o) => last = Some(o),
+                    Err(_) => break,
+                }
+            }
+            last.ok_or_else(|| BackendError::Message("TS-CAP-003 không có output nào".into()))?
+        } else {
+            unsafe { adapter.EnumOutputs(0) }
+                .map_err(|e| BackendError::Message(format!("TS-CAP-003 output: {e}")))?
+        };
         let output1: IDXGIOutput1 = output
             .cast()
             .map_err(|e| BackendError::Message(format!("TS-CAP-004 QI Output1: {e}")))?;

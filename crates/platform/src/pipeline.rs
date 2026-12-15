@@ -84,6 +84,41 @@ pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32) -> BackendResult<Vec<u
     Ok(out)
 }
 
+/// Đổi NV12 sang BGRA cho đường hiển thị ở máy nhận (đảo ngược `bgra_to_nv12`, BT.601).
+pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32) -> BackendResult<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 3 / 2;
+    if nv12.len() < expected {
+        return Err(BackendError::Message(format!(
+            "TS-PIPE-002 NV12 quá nhỏ: {} < {expected}",
+            nv12.len()
+        )));
+    }
+    let (y_plane, uv_plane) = nv12.split_at(w * h);
+    let mut out = vec![0u8; w * h * 4];
+    for row in 0..h {
+        for col in 0..w {
+            let y = y_plane[row * w + col] as i32;
+            let uv = (row / 2) * w + (col & !1);
+            let u = uv_plane[uv] as i32;
+            let v = uv_plane[uv + 1] as i32;
+            let c = y - 16;
+            let d = u - 128;
+            let e = v - 128;
+            let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+            let i = (row * w + col) * 4;
+            out[i] = b;
+            out[i + 1] = g;
+            out[i + 2] = r;
+            out[i + 3] = 255;
+        }
+    }
+    Ok(out)
+}
+
 /// Chạy vòng lặp encode->decode trên các frame NV12 CPU có sẵn.
 pub fn encode_decode_loop(
     encoder: &mut MfH264Encoder,

@@ -11,12 +11,15 @@ pub mod pipeline;
 pub mod render;
 pub mod traits;
 
+/// HWND của phiên bản crate `windows` mà platform dùng (app dùng bản khác nên cần kiểu này để đổi).
+pub type PlatformHwnd = windows::Win32::Foundation::HWND;
+
 pub use capture::DxgiCapture;
 pub use decode::MfH264Decoder;
 pub use encode::MfH264Encoder;
 pub use pipeline::{
-    LocalLoopReport, StageTiming, bgra_to_nv12, encode_decode_loop, read_texture_bgra,
-    run_local_loop_baseline,
+    LocalLoopReport, StageTiming, bgra_to_nv12, encode_decode_loop, nv12_to_bgra,
+    read_texture_bgra, run_local_loop_baseline,
 };
 pub use render::D3D11Renderer;
 pub use traits::{
