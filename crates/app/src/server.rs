@@ -509,6 +509,13 @@ fn run_native_window(url: &str) -> Result<(), String> {
         ))
         .build(&event_loop)
         .map_err(|e| format!("tạo cửa sổ lỗi: {e}"))?;
+    // Để thư mục dữ liệu WebView2 vào thư mục tạm, thư mục chứa exe luôn sạch (chỉ một file exe).
+    unsafe {
+        std::env::set_var(
+            "WEBVIEW2_USER_DATA_FOLDER",
+            std::env::temp_dir().join("TwinScreenWebViewData"),
+        );
+    }
     let _webview = WebViewBuilder::new()
         .with_url(url)
         .with_devtools(false)
