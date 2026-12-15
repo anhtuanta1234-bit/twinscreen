@@ -70,10 +70,10 @@
     .in-btn:hover{color:var(--pri-dark)}
     .in-btn.faved{color:var(--gold)}
     .in-btn.chev{right:38px}
-    .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:var(--pri-soft);color:#fff;font-size:17px;font-weight:700;cursor:pointer;transition:.15s;text-align:center}
+    .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:var(--pri-soft);color:#fff;font-size:17px;font-weight:700;cursor:pointer;transition:.15s;display:flex;align-items:center;justify-content:center}
     .connect-row .btn-conn{flex:1}
     .btn-conn.ready{background:var(--pri)}
-    .btn-conn:disabled{background:#1787f0;opacity:.95;cursor:wait;color:#fff}
+    .btn-conn.busy{background:#1787f0;cursor:wait;color:#fff}
     .btn-conn.ready:hover{background:var(--pri-dark)}
     .btn-conn:not(.ready):hover{background:#a5d2fc}
     .radios{display:flex;gap:30px;margin-top:14px;font-size:15px;color:#33465c}
@@ -170,7 +170,7 @@
           <div class="box">
             <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Địa chỉ IP của máy còn lại</div>
             <div class="input-wrap" style="margin-top:8px">
-              <input id="target" style="height:48px" placeholder="Nhập IP máy còn lại (ví dụ: 192.168.1.10)" />
+              <input id="target" style="height:48px" placeholder="Nhập IP máy còn lại (ví dụ: 192.168.1.10)" spellcheck="false" autocomplete="off" />
               <button class="in-btn" id="starBtn" title="Lưu máy này vào danh sách ưa thích" onclick="toggleStar(this)"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3.2 2.8 5.7 6.3.9-4.6 4.4 1.1 6.2L12 17.5l-5.6 2.9L7.5 14.2 2.9 9.8l6.3-.9L12 3.2Z"/></svg></button>
               <button class="in-btn chev" title="Mở danh sách thiết bị" onclick="showPanel('devices',document.querySelector('[data-panel=devices]'))"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9.5 6 6 6-6"/></svg></button>
             </div>
@@ -181,7 +181,7 @@
           </div>
           <div class="box">
             <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Mã PIN của máy còn lại</div>
-            <input id="pinOther" class="pin-input" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="Nhập PIN hiển thị trên máy còn lại" oninput="this.value=this.value.replace(/[^0-9]/g,'')" />
+            <input id="pinOther" class="pin-input" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="12" placeholder="Nhập PIN hiển thị trên máy còn lại" oninput="this.value=this.value.replace(/[^0-9]/g,'')" />
           </div>
         </div>
         <div class="box confirm-box" style="margin-top:14px">
@@ -344,6 +344,7 @@
     }
     async function fakeConnect(){
       const btn = document.getElementById('btnConnect');
+      if (btn.classList.contains('busy')) return;
       const ip = document.getElementById('target').value.trim();
       const roleEl = document.querySelector('input[name=role]:checked');
       const isRecv = roleEl && roleEl.value === 'recv';
@@ -351,7 +352,7 @@
       if (!isRecv && !ip){ setStatus('Hãy nhập địa chỉ IP của máy nhận trước khi bấm \u201cKết nối\u201d.', false); document.getElementById('target').focus(); return; }
       const pinOther = document.getElementById('pinOther').value.trim();
       if (!isRecv && document.getElementById('confirmPin').checked && !pinOther){ setStatus('Hãy nhập mã PIN của máy còn lại (hiển thị ở ô Mã PIN của máy này bên kia).', false); document.getElementById('pinOther').focus(); return; }
-      btn.disabled = true;
+      btn.classList.add('busy');
       try {
         if (isRecv) {
           setStatus('Đang mở cổng ' + port + ' để nghe kết nối từ máy gửi...', false);
@@ -375,7 +376,7 @@
         log('Không gọi được API nội bộ. Hãy chạy bằng TwinScreen.exe.');
         setStatus('Không gọi được app nội bộ — hãy chạy bằng TwinScreen.exe.', false);
       } finally {
-        btn.disabled = false;
+        btn.classList.remove('busy');
         btn.textContent = 'Kết nối';
         document.getElementById('btnStop').style.display = 'none';
         updateConnectBtn();
