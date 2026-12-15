@@ -880,4 +880,164 @@ mod online_tests {
         assert_eq!(digest, "ABCDEF");
         assert_eq!(dll_url, "");
     }
+
+    fn save_bmp_diag(bgra: &[u8], w: u32, h: u32, path: &std::path::Path) {
+        let row = (w * 4) as usize;
+        let pixels = row * h as usize;
+        let mut out = Vec::with_capacity(54 + pixels);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&((54 + pixels) as u32).to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&[0u8; 24]);
+        out.extend_from_slice(&bgra[..pixels]);
+        std::fs::write(path, out).expect("ghi bmp");
+    }
+
+    /// Chẩn đoán: đưa frame tổng hợp qua đúng tầng phân mảnh/mã hóa/ráp mảnh như đường thật.
+    #[test]
+    #[ignore = "diagnostic writes BMP files to TEMP"]
+    fn diag_crypto_roundtrip_frames() {
+        use twinscreen_platform::{
+            DecodeBackend, EncodeBackend, FrameMeta, FramePayload, MfH264Decoder, MfH264Encoder,
+            VideoFrame, bgra_to_nv12, nv12_to_bgra,
+        };
+        use twinscreen_proto::reassembly::Reassembler;
+        use twinscreen_proto::udp::{
+            UDP_FLAG_KEYFRAME, UDP_FLAG_LAST, UDP_MAGIC, UDP_MAX_TOTAL, UDP_TYPE_VIDEO,
+            UDP_VERSION, UdpPacket, VideoPacketHeader, parse_udp_packet,
+        };
+        use twinscreen_secure::{SessionCipher, derive_session_key, nonce_from_packet};
+
+        let (w, h) = (1280u32, 720u32);
+        let key = derive_session_key(b"123456").expect("key");
+        let cipher = SessionCipher::new(&key);
+        let mut encoder = MfH264Encoder::new(w, h, 30, 4_000_000).expect("encoder");
+        let mut decoder = MfH264Decoder::new().expect("decoder");
+        let mut reasm = Reassembler::new(60);
+        let max_payload = UDP_MAX_TOTAL - 27 - 16;
+        let (mut encoded, mut reassembled, mut decoded) = (0u32, 0u32, 0u32);
+        for i in 0..40u32 {
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = ((y * w + x) * 4) as usize;
+                    bgra[p] = (x % 256) as u8;
+                    bgra[p + 1] = (y % 256) as u8;
+                    bgra[p + 2] = 128u8;
+                    bgra[p + 3] = 255u8;
+                }
+            }
+            let rx = 40 + i * 4;
+            for y in 80..200u32 {
+                for x in rx..rx + 120 {
+                    let p = ((y * w + x) * 4) as usize;
+                    bgra[p] = 255u8;
+                    bgra[p + 1] = 255u8;
+                    bgra[p + 2] = 255u8;
+                }
+            }
+            let nv12 = bgra_to_nv12(&bgra, w, h).expect("nv12");
+            let frame = VideoFrame {
+                meta: FrameMeta {
+                    width: w,
+                    height: h,
+                    timestamp_100ns: i64::from(i) * 333_333,
+                    keyframe: encoded == 0,
+                },
+                payload: FramePayload::Cpu(nv12),
+            };
+            let Some(pkt) = encoder.encode(&frame).expect("encode") else {
+                continue;
+            };
+            encoded += 1;
+            let frame_id = encoded - 1;
+            let orig_bytes = pkt.bytes.clone();
+            let chunks: Vec<&[u8]> = pkt.bytes.chunks(max_payload).collect();
+            let frag_count = chunks.len() as u16;
+            for (fi, chunk) in chunks.iter().enumerate() {
+                let mut flags = 0u8;
+                if fi == 0 && pkt.meta.keyframe {
+                    flags |= UDP_FLAG_KEYFRAME;
+                }
+                if fi == chunks.len() - 1 {
+                    flags |= UDP_FLAG_LAST;
+                }
+                let nonce = nonce_from_packet(1, frame_id, fi as u16);
+                let enc = cipher.encrypt(&nonce, &[], chunk).expect("encrypt");
+                let header = VideoPacketHeader {
+                    magic: UDP_MAGIC,
+                    version: UDP_VERSION,
+                    packet_type: UDP_TYPE_VIDEO,
+                    flags,
+                    session_id: 1,
+                    frame_id,
+                    frag_index: fi as u16,
+                    frag_count,
+                    send_ts_us: u64::from(frame_id) * 16_667,
+                    payload_len: chunk.len() as u16,
+                };
+                let mut wire = header.encode().to_vec();
+                wire.extend_from_slice(&enc);
+                let parsed = parse_udp_packet(&wire).expect("parse");
+                let nonce2 = nonce_from_packet(
+                    parsed.header.session_id,
+                    parsed.header.frame_id,
+                    parsed.header.frag_index,
+                );
+                let pt = cipher
+                    .decrypt(&nonce2, &[], &parsed.payload)
+                    .expect("decrypt");
+                let dec_pkt = UdpPacket {
+                    header: parsed.header,
+                    payload: pt,
+                };
+                if let Some(f) = reasm.push_packet(&dec_pkt) {
+                    reassembled += 1;
+                    if f.payload != orig_bytes {
+                        let first_diff = f
+                            .payload
+                            .iter()
+                            .zip(orig_bytes.iter())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(usize::MAX);
+                        eprintln!(
+                            "MISMATCH frame={} reassembled_len={} orig_len={} first_diff={first_diff}",
+                            f.frame_id,
+                            f.payload.len(),
+                            orig_bytes.len()
+                        );
+                    }
+                    let dp = twinscreen_platform::EncodedPacket {
+                        meta: FrameMeta {
+                            width: 0,
+                            height: 0,
+                            timestamp_100ns: 0,
+                            keyframe: false,
+                        },
+                        bytes: f.payload,
+                    };
+                    if let Some(out) = decoder.decode(&dp).expect("decode") {
+                        decoded += 1;
+                        if matches!(decoded, 1 | 25) {
+                            let FramePayload::Cpu(nv12_out) = &out.payload else {
+                                continue;
+                            };
+                            if let Ok(b) = nv12_to_bgra(nv12_out, out.meta.width, out.meta.height) {
+                                let path =
+                                    std::env::temp_dir().join(format!("ts_crypto_{decoded}.bmp"));
+                                save_bmp_diag(&b, out.meta.width, out.meta.height, &path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("CRYPTO encoded={encoded} reassembled={reassembled} decoded={decoded}");
+    }
 }

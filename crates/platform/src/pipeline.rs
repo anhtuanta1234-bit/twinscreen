@@ -276,4 +276,87 @@ mod tests {
         let nv12 = bgra_to_nv12(&bgra, 2, 2).expect("nv12");
         assert_eq!(nv12.len(), 2 * 2 * 3 / 2);
     }
+
+    fn save_bmp(testa_bgra: &[u8], w: u32, h: u32, path: &std::path::Path) {
+        let row = (w * 4) as usize;
+        let pixels = row * h as usize;
+        let mut out = Vec::with_capacity(54 + pixels);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&((54 + pixels) as u32).to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&[0u8; 24]);
+        out.extend_from_slice(&testa_bgra[..pixels]);
+        std::fs::write(path, out).expect("ghi bmp");
+    }
+
+    /// Chẩn đoán dài hạn: nén/giải nén 90 frame tổng hợp chuyển động, lưu frame mẫu ra TEMP.
+    #[test]
+    #[ignore = "diagnostic writes BMP files to TEMP"]
+    fn diag_synthetic_roundtrip() {
+        use crate::traits::{DecodeBackend, EncodeBackend};
+        let (w, h) = (1920u32, 1088u32);
+        let mut encoder = MfH264Encoder::new(w, h, 30, 2_000_000).expect("encoder");
+        let mut decoder = MfH264Decoder::new().expect("decoder");
+        let (mut encoded, mut decoded) = (0u32, 0u32);
+        for i in 0..90u32 {
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = ((y * w + x) * 4) as usize;
+                    bgra[p] = (x % 256) as u8;
+                    bgra[p + 1] = (y % 256) as u8;
+                    bgra[p + 2] = 128u8;
+                    bgra[p + 3] = 255u8;
+                }
+            }
+            let rx = 40 + i * 3;
+            for y in 80..180u32 {
+                for x in rx..rx + 90 {
+                    let p = ((y * w + x) * 4) as usize;
+                    bgra[p] = 255u8;
+                    bgra[p + 1] = 255u8;
+                    bgra[p + 2] = 255u8;
+                }
+            }
+            let nv12 = bgra_to_nv12(&bgra, w, h).expect("nv12");
+            let frame = VideoFrame {
+                meta: FrameMeta {
+                    width: w,
+                    height: h,
+                    timestamp_100ns: i64::from(i) * 333_333,
+                    keyframe: encoded == 0,
+                },
+                payload: FramePayload::Cpu(nv12),
+            };
+            if let Some(pkt) = encoder.encode(&frame).expect("encode") {
+                encoded += 1;
+                if let Some(out) = decoder.decode(&pkt).expect("decode") {
+                    decoded += 1;
+                    if matches!(decoded, 1 | 30 | 60 | 90) {
+                        let FramePayload::Cpu(nv12_out) = &out.payload else {
+                            continue;
+                        };
+                        if let Ok(b) = nv12_to_bgra(nv12_out, out.meta.width, out.meta.height) {
+                            let path = std::env::temp_dir().join(format!("ts_synth_{decoded}.bmp"));
+                            save_bmp(&b, out.meta.width, out.meta.height, &path);
+                        }
+                    }
+                }
+            }
+        }
+        let mut drained = 0u32;
+        for _ in 0..200 {
+            match decoder.drain_latest() {
+                Ok(Some(_)) => drained += 1,
+                _ => break,
+            }
+        }
+        eprintln!("SYNTH encoded={encoded} decoded={decoded} drained={drained}");
+    }
 }

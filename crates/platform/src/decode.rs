@@ -25,6 +25,7 @@ pub struct MfH264Decoder {
     width: u32,
     height: u32,
     frame_index: u32,
+    pending: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl MfH264Decoder {
@@ -50,20 +51,11 @@ impl MfH264Decoder {
             width,
             height,
             frame_index: 0,
+            pending: std::collections::VecDeque::new(),
         })
     }
 
-    pub fn output_size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-}
-
-impl DecodeBackend for MfH264Decoder {
-    fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
-        let sample = make_input_sample(packet.bytes.as_slice(), self.frame_index)?;
-        unsafe { self.transform.ProcessInput(0, &sample, 0) }
-            .map_err(|e| BackendError::Message(format!("TS-DEC-020 ProcessInput: {e}")))?;
-
+    fn collect_output(&mut self) -> BackendResult<Vec<Vec<u8>>> {
         let info = unsafe { self.transform.GetOutputStreamInfo(0) }
             .map_err(|e| BackendError::Message(format!("TS-DEC-021 GetOutputStreamInfo: {e}")))?;
         let provides = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
@@ -71,7 +63,7 @@ impl DecodeBackend for MfH264Decoder {
             .cbSize
             .max((self.width * self.height * 3 / 2).max(1 << 20));
 
-        let mut last: Option<Vec<u8>> = None;
+        let mut frames: Vec<Vec<u8>> = Vec::new();
         loop {
             let mut out = MFT_OUTPUT_DATA_BUFFER::default();
             if !provides {
@@ -91,7 +83,7 @@ impl DecodeBackend for MfH264Decoder {
             match res {
                 Ok(()) => {
                     if let Some(s) = out.pSample.as_ref() {
-                        last = Some(sample_to_vec(s)?);
+                        frames.push(sample_to_vec(s)?);
                     }
                     let taken = unsafe { std::mem::ManuallyDrop::take(&mut out.pSample) };
                     drop(taken);
@@ -117,20 +109,78 @@ impl DecodeBackend for MfH264Decoder {
                 }
             }
         }
+        Ok(frames)
+    }
 
+    /// Xả các frame còn lại trong bộ đệm giải mã mà không cần thêm đầu vào.
+    pub fn drain_latest(&mut self) -> BackendResult<Option<VideoFrame>> {
+        if let Some(nv12) = self.pending.pop_front() {
+            return Ok(Some(VideoFrame {
+                meta: FrameMeta {
+                    width: self.width,
+                    height: self.height,
+                    timestamp_100ns: 0,
+                    keyframe: false,
+                },
+                payload: FramePayload::Cpu(nv12),
+            }));
+        }
+        let mut frames = self.collect_output()?;
+        if frames.is_empty() {
+            return Ok(None);
+        }
+        let first = frames.remove(0);
+        self.pending.extend(frames);
+        Ok(Some(VideoFrame {
+            meta: FrameMeta {
+                width: self.width,
+                height: self.height,
+                timestamp_100ns: 0,
+                keyframe: false,
+            },
+            payload: FramePayload::Cpu(first),
+        }))
+    }
+
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+impl DecodeBackend for MfH264Decoder {
+    fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
+        if let Some(nv12) = self.pending.pop_front() {
+            return Ok(Some(VideoFrame {
+                meta: FrameMeta {
+                    width: self.width,
+                    height: self.height,
+                    timestamp_100ns: packet.meta.timestamp_100ns,
+                    keyframe: packet.meta.keyframe,
+                },
+                payload: FramePayload::Cpu(nv12),
+            }));
+        }
+        let sample = make_input_sample(packet.bytes.as_slice(), self.frame_index)?;
+        unsafe { self.transform.ProcessInput(0, &sample, 0) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-020 ProcessInput: {e}")))?;
+        let mut frames = self.collect_output()?;
         self.frame_index = self.frame_index.saturating_add(1);
-        Ok(last.map(|nv12| VideoFrame {
+        if frames.is_empty() {
+            return Ok(None);
+        }
+        let first = frames.remove(0);
+        self.pending.extend(frames);
+        Ok(Some(VideoFrame {
             meta: FrameMeta {
                 width: self.width,
                 height: self.height,
                 timestamp_100ns: packet.meta.timestamp_100ns,
                 keyframe: packet.meta.keyframe,
             },
-            payload: FramePayload::Cpu(nv12),
+            payload: FramePayload::Cpu(first),
         }))
     }
 }
-
 impl Drop for MfH264Decoder {
     fn drop(&mut self) {
         unsafe { MFShutdown() }.ok();

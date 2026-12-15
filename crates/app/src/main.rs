@@ -684,6 +684,18 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                if let Some(dec) = decoder.as_mut()
+                    && let Ok(Some(frame)) = dec.drain_latest()
+                {
+                    decoded += 1;
+                    let (fw, fh) = (frame.meta.width, frame.meta.height);
+                    if let FramePayload::Cpu(nv12) = frame.payload
+                        && fw > 0
+                        && display.tx.try_send((nv12, fw, fh)).is_ok()
+                    {
+                        displayed += 1;
+                    }
+                }
                 continue;
             }
             Err(e) => return Err(format!("recv UDP: {e}")),
