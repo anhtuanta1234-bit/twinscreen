@@ -22,6 +22,7 @@ pub fn serve() -> Result<(), String> {
     let addr = listener
         .local_addr()
         .map_err(|e| format!("Không lấy địa chỉ cổng nội bộ: {e}"))?;
+    close_stale_app_windows();
     std::thread::spawn(serve_lan);
     std::thread::spawn(beacon_send);
     std::thread::spawn(beacon_recv);
@@ -419,7 +420,7 @@ fn download_update(host: &str) -> Result<String, String> {
     std::fs::write(&update_path, body).map_err(|e| format!("ghi file bản mới: {e}"))?;
     let bat_path = std::env::temp_dir().join("TwinScreen-update.bat");
     let bat = format!(
-        "@echo off\r\ntimeout /t 2 /nobreak >nul\r\ncopy /y \"{}\" \"{}\" >nul\r\nstart \"\" \"{}\"\r\ndel \"{}\" >nul 2>&1\r\ndel \"%~f0\" >nul 2>&1\r\n",
+        "@echo off\r\necho ==== bat dau cap nhat ====>>\"%TEMP%\\TwinScreen-update.log\"\r\ntimeout /t 2 /nobreak >nul\r\ncopy /y \"{}\" \"{}\" >>\"%TEMP%\\TwinScreen-update.log\" 2>&1\r\necho copy errorlevel %errorlevel%>>\"%TEMP%\\TwinScreen-update.log\"\r\nstart \"\" \"{}\"\r\necho da khoi dong lai ban moi>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"{}\" >nul 2>&1\r\ndel \"%~f0\" >nul 2>&1\r\n",
         update_path.display(),
         exe_path.display(),
         exe_path.display(),
@@ -438,6 +439,32 @@ fn download_update(host: &str) -> Result<String, String> {
         "Đã tải bản cập nhật ({} byte). App sẽ tự đóng, thay file rồi mở lại bằng bản mới.",
         body.len()
     ))
+}
+
+/// Đóng các cửa sổ Edge app-mode "TwinScreen" còn sót từ tiến trình trước (ví dụ sau tự cập nhật),
+/// để người dùng không nhìn nhầm giao diện cũ đã đóng băng.
+fn close_stale_app_windows() {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, PostMessageW, WM_CLOSE,
+    };
+
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe extern "system" fn enum_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n > 0 {
+            let title = String::from_utf16_lossy(&buf[..n as usize]);
+            if title == "TwinScreen" {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(0));
+    }
 }
 
 fn screen_size() -> (i32, i32) {
