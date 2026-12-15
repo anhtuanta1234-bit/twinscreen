@@ -72,10 +72,10 @@
     .in-btn.chev{right:38px}
     .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:#6d9fc6;color:#fff;font-size:17px;font-weight:700;cursor:not-allowed;transition:.3s;display:flex;align-items:center;justify-content:center}
     .connect-row .btn-conn{flex:1}
-    .btn-conn.ready{background:#1f8ef5;cursor:pointer}
+    .btn-conn.lit{background:#1f8ef5;cursor:pointer}
     .btn-conn.busy{background:#1787f0;cursor:wait;color:#fff}
-    .btn-conn.ready:hover{background:var(--pri-dark)}
-    .btn-conn:not(.ready):hover{background:#7dafd4}
+    .btn-conn.lit:hover{background:var(--pri-dark)}
+    .btn-conn:not(.lit):hover{background:#7dafd4}
     .radios{display:flex;gap:30px;margin-top:14px;font-size:15px;color:#33465c}
     .radios label{display:flex;align-items:center;gap:9px;cursor:pointer}
     .radios input{width:18px;height:18px;accent-color:var(--pri);margin:0}
@@ -335,7 +335,7 @@
     function updateConnectBtn(){
       const roleNow = document.querySelector('input[name=role]:checked');
       const has = document.getElementById('target').value.trim().length > 0 || (roleNow && roleNow.value === 'recv');
-      document.getElementById('btnConnect').classList.toggle('ready', has);
+      document.getElementById('btnConnect').classList.toggle('lit', has);
     }
     function connectTo(ip){
       document.getElementById('target').value = ip;
