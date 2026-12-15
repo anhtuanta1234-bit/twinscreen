@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-app"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde_json",
  "sha2 0.11.3",
@@ -2736,18 +2736,18 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-discovery"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "twinscreen-netcore"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "twinscreen-platform"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "thiserror 2.0.21",
  "windows 0.101.0",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-proto"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "proptest",
  "reed-solomon-erasure",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-secure"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aes-gcm",
  "hkdf 0.13.0",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-ui"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "typenum"
@@ -2960,8 +2960,6 @@ dependencies = [
 [[package]]
 name = "webview2-com-sys"
 version = "0.38.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "381336cfffd772377d291702245447a5251a2ffa5bad679c99e61bc48bacbf9c"
 dependencies = [
  "thiserror 2.0.21",
  "windows 0.61.3",

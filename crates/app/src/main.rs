@@ -20,6 +20,7 @@ use twinscreen_secure::{SessionCipher, derive_session_key, nonce_from_packet};
 mod display;
 mod driver;
 mod server;
+mod stubs;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;

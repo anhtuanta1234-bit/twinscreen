@@ -356,19 +356,11 @@ fn update_online() -> Result<String, String> {
     if !digest.is_empty() && sha256_hex(&bytes) != digest.to_ascii_lowercase() {
         return Err("Sai chữ ký SHA256 của file tải về, hủy cập nhật".to_string());
     }
-    if dll_url.is_empty() {
-        return Err(
-            "Bản phát hành thiếu WebView2Loader.dll, không thể cập nhật lên bản hiển thị native"
-                .to_string(),
-        );
-    }
-    let dll_path = dir.join("WebView2Loader.dll");
-    let dll_status = std::process::Command::new("curl")
-        .args(["-sL", "-o", &dll_path.to_string_lossy(), &dll_url])
-        .status()
-        .map_err(|e| format!("không chạy được curl để tải WebView2Loader: {e}"))?;
-    if !dll_status.success() {
-        return Err("tải WebView2Loader.dll từ GitHub thất bại".to_string());
+    if !dll_url.is_empty() {
+        let dll_path = dir.join("WebView2Loader.dll");
+        let _ = std::process::Command::new("curl")
+            .args(["-sL", "-o", &dll_path.to_string_lossy(), &dll_url])
+            .status();
     }
     install_update_file(&update_path, &exe_path, bytes.len())
 }
@@ -488,12 +480,13 @@ fn download_update(host: &str) -> Result<String, String> {
         .unwrap_or_else(std::env::temp_dir);
     let update_path = dir.join("TwinScreen-update.exe");
     std::fs::write(&update_path, body).map_err(|e| format!("ghi file bản mới: {e}"))?;
-    let dll_body = fetch_lan_file(host, "/api/download-dll")?;
-    if dll_body.len() < 2 || dll_body[0] != b'M' || dll_body[1] != b'Z' {
-        return Err("WebView2Loader.dll tải từ máy kia không hợp lệ".to_string());
+    if let Ok(dll_body) = fetch_lan_file(host, "/api/download-dll")
+        && dll_body.len() >= 2
+        && dll_body[0] == b'M'
+        && dll_body[1] == b'Z'
+    {
+        let _ = std::fs::write(dir.join("WebView2Loader.dll"), &dll_body);
     }
-    std::fs::write(dir.join("WebView2Loader.dll"), &dll_body)
-        .map_err(|e| format!("ghi WebView2Loader.dll: {e}"))?;
     install_update_file(&update_path, &exe_path, body.len())
 }
 
@@ -521,6 +514,7 @@ fn run_native_window(url: &str) -> Result<(), String> {
         .with_devtools(false)
         .build(&window)
         .map_err(|e| format!("tạo WebView lỗi: {e}"))?;
+    window.set_focus();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         if let Event::WindowEvent {

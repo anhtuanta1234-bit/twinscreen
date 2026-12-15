@@ -264,4 +264,13 @@ frame_id(4) || frag_index(2) || reserved(2)` (little-endian).
 
 **Ghi chú triển khai:** toolchain GNU liên kết động tới `WebView2Loader.dll` nên file này phát kèm cạnh exe (cả qua LAN lẫn GitHub Releases) và bộ cập nhật tải cả hai file về trước khi thay thế.
 
+---
+
+## D020 — Liên kết tĩnh WebView2Loader để exe chạy độc lập một file duy nhất
+
+**Bối cảnh:** toolchain GNU liên kết động tới `WebView2Loader.dll` (xem ghi chú D019) khiến người dùng phải gửi kèm DLL cạnh exe; sender/điểm phát hành muốn chỉ gửi một file exe duy nhất.
+
+**Quyết định:** vá cục bộ crate `webview2-com-sys` tại `third_party/webview2-com-sys` (chỉ giữ thư viện tĩnh x64 trong build script và luôn `link(name = "WebView2LoaderStatic", kind = "static")`) qua `[patch.crates-io]` ở workspace root; exe không còn import DLL rời. Asset `WebView2Loader.dll` vẫn đăng kèm trong các bản phát hành để tương thích ngược với bộ cập nhật cũ (0.2.6), nhưng exe từ 0.2.7 chạy độc lập.
+
+
 
