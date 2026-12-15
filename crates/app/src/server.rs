@@ -18,7 +18,7 @@ static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
 /// Repo GitHub chứa bản phát hành (dạng "owner/repo"). Điền sau khi tạo repo rồi phát hành bản đầu qua GitHub Releases.
-const UPDATE_REPO: &str = "";
+const UPDATE_REPO: &str = "anhtuanta1234-bit/twinscreen";
 
 pub fn serve() -> Result<(), String> {
     // Chỉ một tiến trình được chạy; mở thêm bản nữa thì thoát ngay, tránh chạy ngầm trùng lặp.
