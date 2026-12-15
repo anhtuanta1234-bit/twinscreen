@@ -70,12 +70,12 @@
     .in-btn:hover{color:var(--pri-dark)}
     .in-btn.faved{color:var(--gold)}
     .in-btn.chev{right:38px}
-    .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:var(--pri-soft);color:#fff;font-size:17px;font-weight:700;cursor:pointer;transition:.15s;display:flex;align-items:center;justify-content:center}
+    .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:#7d97ad;color:#fff;font-size:17px;font-weight:700;cursor:pointer;transition:.3s;display:flex;align-items:center;justify-content:center}
     .connect-row .btn-conn{flex:1}
-    .btn-conn.ready{background:var(--pri)}
+    .btn-conn.ready{background:linear-gradient(180deg,#5db4ff,#1f8ef5)}
     .btn-conn.busy{background:#1787f0;cursor:wait;color:#fff}
     .btn-conn.ready:hover{background:var(--pri-dark)}
-    .btn-conn:not(.ready):hover{background:#a5d2fc}
+    .btn-conn:not(.ready):hover{background:#8aa7bd}
     .radios{display:flex;gap:30px;margin-top:14px;font-size:15px;color:#33465c}
     .radios label{display:flex;align-items:center;gap:9px;cursor:pointer}
     .radios input{width:18px;height:18px;accent-color:var(--pri);margin:0}
@@ -333,7 +333,8 @@
     }
     function clearLog(){ logEl.textContent = '[Sẵn sàng] Nhật ký đã được xóa.'; }
     function updateConnectBtn(){
-      const has = document.getElementById('target').value.trim().length > 0;
+      const roleNow = document.querySelector('input[name=role]:checked');
+      const has = document.getElementById('target').value.trim().length > 0 || (roleNow && roleNow.value === 'recv');
       document.getElementById('btnConnect').classList.toggle('ready', has);
     }
     function connectTo(ip){
@@ -535,6 +536,7 @@
     setTimeout(pollPeer, 1500);
     document.querySelectorAll('input[name=role]').forEach(r => r.addEventListener('change', () => {
       document.getElementById('roleText2').textContent = r.value === 'recv' ? 'Máy nhận (màn hình mở rộng)' : 'Máy gửi (màn hình chính)';
+      updateConnectBtn();
     }));
   </script>
 </body>
