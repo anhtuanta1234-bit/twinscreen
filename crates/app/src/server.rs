@@ -17,6 +17,9 @@ static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
 
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
+/// WebView2Loader.dll phát kèm cạnh exe (toolchain GNU liên kết động tới file này).
+const LOADER_BYTES: &[u8] = include_bytes!("../WebView2Loader.dll");
+
 /// Repo GitHub chứa bản phát hành (dạng "owner/repo"). Điền sau khi tạo repo rồi phát hành bản đầu qua GitHub Releases.
 const UPDATE_REPO: &str = "anhtuanta1234-bit/twinscreen";
 
@@ -39,218 +42,18 @@ pub fn serve() -> Result<(), String> {
     std::thread::spawn(beacon_send);
     std::thread::spawn(beacon_recv);
     let url = format!("http://127.0.0.1:{}/", addr.port());
-    open_app_window(&url)?;
-
-    let started = std::time::Instant::now();
-    loop {
-        let mut stream = match listener.accept() {
-            Ok((s, _)) => s,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Bấm X đóng cửa sổ app thì tiến trình cũng thoát luôn, không chạy ngầm nữa.
-                if started.elapsed() > Duration::from_secs(30) && !app_window_exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(400));
-                continue;
+    std::thread::spawn(move || serve_http_loop(listener));
+    match run_native_window(&url) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Không tạo được cửa sổ native: dự phòng cửa sổ ứng dụng Edge như trước.
+            close_stale_app_windows();
+            open_app_window(&url)?;
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
             }
-            Err(_) => continue,
-        };
-        let mut buf = [0u8; 4096];
-        let n = match stream.read(&mut buf) {
-            Ok(0) | Err(_) => continue,
-            Ok(n) => n,
-        };
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let raw_path = req
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .unwrap_or("/")
-            .to_string();
-        let path = raw_path.split('?').next().unwrap_or("/");
-
-        if path == "/favicon.ico" {
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/x-icon\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                FAVICON.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.write_all(FAVICON);
-            let _ = stream.flush();
-            continue;
         }
-
-        let (status, content_type, body) = match path {
-            "/" | "/index.html" => (
-                "200 OK",
-                "text/html; charset=utf-8",
-                PREVIEW_HTML.to_string(),
-            ),
-            "/api/run-local-loop" => {
-                let body = match run_local_loop_mode_capture() {
-                    Ok(s) => json_ok(&s),
-                    Err(e) => json_err(&e),
-                };
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/run-loopback" => {
-                let body = match run_loopback_mode_capture() {
-                    Ok(s) => json_ok(&s),
-                    Err(e) => json_err(&e),
-                };
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/local-ip" => {
-                let body = json_ok(&local_lan_ip());
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/update-peer" => {
-                let st = UPDATE_PEER.lock().map(|s| s.clone()).unwrap_or_default();
-                let body = json_ok(&st);
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/online-version" => {
-                let body = match fetch_online_manifest() {
-                    Ok((version, url, digest)) => json_ok(&format!(
-                        "{{\"version\":\"{version}\",\"url\":\"{url}\",\"digest\":\"{digest}\"}}"
-                    )),
-                    Err(e) => json_err(&e),
-                };
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/update-online" => {
-                let body = match update_online() {
-                    Ok(s) => json_ok(&s),
-                    Err(e) => json_err(&e),
-                };
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/version" => {
-                let body = json_ok(&version_manifest());
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/update-from" => {
-                let host = query_param(&raw_path, "host").unwrap_or_default();
-                let body = if host.trim().is_empty() {
-                    json_err("Thiếu địa chỉ máy chứa bản mới.")
-                } else {
-                    match download_update(host.trim()) {
-                        Ok(s) => json_ok(&s),
-                        Err(e) => json_err(&e),
-                    }
-                };
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/send" => {
-                let mut target =
-                    query_param(&raw_path, "target").unwrap_or_else(|| "127.0.0.1".to_string());
-                if !target.contains(':') {
-                    let port = query_param(&raw_path, "port").unwrap_or_else(|| "9999".to_string());
-                    target = format!("{target}:{port}");
-                }
-                let pin = query_param(&raw_path, "pin")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
-                let secs: u64 = query_param(&raw_path, "seconds")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(600);
-                let already = SEND_STATE
-                    .lock()
-                    .map(|s| s.starts_with("ĐANG GỬI"))
-                    .unwrap_or(false);
-                let body = if already {
-                    json_err("Đang gửi rồi. Bấm Dừng gửi trước khi gửi lại.")
-                } else {
-                    SEND_CANCEL.store(false, Ordering::Relaxed);
-                    if let Ok(mut st) = SEND_STATE.lock() {
-                        *st = format!("ĐANG GỬI tới {target}...");
-                    }
-                    let target_move = target.clone();
-                    std::thread::spawn(move || {
-                        let msg = match run_net_send_capture(
-                            &target_move,
-                            &pin,
-                            secs,
-                            3_600_000,
-                            &SEND_CANCEL,
-                        ) {
-                            Ok(s) => format!("XONG: {s}"),
-                            Err(e) => format!("XONG (lỗi): {e}"),
-                        };
-                        if let Ok(mut st) = SEND_STATE.lock() {
-                            *st = msg;
-                        }
-                    });
-                    json_ok(&format!("Đã bắt đầu gửi tới {target}."))
-                };
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/send-status" => {
-                let st = SEND_STATE.lock().map(|s| s.clone()).unwrap_or_default();
-                let body = json_ok(if st.is_empty() {
-                    "Chưa gửi kết nối nào."
-                } else {
-                    &st
-                });
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/send-stop" => {
-                SEND_CANCEL.store(true, Ordering::Relaxed);
-                let body = json_ok("Đang dừng gửi...");
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/listen" => {
-                let port: u16 = query_param(&raw_path, "port")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(9999);
-                if let Ok(mut st) = LISTEN_STATE.lock() {
-                    *st = format!("ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi.");
-                }
-                let pin = query_param(&raw_path, "pin")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
-                let secs: u64 = query_param(&raw_path, "seconds")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(600);
-                std::thread::spawn(move || {
-                    let msg = match run_net_recv_capture(port, secs, &pin) {
-                        Ok(s) => format!("XONG: {s}"),
-                        Err(e) => format!("XONG (lỗi): {e}"),
-                    };
-                    if let Ok(mut st) = LISTEN_STATE.lock() {
-                        *st = msg;
-                    }
-                });
-                let body = json_ok(&format!(
-                    "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Đóng cửa sổ hình để dừng."
-                ));
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            "/api/listen-status" => {
-                let st = LISTEN_STATE.lock().map(|s| s.clone()).unwrap_or_default();
-                let body = json_ok(if st.is_empty() {
-                    "Chưa nghe kết nối nào."
-                } else {
-                    &st
-                });
-                ("200 OK", "application/json; charset=utf-8", body)
-            }
-            _ => (
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                "Không tìm thấy".to_string(),
-            ),
-        };
-
-        let resp = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(resp.as_bytes());
-        let _ = stream.flush();
     }
-    Ok(())
 }
 
 fn query_param(path: &str, key: &str) -> Option<String> {
@@ -406,6 +209,14 @@ fn serve_lan() {
             );
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
+        } else if path == "/api/download-dll" {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                LOADER_BYTES.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(LOADER_BYTES);
+            let _ = stream.flush();
         } else if path == "/api/download-exe" {
             let exe = match std::env::current_exe().and_then(std::fs::read) {
                 Ok(b) => b,
@@ -448,7 +259,7 @@ fn version_is_newer(candidate: &str, current: &str) -> bool {
     false
 }
 
-fn parse_release_manifest(text: &str) -> Result<(String, String, String), String> {
+fn parse_release_manifest(text: &str) -> Result<(String, String, String, String), String> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("đọc dữ liệu GitHub lỗi: {e}"))?;
     let version = v["tag_name"]
@@ -460,26 +271,36 @@ fn parse_release_manifest(text: &str) -> Result<(String, String, String), String
     let assets = v["assets"]
         .as_array()
         .ok_or_else(|| "GitHub không trả danh sách file đính kèm".to_string())?;
+    let (mut exe_url, mut digest, mut dll_url) = (String::new(), String::new(), String::new());
     for asset in assets {
-        if asset["name"].as_str() == Some("TwinScreen.exe") {
-            let url = asset["browser_download_url"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            let digest = asset["digest"]
-                .as_str()
-                .unwrap_or("")
-                .trim_start_matches("sha256:")
-                .to_string();
-            if !version.is_empty() && !url.is_empty() {
-                return Ok((version, url, digest));
+        match asset["name"].as_str() {
+            Some("TwinScreen.exe") => {
+                exe_url = asset["browser_download_url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                digest = asset["digest"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim_start_matches("sha256:")
+                    .to_string();
             }
+            Some("WebView2Loader.dll") => {
+                dll_url = asset["browser_download_url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            _ => {}
         }
+    }
+    if !version.is_empty() && !exe_url.is_empty() {
+        return Ok((version, exe_url, digest, dll_url));
     }
     Err("Không tìm thấy file TwinScreen.exe trong bản phát hành mới nhất".to_string())
 }
 
-fn fetch_online_manifest() -> Result<(String, String, String), String> {
+fn fetch_online_manifest() -> Result<(String, String, String, String), String> {
     if UPDATE_REPO.trim().is_empty() {
         return Err(
             "Chưa cấu hình máy chủ cập nhật GitHub (repo trống). Hãy tạo repo rồi điền vào UPDATE_REPO."
@@ -510,7 +331,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Tải bản phát hành mới nhất từ GitHub Releases, đối chiếu SHA256 rồi cài như luồng LAN.
 fn update_online() -> Result<String, String> {
-    let (version, url, digest) = fetch_online_manifest()?;
+    let (version, url, digest, dll_url) = fetch_online_manifest()?;
     let current = env!("CARGO_PKG_VERSION");
     if !version_is_newer(&version, current) {
         return Err(format!("Đang dùng bản mới nhất ({current})"));
@@ -534,6 +355,20 @@ fn update_online() -> Result<String, String> {
     }
     if !digest.is_empty() && sha256_hex(&bytes) != digest.to_ascii_lowercase() {
         return Err("Sai chữ ký SHA256 của file tải về, hủy cập nhật".to_string());
+    }
+    if dll_url.is_empty() {
+        return Err(
+            "Bản phát hành thiếu WebView2Loader.dll, không thể cập nhật lên bản hiển thị native"
+                .to_string(),
+        );
+    }
+    let dll_path = dir.join("WebView2Loader.dll");
+    let dll_status = std::process::Command::new("curl")
+        .args(["-sL", "-o", &dll_path.to_string_lossy(), &dll_url])
+        .status()
+        .map_err(|e| format!("không chạy được curl để tải WebView2Loader: {e}"))?;
+    if !dll_status.success() {
+        return Err("tải WebView2Loader.dll từ GitHub thất bại".to_string());
     }
     install_update_file(&update_path, &exe_path, bytes.len())
 }
@@ -569,6 +404,43 @@ fn install_update_file(
         "Đã tải bản cập nhật ({} byte). App sẽ tự đóng, thay file rồi mở lại bằng bản mới.",
         size
     ))
+}
+
+fn fetch_lan_file(host: &str, path: &str) -> Result<Vec<u8>, String> {
+    use std::net::TcpStream;
+    let mut conn = TcpStream::connect(format!("{host}:17890")).map_err(|e| {
+        format!("không nối được tới máy {host}:17890 (máy kia đã mở app chưa?): {e}")
+    })?;
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .map_err(|e| format!("đặt timeout: {e}"))?;
+    conn.write_all(format!("GET {path} HTTP/1.0\r\nHost: x\r\n\r\n").as_bytes())
+        .map_err(|e| format!("gửi yêu cầu tải: {e}"))?;
+    let mut raw = Vec::new();
+    conn.read_to_end(&mut raw)
+        .map_err(|e| format!("nhận dữ liệu tải: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "phản hồi tải không hợp lệ".to_string())?;
+    let body = &raw[split + 4..];
+    let header_text = String::from_utf8_lossy(&raw[..split]).to_string();
+    if let Some(pos) = header_text.to_ascii_lowercase().find("content-length:") {
+        let rest = &header_text[pos + "content-length:".len()..];
+        let expected: usize = rest
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if expected > 0 && body.len() != expected {
+            return Err(format!(
+                "tải thiếu dữ liệu: nhận {}/{} byte",
+                body.len(),
+                expected
+            ));
+        }
+    }
+    Ok(body.to_vec())
 }
 
 /// Tải exe bản mới từ máy còn lại (cổng 17890), xếp lịch thay file khi app tắt rồi mở lại.
@@ -616,7 +488,269 @@ fn download_update(host: &str) -> Result<String, String> {
         .unwrap_or_else(std::env::temp_dir);
     let update_path = dir.join("TwinScreen-update.exe");
     std::fs::write(&update_path, body).map_err(|e| format!("ghi file bản mới: {e}"))?;
+    let dll_body = fetch_lan_file(host, "/api/download-dll")?;
+    if dll_body.len() < 2 || dll_body[0] != b'M' || dll_body[1] != b'Z' {
+        return Err("WebView2Loader.dll tải từ máy kia không hợp lệ".to_string());
+    }
+    std::fs::write(dir.join("WebView2Loader.dll"), &dll_body)
+        .map_err(|e| format!("ghi WebView2Loader.dll: {e}"))?;
     install_update_file(&update_path, &exe_path, body.len())
+}
+
+/// Cửa sổ ứng dụng chạy trực tiếp trên máy bằng WebView2 nhúng (không mở trình duyệt).
+/// Đóng cửa sổ là tiến trình thoát theo vòng lặp sự kiện.
+fn run_native_window(url: &str) -> Result<(), String> {
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::window::WindowBuilder;
+    use wry::WebViewBuilder;
+
+    let (sw, sh) = screen_size();
+    let event_loop = EventLoop::new();
+    let window = WindowBuilder::new()
+        .with_title("TwinScreen")
+        .with_inner_size(tao::dpi::LogicalSize::new(900.0, 600.0))
+        .with_position(tao::dpi::LogicalPosition::new(
+            ((sw - 900).max(0) / 2) as f64,
+            ((sh - 600).max(0) / 2) as f64,
+        ))
+        .build(&event_loop)
+        .map_err(|e| format!("tạo cửa sổ lỗi: {e}"))?;
+    let _webview = WebViewBuilder::new()
+        .with_url(url)
+        .with_devtools(false)
+        .build(&window)
+        .map_err(|e| format!("tạo WebView lỗi: {e}"))?;
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
+        }
+    });
+}
+
+fn serve_http_loop(listener: TcpListener) {
+    let started = std::time::Instant::now();
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Bấm X đóng cửa sổ app thì tiến trình cũng thoát luôn, không chạy ngầm nữa.
+                if started.elapsed() > Duration::from_secs(30) && !app_window_exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let mut buf = [0u8; 4096];
+        let n = match stream.read(&mut buf) {
+            Ok(0) | Err(_) => continue,
+            Ok(n) => n,
+        };
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let raw_path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_string();
+        let path = raw_path.split('?').next().unwrap_or("/");
+
+        if path == "/favicon.ico" {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/x-icon\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                FAVICON.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(FAVICON);
+            let _ = stream.flush();
+            continue;
+        }
+
+        let (status, content_type, body) = match path {
+            "/" | "/index.html" => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                PREVIEW_HTML.to_string(),
+            ),
+            "/api/run-local-loop" => {
+                let body = match run_local_loop_mode_capture() {
+                    Ok(s) => json_ok(&s),
+                    Err(e) => json_err(&e),
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/run-loopback" => {
+                let body = match run_loopback_mode_capture() {
+                    Ok(s) => json_ok(&s),
+                    Err(e) => json_err(&e),
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/local-ip" => {
+                let body = json_ok(&local_lan_ip());
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/update-peer" => {
+                let st = UPDATE_PEER.lock().map(|s| s.clone()).unwrap_or_default();
+                let body = json_ok(&st);
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/quit" => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    std::process::exit(0);
+                });
+                let body = json_ok("Đang đóng ứng dụng...");
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/online-version" => {
+                let body = match fetch_online_manifest() {
+                    Ok((version, url, digest, dll_url)) => json_ok(&format!(
+                        "{{\"version\":\"{version}\",\"url\":\"{url}\",\"digest\":\"{digest}\",\"dll_url\":\"{dll_url}\"}}"
+                    )),
+                    Err(e) => json_err(&e),
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/update-online" => {
+                let body = match update_online() {
+                    Ok(s) => json_ok(&s),
+                    Err(e) => json_err(&e),
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/version" => {
+                let body = json_ok(&version_manifest());
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/update-from" => {
+                let host = query_param(&raw_path, "host").unwrap_or_default();
+                let body = if host.trim().is_empty() {
+                    json_err("Thiếu địa chỉ máy chứa bản mới.")
+                } else {
+                    match download_update(host.trim()) {
+                        Ok(s) => json_ok(&s),
+                        Err(e) => json_err(&e),
+                    }
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/send" => {
+                let mut target =
+                    query_param(&raw_path, "target").unwrap_or_else(|| "127.0.0.1".to_string());
+                if !target.contains(':') {
+                    let port = query_param(&raw_path, "port").unwrap_or_else(|| "9999".to_string());
+                    target = format!("{target}:{port}");
+                }
+                let pin = query_param(&raw_path, "pin")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
+                let secs: u64 = query_param(&raw_path, "seconds")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(600);
+                let already = SEND_STATE
+                    .lock()
+                    .map(|s| s.starts_with("ĐANG GỬI"))
+                    .unwrap_or(false);
+                let body = if already {
+                    json_err("Đang gửi rồi. Bấm Dừng gửi trước khi gửi lại.")
+                } else {
+                    SEND_CANCEL.store(false, Ordering::Relaxed);
+                    if let Ok(mut st) = SEND_STATE.lock() {
+                        *st = format!("ĐANG GỬI tới {target}...");
+                    }
+                    let target_move = target.clone();
+                    std::thread::spawn(move || {
+                        let msg = match run_net_send_capture(
+                            &target_move,
+                            &pin,
+                            secs,
+                            3_600_000,
+                            &SEND_CANCEL,
+                        ) {
+                            Ok(s) => format!("XONG: {s}"),
+                            Err(e) => format!("XONG (lỗi): {e}"),
+                        };
+                        if let Ok(mut st) = SEND_STATE.lock() {
+                            *st = msg;
+                        }
+                    });
+                    json_ok(&format!("Đã bắt đầu gửi tới {target}."))
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/send-status" => {
+                let st = SEND_STATE.lock().map(|s| s.clone()).unwrap_or_default();
+                let body = json_ok(if st.is_empty() {
+                    "Chưa gửi kết nối nào."
+                } else {
+                    &st
+                });
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/send-stop" => {
+                SEND_CANCEL.store(true, Ordering::Relaxed);
+                let body = json_ok("Đang dừng gửi...");
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/listen" => {
+                let port: u16 = query_param(&raw_path, "port")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(9999);
+                if let Ok(mut st) = LISTEN_STATE.lock() {
+                    *st = format!("ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi.");
+                }
+                let pin = query_param(&raw_path, "pin")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
+                let secs: u64 = query_param(&raw_path, "seconds")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(600);
+                std::thread::spawn(move || {
+                    let msg = match run_net_recv_capture(port, secs, &pin) {
+                        Ok(s) => format!("XONG: {s}"),
+                        Err(e) => format!("XONG (lỗi): {e}"),
+                    };
+                    if let Ok(mut st) = LISTEN_STATE.lock() {
+                        *st = msg;
+                    }
+                });
+                let body = json_ok(&format!(
+                    "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Đóng cửa sổ hình để dừng."
+                ));
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/listen-status" => {
+                let st = LISTEN_STATE.lock().map(|s| s.clone()).unwrap_or_default();
+                let body = json_ok(if st.is_empty() {
+                    "Chưa nghe kết nối nào."
+                } else {
+                    &st
+                });
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            _ => (
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                "Không tìm thấy".to_string(),
+            ),
+        };
+
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
 }
 
 /// Giữ mutex một tiến trình duy nhất. Trả None nếu đã có tiến trình TwinScreen khác đang chạy.
@@ -739,9 +873,10 @@ mod online_tests {
     #[test]
     fn parse_release_finds_exe_asset() {
         let json = r#"{"tag_name":"v0.2.4","assets":[{"name":"TwinScreen.exe","browser_download_url":"https://example.invalid/TwinScreen.exe","digest":"sha256:ABCDEF"}]}"#;
-        let (v, url, digest) = parse_release_manifest(json).expect("parse ok");
+        let (v, url, digest, dll_url) = parse_release_manifest(json).expect("parse ok");
         assert_eq!(v, "0.2.4");
         assert_eq!(url, "https://example.invalid/TwinScreen.exe");
         assert_eq!(digest, "ABCDEF");
+        assert_eq!(dll_url, "");
     }
 }

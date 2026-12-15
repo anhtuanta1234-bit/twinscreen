@@ -254,3 +254,14 @@ frame_id(4) || frag_index(2) || reserved(2)` (little-endian).
 
 **Quyết định:** phát hành mỗi phiên bản kèm file `TwinScreen.exe` trên GitHub Releases (repo public, đặt tên tại hằng `UPDATE_REPO` trong `crates/app/src/server.rs`). Nút Kiểm tra phiên bản hỏi `api.github.com/repos/<repo>/releases/latest` trước; tải file bằng `curl.exe` có sẵn của Windows, đối chiếu SHA256 theo digest của asset khi có, rồi cài bằng cùng kịch bản thay-file như luồng LAN. Chưa ký số code (giới hạn đã biết). Kiểm tra qua LAN giữ nguyên làm dự phòng.
 
+---
+
+## D019 — Giao diện chạy trong cửa sổ native (WebView2 nhúng), không qua trình duyệt
+
+**Bối cảnh:** giao diện HTML trước đây mở bằng cửa sổ Edge app-mode; người dùng yêu cầu app chạy trực tiếp trên máy, chuột phải hiện menu tải lại giao diện thay vì menu trình duyệt, và coi Edge là trình duyệt không mong muốn.
+
+**Quyết định:** nhúng WebView2 bằng crate `wry` (runtime WebView2 dùng chung của Windows, không đóng gói Chromium vào app) trong cửa sổ tao của chính tiến trình TwinScreen. Chuột phải dùng menu tùy chỉnh trong giao diện (Tải lại giao diện / Kiểm tra phiên bản / Đóng ứng dụng) và chặn menu mặc định. Nếu không tạo được cửa sổ native (thiếu runtime), dự phòng về cửa sổ Edge app-mode như trước. Đánh đổi: RAM khi mở giao diện cao hơn giao diện Win32 thuần, đổi lại đúng yêu cầu người dùng và giữ nguyên toàn bộ giao diện hiện tại; đóng cửa sổ là tiến trình thoát hẳn.
+
+**Ghi chú triển khai:** toolchain GNU liên kết động tới `WebView2Loader.dll` nên file này phát kèm cạnh exe (cả qua LAN lẫn GitHub Releases) và bộ cập nhật tải cả hai file về trước khi thay thế.
+
+

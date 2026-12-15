@@ -16,6 +16,8 @@ twinscreen-platform = { path = "../platform" }
 twinscreen-proto = { path = "../proto" }
 twinscreen-secure = { path = "../secure" }
 serde_json = "1"
+wry = "0.53"
+tao = "0.34"
 sha2 = "0.11"
 
 [dependencies.windows]

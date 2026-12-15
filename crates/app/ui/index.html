@@ -40,6 +40,9 @@
     .grid-btn:hover{border-color:var(--pri-soft)}
     /* ===== Nội dung ===== */
     .main{flex:1;padding:12px 32px 14px;overflow-y:auto;background:#fff}
+.ctx-item{display:flex;width:100%;padding:10px 14px;border:0;background:transparent;border-radius:8px;font-size:14px;color:#33465c;cursor:pointer;text-align:left}
+    .ctx-item:hover{background:#eef4fa}
+    .ctx-item.danger{color:#d43d4d}
     .btn-checkver{padding:7px 14px;border-radius:999px;border:1.5px solid var(--pri-soft);background:#eef6ff;color:var(--pri-dark);font-size:13px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
     .btn-checkver:hover{background:#d9ecff}
     .toolbar{display:flex;justify-content:flex-end;gap:20px;height:22px;align-items:center}
@@ -128,7 +131,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.5</div>
+      <div class="ver">v0.2.6</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -216,7 +219,7 @@
           </div>
           <button class="btn-buy" onclick="fakeDiscover()">Tìm máy ngay</button>
         </div>
-        <p class="hint">TwinScreen v0.2.5 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
+        <p class="hint">TwinScreen v0.2.6 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
       </section>
 
       <!-- Panel: Thiết bị của tôi -->
@@ -270,6 +273,11 @@
     </main>
   </div>
 
+  <div id="ctxMenu" style="display:none;position:fixed;z-index:9999;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgba(35,85,140,.18);padding:6px;min-width:230px">
+    <button class="ctx-item" onclick="ctxReload()">Tải lại giao diện</button>
+    <button class="ctx-item" onclick="ctxHide();checkVersionButton()">Kiểm tra phiên bản</button>
+    <button class="ctx-item danger" onclick="ctxQuit()">Đóng ứng dụng</button>
+  </div>
   <script>
     const logEl = document.getElementById('log');
     let currentPin = '';
@@ -386,6 +394,17 @@
         updateConnectBtn();
       }
     }
+    function ctxHide(){ document.getElementById('ctxMenu').style.display = 'none'; }
+    function ctxReload(){ ctxHide(); location.reload(); }
+    async function ctxQuit(){ ctxHide(); try { await fetch('/api/quit'); } catch(e) {} }
+    document.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      const m = document.getElementById('ctxMenu');
+      m.style.display = 'block';
+      m.style.left = Math.min(e.clientX, window.innerWidth - 250) + 'px';
+      m.style.top = Math.min(e.clientY, window.innerHeight - 160) + 'px';
+    });
+    document.addEventListener('click', e => { if (!e.target.closest('#ctxMenu')) ctxHide(); });
     let localVersion = '0.0.0';
     let pendingUpdate = null;
     function verCmp(a, b){
