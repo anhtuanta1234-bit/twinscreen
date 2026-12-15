@@ -17,9 +17,9 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GWL_STYLE, GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    SWP_FRAMECHANGED, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_STYLE, GetClientRect, GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
+    MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_SHOW, SWP_FRAMECHANGED, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW,
     WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
@@ -109,6 +109,38 @@ pub fn spawn_display() -> DisplayHandle {
     DisplayHandle { tx, closed }
 }
 
+fn scale_pixels(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = (y * sh / dh).min(sh - 1);
+        for x in 0..dw {
+            let sx = (x * sw / dw).min(sw - 1);
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+fn dlog(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("TwinScreen-display.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32, i32, i32) {
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+    (rect.left, rect.top, rect.right, rect.bottom)
+}
+
 fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) {
     // Đợi frame đầu tiên để biết kích thước hình gửi tới.
     let first = match rx.recv() {
@@ -161,11 +193,26 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
         FULLSCREEN.with(|c| c.set(true));
         let _ = SetForegroundWindow(hwnd);
     }
+    dlog(&format!(
+        "window created frame={frame_w}x{frame_h} client_after_fullscreen={:?}",
+        client_size(hwnd)
+    ));
 
     // Crate app dùng windows 0.58 còn platform dùng 0.101: HWND của hai bản
     // chỉ khác phiên bản crate, cùng bố cục một con trỏ nên đổi thẳng được.
-    let hwnd_platform: twinscreen_platform::PlatformHwnd = unsafe { std::mem::transmute(hwnd) };
-    let mut renderer = match D3D11Renderer::new(hwnd_platform, frame_w, frame_h) {
+    let (init_w, init_h) = {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+        let cw = (rect.right - rect.left).max(0) as u32;
+        let ch = (rect.bottom - rect.top).max(0) as u32;
+        if cw > 0 && ch > 0 {
+            (cw, ch)
+        } else {
+            (frame_w, frame_h)
+        }
+    };
+    let hwnd_init: twinscreen_platform::PlatformHwnd = unsafe { std::mem::transmute(hwnd) };
+    let mut renderer = match D3D11Renderer::new(hwnd_init, init_w, init_h) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Lỗi tạo bộ hiển thị: {e}");
@@ -174,6 +221,8 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
     };
 
     let mut quit = false;
+    let mut client_w: u32 = 0;
+    let mut client_h: u32 = 0;
     loop {
         // Bơm thông điệp cửa sổ.
         let mut msg = MSG::default();
@@ -201,21 +250,56 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
                 }
             }
         }
+        // Cửa sổ đổi cỡ (toàn màn hình): giãn bộ đệm theo cửa sổ để hình kín màn hình.
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+        let cw = (rect.right - rect.left).max(0) as u32;
+        let ch = (rect.bottom - rect.top).max(0) as u32;
+        if cw > 0 && ch > 0 && (cw != client_w || ch != client_h) {
+            client_w = cw;
+            client_h = ch;
+            // Tạo lại bộ hiển thị đúng kích thước cửa sổ mới (an toàn hơn ResizeBuffers).
+            let recreated = {
+                drop(renderer);
+                let hwnd_new: twinscreen_platform::PlatformHwnd =
+                    unsafe { std::mem::transmute(hwnd) };
+                D3D11Renderer::new(hwnd_new, cw, ch)
+            };
+            dlog(&format!("client changed to {cw}x{ch}, recreating renderer"));
+            match recreated {
+                Ok(r) => renderer = r,
+                Err(e) => {
+                    dlog(&format!("recreate renderer loi: {e}"));
+                    break;
+                }
+            }
+        }
         if let Some((nv12, w, h)) = pending.take()
             && w == frame_w
             && h == frame_h
+            && client_w > 0
             && let Ok(bgra) = nv12_to_bgra(&nv12, w, h)
         {
+            let bgra = if w == client_w && h == client_h {
+                bgra
+            } else {
+                scale_pixels(&bgra, w, h, client_w, client_h)
+            };
             let frame = VideoFrame {
                 meta: FrameMeta {
-                    width: w,
-                    height: h,
+                    width: client_w,
+                    height: client_h,
                     timestamp_100ns: 0,
                     keyframe: false,
                 },
                 payload: FramePayload::Cpu(bgra),
             };
-            let _ = renderer.render(&frame);
+            match renderer.render(&frame) {
+                Ok(()) => {}
+                Err(e) => dlog(&format!(
+                    "render loi: {e} frame={w}x{h} client={client_w}x{client_h}"
+                )),
+            }
         }
         thread::sleep(Duration::from_millis(4));
     }

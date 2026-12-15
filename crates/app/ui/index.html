@@ -126,7 +126,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.0</div>
+      <div class="ver">v0.2.1</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -213,7 +213,7 @@
           </div>
           <button class="btn-buy" onclick="fakeDiscover()">Tìm máy ngay</button>
         </div>
-        <p class="hint">TwinScreen v0.2.0 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
+        <p class="hint">TwinScreen v0.2.1 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
       </section>
 
       <!-- Panel: Thiết bị của tôi -->
@@ -392,6 +392,22 @@
       }
       return 0;
     }
+    function showUpdateBanner(host, version){
+      pendingUpdate = { host, version };
+      document.getElementById('updateText').textContent =
+        'Có phiên bản mới ' + version + ' ở máy ' + host + ' (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.';
+      document.getElementById('updateBanner').style.display = '';
+      log('Phát hiện bản mới ' + version + ' ở máy ' + host + '.');
+    }
+    async function pollPeer(){
+      try {
+        const r = await fetch('/api/update-peer');
+        const j = await r.json();
+        if (!j.text) return;
+        const peer = JSON.parse(j.text);
+        if (peer.version && verCmp(peer.version, localVersion) > 0) showUpdateBanner(peer.host, peer.version);
+      } catch (e) { /* chưa có máy nào phát sóng - bỏ qua */ }
+    }
     async function checkUpdate(host){
       if (!host) return;
       const h = host.split(':')[0].trim();
@@ -401,11 +417,7 @@
         if (!r.ok) return;
         const j = await r.json();
         if (j.version && verCmp(j.version, localVersion) > 0) {
-          pendingUpdate = { host: h, version: j.version };
-          document.getElementById('updateText').textContent =
-            'Có phiên bản mới ' + j.version + ' ở máy ' + h + ' (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.';
-          document.getElementById('updateBanner').style.display = '';
-          log('Phát hiện bản mới ' + j.version + ' ở máy ' + h + '.');
+          showUpdateBanner(h, j.version);
         }
       } catch (e) { /* máy kia chưa mở app - bỏ qua */ }
     }
@@ -518,6 +530,9 @@
         if (m.version) localVersion = m.version;
       } catch(e) {}
     }).catch(() => {});
+    // Tự dò tìm bản mới trong mạng LAN, không cần nhập IP của máy còn lại.
+    setInterval(pollPeer, 4000);
+    setTimeout(pollPeer, 1500);
     document.querySelectorAll('input[name=role]').forEach(r => r.addEventListener('change', () => {
       document.getElementById('roleText2').textContent = r.value === 'recv' ? 'Máy nhận (màn hình mở rộng)' : 'Máy gửi (màn hình chính)';
     }));

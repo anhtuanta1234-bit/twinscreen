@@ -12,6 +12,7 @@ use crate::{
 static LISTEN_STATE: Mutex<String> = Mutex::new(String::new());
 static SEND_STATE: Mutex<String> = Mutex::new(String::new());
 static SEND_CANCEL: AtomicBool = AtomicBool::new(false);
+static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
 
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
@@ -22,6 +23,8 @@ pub fn serve() -> Result<(), String> {
         .local_addr()
         .map_err(|e| format!("Không lấy địa chỉ cổng nội bộ: {e}"))?;
     std::thread::spawn(serve_lan);
+    std::thread::spawn(beacon_send);
+    std::thread::spawn(beacon_recv);
     let url = format!("http://127.0.0.1:{}/", addr.port());
     open_app_window(&url)?;
 
@@ -77,6 +80,11 @@ pub fn serve() -> Result<(), String> {
             }
             "/api/local-ip" => {
                 let body = json_ok(&local_lan_ip());
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/update-peer" => {
+                let st = UPDATE_PEER.lock().map(|s| s.clone()).unwrap_or_default();
+                let body = json_ok(&st);
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/version" => {
@@ -283,6 +291,49 @@ pub(crate) fn version_manifest() -> String {
         "{{\"version\":\"{}\",\"exe_size\":{size}}}",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// Phát sóng UDP phiên bản của chính máy này trong LAN (cổng 17891) để máy còn lại
+/// tự phát hiện bản mới mà không cần nhập IP (xem DECISIONS D017 mở rộng).
+fn beacon_send() {
+    use std::net::UdpSocket;
+    let sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let _ = sock.set_broadcast(true);
+    loop {
+        let msg = format!("TSUPDATE:{}", env!("CARGO_PKG_VERSION"));
+        let _ = sock.send_to(msg.as_bytes(), ("255.255.255.255", 17891));
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
+
+/// Lắng nghe sóng phiên bản từ máy còn lại; lưu máy có phiên bản đầu tiên thấy được.
+fn beacon_recv() {
+    use std::net::UdpSocket;
+    let sock = match UdpSocket::bind("0.0.0.0:17891") {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut buf = [0u8; 512];
+    loop {
+        let (n, addr) = match sock.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let Some(version) = text.strip_prefix("TSUPDATE:") else {
+            continue;
+        };
+        let ip = addr.ip().to_string();
+        if ip == local_lan_ip() {
+            continue;
+        }
+        if let Ok(mut st) = UPDATE_PEER.lock() {
+            *st = format!("{{\"version\":\"{}\",\"host\":\"{}\"}}", version.trim(), ip);
+        }
+    }
 }
 
 /// Cổng LAN chỉ-đọc 17890: phát manifest phiên bản và file exe của chính tiến trình này

@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    IDXGIFactory2, IDXGISwapChain1,
+    CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, IDXGIFactory2, IDXGISwapChain1,
 };
 
 use crate::traits::{BackendError, BackendResult, FramePayload, RenderBackend, VideoFrame};
@@ -95,6 +95,28 @@ impl D3D11Renderer {
         unsafe { self.swapchain.Present(0, Default::default()) }
             .ok()
             .map_err(|e| BackendError::Message(format!("TS-REN-012 Present: {e}")))?;
+        Ok(())
+    }
+}
+
+impl D3D11Renderer {
+    /// Đổi kích thước bộ đệm theo cửa sổ (gọi khi cửa sổ đổi cỡ/full màn hình).
+    pub fn resize_buffers(&mut self, width: u32, height: u32) -> BackendResult<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.swapchain.ResizeBuffers(
+                0,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        }
+        .map_err(|e| BackendError::Message(format!("TS-REN-013 ResizeBuffers: {e}")))?;
+        self.width = width;
+        self.height = height;
         Ok(())
     }
 }
