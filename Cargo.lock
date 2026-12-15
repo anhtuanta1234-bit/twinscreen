@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "twinscreen-platform",
  "twinscreen-proto",
@@ -838,18 +838,18 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-discovery"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "twinscreen-netcore"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "twinscreen-platform"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "thiserror",
  "windows 0.101.0",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "proptest",
  "reed-solomon-erasure",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-secure"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes-gcm",
  "hkdf 0.13.0",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-ui"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "typenum"

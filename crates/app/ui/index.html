@@ -40,6 +40,8 @@
     .grid-btn:hover{border-color:var(--pri-soft)}
     /* ===== Nội dung ===== */
     .main{flex:1;padding:12px 32px 14px;overflow-y:auto;background:#fff}
+    .btn-checkver{padding:7px 14px;border-radius:999px;border:1.5px solid var(--pri-soft);background:#eef6ff;color:var(--pri-dark);font-size:13px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+    .btn-checkver:hover{background:#d9ecff}
     .toolbar{display:flex;justify-content:flex-end;gap:20px;height:22px;align-items:center}
     .tool-btn{border:0;background:transparent;cursor:pointer;color:#617b91;padding:2px}
     .tool-btn:hover{color:var(--pri-dark)}
@@ -126,7 +128,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.2</div>
+      <div class="ver">v0.2.3</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -155,6 +157,7 @@
     <!-- Nội dung -->
     <main class="main">
       <div class="toolbar">
+        <button class="btn-checkver" onclick="checkVersionButton()" title="Kiểm tra xem máy cầm mã nguồn có phiên bản mới hơn không"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16.5 3.5h4v4M19.8 4.2A8.5 8.5 0 1 0 20.5 12"/><path d="M20.5 3.5 14 10"/></svg> Kiểm tra phiên bản</button>
         <button class="tool-btn blue" title="Thiết bị này" onclick="showPanel('home',document.querySelector('[data-panel=home]'))"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 18.5h3"/></svg></button>
         <button class="tool-btn" title="Menu cài đặt" onclick="showPanel('settings',document.querySelector('[data-panel=settings]'))"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
       </div>
@@ -213,7 +216,7 @@
           </div>
           <button class="btn-buy" onclick="fakeDiscover()">Tìm máy ngay</button>
         </div>
-        <p class="hint">TwinScreen v0.2.2 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
+        <p class="hint">TwinScreen v0.2.3 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
       </section>
 
       <!-- Panel: Thiết bị của tôi -->
@@ -409,18 +412,42 @@
         if (peer.version && verCmp(peer.version, localVersion) > 0) showUpdateBanner(peer.host, peer.version);
       } catch (e) { /* chưa có máy nào phát sóng - bỏ qua */ }
     }
-    async function checkUpdate(host){
+    function saveSourceIp(ip){ try { localStorage.setItem('ts-source-ip', ip); } catch (e) {} }
+    function loadSourceIp(){ try { return localStorage.getItem('ts-source-ip'); } catch (e) { return null; } }
+    async function checkVersionButton(){
+      let ip = loadSourceIp() || document.getElementById('target').value.trim();
+      if (!ip) {
+        const entered = prompt('Nhập địa chỉ IP của máy cầm mã nguồn (máy có bản mới nhất). IP sẽ được lưu lại, lần sau chỉ cần bấm Kiểm tra phiên bản:');
+        if (!entered) return;
+        ip = entered.trim().split(':')[0];
+        if (!ip) return;
+        document.getElementById('target').value = ip;
+        updateConnectBtn();
+      }
+      saveSourceIp(ip);
+      setStatus('Đang kiểm tra phiên bản ở máy ' + ip + '...', false);
+      await checkUpdate(ip, true);
+    }
+    async function checkUpdate(host, announce){
       if (!host) return;
       const h = host.split(':')[0].trim();
       if (!h) return;
       try {
         const r = await fetch('http://' + h + ':17890/api/version');
-        if (!r.ok) return;
+        if (!r.ok) {
+          if (announce) setStatus('Không kiểm tra được ở máy ' + h + '. Hãy chắc chắn hai máy cùng WiFi và máy kia đang mở TwinScreen.', false);
+          return;
+        }
         const j = await r.json();
         if (j.version && verCmp(j.version, localVersion) > 0) {
           showUpdateBanner(h, j.version);
+        } else if (j.version && announce) {
+          setStatus('Bạn đang dùng phiên bản mới nhất (' + localVersion + '). Máy ' + h + ' cũng đang dùng ' + j.version + '.', true);
+          log('Kiểm tra phiên bản: đã mới nhất (' + localVersion + ').');
         }
-      } catch (e) { /* máy kia chưa mở app - bỏ qua */ }
+      } catch (e) {
+        if (announce) setStatus('Không kiểm tra được ở máy ' + h + '. Hãy chắc chắn hai máy cùng WiFi và máy kia đang mở TwinScreen.', false);
+      }
     }
     async function doUpdate(){
       if (!pendingUpdate) return;
@@ -522,7 +549,9 @@
     document.getElementById('target').addEventListener('input', e => {
       updateConnectBtn();
       clearTimeout(window._ucT);
-      window._ucT = setTimeout(() => checkUpdate(e.target.value.trim()), 800);
+      const ipNow = e.target.value.trim();
+      if (ipNow) saveSourceIp(ipNow.split(':')[0]);
+      window._ucT = setTimeout(() => checkUpdate(ipNow), 800);
     });
     // Lấy phiên bản của chính app này để đối chiếu khi có bản mới ở máy còn lại.
     fetch('/api/version').then(r => r.json()).then(j => {
