@@ -128,7 +128,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.3</div>
+      <div class="ver">v0.2.4</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -216,7 +216,7 @@
           </div>
           <button class="btn-buy" onclick="fakeDiscover()">Tìm máy ngay</button>
         </div>
-        <p class="hint">TwinScreen v0.2.3 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
+        <p class="hint">TwinScreen v0.2.4 • [CẦN NGƯỜI TEST] kết nối 2 máy thật, driver màn hình ảo và đóng gói.</p>
       </section>
 
       <!-- Panel: Thiết bị của tôi -->
@@ -396,12 +396,13 @@
       }
       return 0;
     }
-    function showUpdateBanner(host, version){
-      pendingUpdate = { host, version };
-      document.getElementById('updateText').textContent =
-        'Có phiên bản mới ' + version + ' ở máy ' + host + ' (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.';
+    function showUpdateBanner(host, version, online){
+      pendingUpdate = { host, version, online: !!online };
+      document.getElementById('updateText').textContent = online
+        ? 'Có phiên bản mới ' + version + ' trên GitHub (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.'
+        : 'Có phiên bản mới ' + version + ' ở máy ' + host + ' (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.';
       document.getElementById('updateBanner').style.display = '';
-      log('Phát hiện bản mới ' + version + ' ở máy ' + host + '.');
+      log('Phát hiện bản mới ' + version + (online ? ' trên GitHub.' : ' ở máy ' + host + '.'));
     }
     async function pollPeer(){
       try {
@@ -415,6 +416,18 @@
     function saveSourceIp(ip){ try { localStorage.setItem('ts-source-ip', ip); } catch (e) {} }
     function loadSourceIp(){ try { return localStorage.getItem('ts-source-ip'); } catch (e) { return null; } }
     async function checkVersionButton(){
+      setStatus('Đang kiểm tra phiên bản mới nhất trên GitHub...', false);
+      try {
+        const r = await fetch('/api/online-version');
+        const j = await r.json();
+        if (j.ok) {
+          const m = JSON.parse(j.text || '{}');
+          if (m.version && verCmp(m.version, localVersion) > 0) { showUpdateBanner('GitHub', m.version, true); return; }
+          setStatus('Bạn đang dùng phiên bản mới nhất (' + localVersion + ').', true);
+          log('Kiểm tra GitHub: đã mới nhất (' + localVersion + ').');
+          return;
+        }
+      } catch (e) { /* xuống kiểm tra qua LAN */ }
       let ip = loadSourceIp() || document.getElementById('target').value.trim();
       if (!ip) {
         const entered = prompt('Nhập địa chỉ IP của máy cầm mã nguồn (máy có bản mới nhất). IP sẽ được lưu lại, lần sau chỉ cần bấm Kiểm tra phiên bản:');
@@ -453,7 +466,10 @@
       if (!pendingUpdate) return;
       setStatus('Đang tải bản mới ' + pendingUpdate.version + ' từ máy ' + pendingUpdate.host + '...', false);
       try {
-        const r = await fetch('/api/update-from?host=' + encodeURIComponent(pendingUpdate.host));
+        const ep = pendingUpdate.online
+          ? '/api/update-online'
+          : '/api/update-from?host=' + encodeURIComponent(pendingUpdate.host);
+        const r = await fetch(ep);
         const j = await r.json();
         log((j.ok ? '' : 'Lỗi cập nhật: ') + (j.text || JSON.stringify(j)));
         if (j.ok) setStatus('Đã tải xong bản mới. Ứng dụng sẽ tự đóng rồi mở lại bằng bản mới.', true);

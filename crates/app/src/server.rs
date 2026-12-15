@@ -17,6 +17,9 @@ static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
 
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
+/// Repo GitHub chứa bản phát hành (dạng "owner/repo"). Điền sau khi tạo repo rồi phát hành bản đầu qua GitHub Releases.
+const UPDATE_REPO: &str = "";
+
 pub fn serve() -> Result<(), String> {
     // Chỉ một tiến trình được chạy; mở thêm bản nữa thì thoát ngay, tránh chạy ngầm trùng lặp.
     let _instance_mutex = match create_instance_mutex() {
@@ -104,6 +107,22 @@ pub fn serve() -> Result<(), String> {
             "/api/update-peer" => {
                 let st = UPDATE_PEER.lock().map(|s| s.clone()).unwrap_or_default();
                 let body = json_ok(&st);
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/online-version" => {
+                let body = match fetch_online_manifest() {
+                    Ok((version, url, digest)) => json_ok(&format!(
+                        "{{\"version\":\"{version}\",\"url\":\"{url}\",\"digest\":\"{digest}\"}}"
+                    )),
+                    Err(e) => json_err(&e),
+                };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/update-online" => {
+                let body = match update_online() {
+                    Ok(s) => json_ok(&s),
+                    Err(e) => json_err(&e),
+                };
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/version" => {
@@ -408,6 +427,150 @@ fn serve_lan() {
     }
 }
 
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    let (a, b) = (parse(candidate), parse(current));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn parse_release_manifest(text: &str) -> Result<(String, String, String), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("đọc dữ liệu GitHub lỗi: {e}"))?;
+    let version = v["tag_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('v')
+        .to_string();
+    let assets = v["assets"]
+        .as_array()
+        .ok_or_else(|| "GitHub không trả danh sách file đính kèm".to_string())?;
+    for asset in assets {
+        if asset["name"].as_str() == Some("TwinScreen.exe") {
+            let url = asset["browser_download_url"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let digest = asset["digest"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches("sha256:")
+                .to_string();
+            if !version.is_empty() && !url.is_empty() {
+                return Ok((version, url, digest));
+            }
+        }
+    }
+    Err("Không tìm thấy file TwinScreen.exe trong bản phát hành mới nhất".to_string())
+}
+
+fn fetch_online_manifest() -> Result<(String, String, String), String> {
+    if UPDATE_REPO.trim().is_empty() {
+        return Err(
+            "Chưa cấu hình máy chủ cập nhật GitHub (repo trống). Hãy tạo repo rồi điền vào UPDATE_REPO."
+                .to_string(),
+        );
+    }
+    let api_url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
+    let output = std::process::Command::new("curl")
+        .args(["-sL", "-H", "Accept: application/vnd.github+json", &api_url])
+        .output()
+        .map_err(|e| format!("không chạy được curl để kiểm tra GitHub: {e}"))?;
+    if !output.status.success() {
+        return Err("kiểm tra GitHub thất bại (mạng?)".to_string());
+    }
+    parse_release_manifest(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Tải bản phát hành mới nhất từ GitHub Releases, đối chiếu SHA256 rồi cài như luồng LAN.
+fn update_online() -> Result<String, String> {
+    let (version, url, digest) = fetch_online_manifest()?;
+    let current = env!("CARGO_PKG_VERSION");
+    if !version_is_newer(&version, current) {
+        return Err(format!("Đang dùng bản mới nhất ({current})"));
+    }
+    let exe_path = std::env::current_exe().map_err(|e| format!("không rõ đường dẫn app: {e}"))?;
+    let dir = exe_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let update_path = dir.join("TwinScreen-update.exe");
+    let status = std::process::Command::new("curl")
+        .args(["-sL", "-o", &update_path.to_string_lossy(), &url])
+        .status()
+        .map_err(|e| format!("không chạy được curl để tải bản mới: {e}"))?;
+    if !status.success() {
+        return Err("tải bản mới từ GitHub thất bại".to_string());
+    }
+    let bytes = std::fs::read(&update_path).map_err(|e| format!("đọc file vừa tải: {e}"))?;
+    if bytes.len() < 2 || bytes[0] != b'M' || bytes[1] != b'Z' {
+        return Err("file tải về không phải chương trình Windows hợp lệ".to_string());
+    }
+    if !digest.is_empty() && sha256_hex(&bytes) != digest.to_ascii_lowercase() {
+        return Err("Sai chữ ký SHA256 của file tải về, hủy cập nhật".to_string());
+    }
+    install_update_file(&update_path, &exe_path, bytes.len())
+}
+
+/// Ghi kịch bản thay file rồi mở lại bản mới (dùng chung cho cập nhật LAN và GitHub).
+fn install_update_file(
+    update_path: &std::path::Path,
+    exe_path: &std::path::Path,
+    size: usize,
+) -> Result<String, String> {
+    let bat_path = std::env::temp_dir().join("TwinScreen-update.bat");
+    let bat = format!(
+        "@echo off\r\necho ==== bat dau cap nhat ====>>\"%TEMP%\\TwinScreen-update.log\"\r\nset n=0\r\n:retry\r\ncopy /y \"{}\" \"{}\" >>\"%TEMP%\\TwinScreen-update.log\" 2>&1\r\nif %errorlevel%==0 goto copied\r\nset /a n+=1\r\necho copy lan %n% loi, thu lai>>\"%TEMP%\\TwinScreen-update.log\"\r\nif %n% GEQ 15 goto failed\r\nping -n 2 127.0.0.1 >nul\r\ngoto retry\r\n:copied\r\necho copy thanh cong sau %n% lan thu>>\"%TEMP%\\TwinScreen-update.log\"\r\nstart \"\" \"{}\"\r\necho da khoi dong lai ban moi>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"{}\" >nul 2>&1\r\ndel \"%~f0\" >nul 2>&1\r\nexit\r\n:failed\r\necho copy THAT BAI sau 15 lan thu>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"%~f0\" >nul 2>&1\r\n",
+        update_path.display(),
+        exe_path.display(),
+        exe_path.display(),
+        update_path.display()
+    );
+    std::fs::write(&bat_path, bat).map_err(|e| format!("ghi kịch bản cập nhật: {e}"))?;
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", &bat_path.to_string_lossy()])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("khởi chạy cập nhật: {e}"))?;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::process::exit(0);
+    });
+    Ok(format!(
+        "Đã tải bản cập nhật ({} byte). App sẽ tự đóng, thay file rồi mở lại bằng bản mới.",
+        size
+    ))
+}
+
 /// Tải exe bản mới từ máy còn lại (cổng 17890), xếp lịch thay file khi app tắt rồi mở lại.
 fn download_update(host: &str) -> Result<String, String> {
     use std::net::TcpStream;
@@ -453,31 +616,7 @@ fn download_update(host: &str) -> Result<String, String> {
         .unwrap_or_else(std::env::temp_dir);
     let update_path = dir.join("TwinScreen-update.exe");
     std::fs::write(&update_path, body).map_err(|e| format!("ghi file bản mới: {e}"))?;
-    let bat_path = std::env::temp_dir().join("TwinScreen-update.bat");
-    let bat = format!(
-        "@echo off\r\necho ==== bat dau cap nhat ====>>\"%TEMP%\\TwinScreen-update.log\"\r\nset n=0\r\n:retry\r\ncopy /y \"{}\" \"{}\" >>\"%TEMP%\\TwinScreen-update.log\" 2>&1\r\nif %errorlevel%==0 goto copied\r\nset /a n+=1\r\necho copy lan %n% loi, thu lai>>\"%TEMP%\\TwinScreen-update.log\"\r\nif %n% GEQ 15 goto failed\r\nping -n 2 127.0.0.1 >nul\r\ngoto retry\r\n:copied\r\necho copy thanh cong sau %n% lan thu>>\"%TEMP%\\TwinScreen-update.log\"\r\nstart \"\" \"{}\"\r\necho da khoi dong lai ban moi>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"{}\" >nul 2>&1\r\ndel \"%~f0\" >nul 2>&1\r\nexit\r\n:failed\r\necho copy THAT BAI sau 15 lan thu>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"%~f0\" >nul 2>&1\r\n",
-        update_path.display(),
-        exe_path.display(),
-        exe_path.display(),
-        update_path.display()
-    );
-    std::fs::write(&bat_path, bat).map_err(|e| format!("ghi kịch bản cập nhật: {e}"))?;
-    {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/C", &bat_path.to_string_lossy()])
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("khởi chạy cập nhật: {e}"))?;
-    }
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-        std::process::exit(0);
-    });
-    Ok(format!(
-        "Đã tải bản cập nhật ({} byte). App sẽ tự đóng, thay file rồi mở lại bằng bản mới.",
-        body.len()
-    ))
+    install_update_file(&update_path, &exe_path, body.len())
 }
 
 /// Giữ mutex một tiến trình duy nhất. Trả None nếu đã có tiến trình TwinScreen khác đang chạy.
@@ -591,4 +730,18 @@ fn open_app_window(url: &str) -> Result<(), String> {
             .map_err(|e| format!("Không mở được giao diện: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod online_tests {
+    use super::parse_release_manifest;
+
+    #[test]
+    fn parse_release_finds_exe_asset() {
+        let json = r#"{"tag_name":"v0.2.4","assets":[{"name":"TwinScreen.exe","browser_download_url":"https://example.invalid/TwinScreen.exe","digest":"sha256:ABCDEF"}]}"#;
+        let (v, url, digest) = parse_release_manifest(json).expect("parse ok");
+        assert_eq!(v, "0.2.4");
+        assert_eq!(url, "https://example.invalid/TwinScreen.exe");
+        assert_eq!(digest, "ABCDEF");
+    }
 }
