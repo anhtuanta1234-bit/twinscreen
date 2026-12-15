@@ -347,7 +347,7 @@
       try {
         if (isRecv) {
           setStatus('Đang mở cổng ' + port + ' để nghe kết nối từ máy gửi...', false);
-          log('Đang nghe kết nối trên cổng ' + port + ' (20 giây). Hãy bấm \u201cKết nối\u201d ở máy gửi.');
+          log('Đang nghe kết nối trên cổng ' + port + '. Hãy bấm \u201cKết nối\u201d ở máy gửi. Cửa sổ hình sẽ hiện khi có hình.');
           const r = await fetch('/api/listen?port=' + encodeURIComponent(port) + '&pin=' + encodeURIComponent(currentPin));
           const j = await r.json();
           log(j.text || JSON.stringify(j));
@@ -370,7 +370,7 @@
       }
     }
     async function pollListen(){
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 240; i++) {
         await new Promise(res => setTimeout(res, 2500));
         try {
           const r = await fetch('/api/listen-status');

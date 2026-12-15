@@ -85,7 +85,10 @@ pub fn serve() -> Result<(), String> {
                 let pin = query_param(&raw_path, "pin")
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
-                let body = match run_net_send_capture(&target, &pin) {
+                let secs: u64 = query_param(&raw_path, "seconds")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(600);
+                let body = match run_net_send_capture(&target, &pin, secs, 3_600_000) {
                     Ok(s) => json_ok(&s),
                     Err(e) => json_err(&e),
                 };
@@ -101,8 +104,11 @@ pub fn serve() -> Result<(), String> {
                 let pin = query_param(&raw_path, "pin")
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
+                let secs: u64 = query_param(&raw_path, "seconds")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(600);
                 std::thread::spawn(move || {
-                    let msg = match run_net_recv_capture(port, 20, &pin) {
+                    let msg = match run_net_recv_capture(port, secs, &pin) {
                         Ok(s) => format!("XONG: {s}"),
                         Err(e) => format!("XONG (lỗi): {e}"),
                     };
@@ -111,7 +117,7 @@ pub fn serve() -> Result<(), String> {
                     }
                 });
                 let body = json_ok(&format!(
-                    "Đã bắt đầu nghe UDP cổng {port} trong 20 giây. Hãy bấm Kết nối ở máy gửi."
+                    "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Đóng cửa sổ hình để dừng."
                 ));
                 ("200 OK", "application/json; charset=utf-8", body)
             }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use twinscreen_platform::{
     CaptureBackend, DecodeBackend, DxgiCapture, EncodeBackend, FrameMeta, FramePayload,
-    MfH264Decoder, MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra,
+    MfH264Decoder, MfH264Encoder, VideoFrame, bgra_to_nv12, nv12_to_bgra, read_texture_bgra,
     run_local_loop_baseline,
 };
 use twinscreen_proto::reassembly::Reassembler;
@@ -17,6 +17,8 @@ use twinscreen_proto::udp::{
 };
 use twinscreen_secure::{SessionCipher, derive_session_key, nonce_from_packet};
 
+mod display;
+mod driver;
 mod server;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -616,8 +618,10 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind UDP {port}: {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_secs(2)))
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
+    let display = display::spawn_display();
+    let mut displayed: u32 = 0;
     let mut reasm = Reassembler::new(60);
     let mut decoder: Option<MfH264Decoder> = None;
     let mut packets: u32 = 0;
@@ -626,6 +630,9 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
     let mut buf = vec![0u8; UDP_MAX_TOTAL + 64];
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     while std::time::Instant::now() < deadline {
+        if display.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
                 let Ok(pkt) = parse_udp_packet(&buf[..n]) else {
@@ -659,8 +666,19 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
                             },
                             bytes: f.payload,
                         };
-                        if matches!(dec.decode(&dp), Ok(Some(_))) {
+                        if let Ok(Some(frame)) = dec.decode(&dp) {
                             decoded += 1;
+                            if let FramePayload::Cpu(nv12) = &frame.payload
+                                && frame.meta.width > 0
+                                && let Ok(bgra) =
+                                    nv12_to_bgra(nv12, frame.meta.width, frame.meta.height)
+                                && display
+                                    .tx
+                                    .try_send((bgra, frame.meta.width, frame.meta.height))
+                                    .is_ok()
+                            {
+                                displayed += 1;
+                            }
                         }
                     }
                 }
@@ -674,8 +692,9 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
             Err(e) => return Err(format!("recv UDP: {e}")),
         }
     }
+    drop(display.tx);
     Ok(format!(
-        "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={decoded}"
+        "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={decoded}, displayed={displayed}"
     ))
 }
 
@@ -688,21 +707,55 @@ fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn run_net_send_capture(target: &str, pin: &str) -> Result<String, String> {
+pub(crate) fn run_net_send_capture(
+    target: &str,
+    pin: &str,
+    seconds: u64,
+    max_frames: u32,
+) -> Result<String, String> {
     let target = target.to_string();
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
-    let mut capture = DxgiCapture::new().map_err(|e| e.to_string())?;
+    // Bật màn hình ảo ở máy gửi để Win+P Extend trỏ vào đó, rồi chụp đầu ra cuối (màn hình ảo).
+    let driver_note = match driver::set_virtual_display_count(1) {
+        Ok(()) => {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            "đã bật 1 màn hình ảo".to_string()
+        }
+        Err(e) => format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
+    };
+    let mut capture = match DxgiCapture::new_last_output() {
+        Ok(c) => c,
+        Err(_) => DxgiCapture::new().map_err(|e| e.to_string())?,
+    };
     let (w, h) = capture.size();
     let mut encoder = MfH264Encoder::new(w, h, 60, 8_000_000).map_err(|e| e.to_string())?;
     let mut sent_frames: u32 = 0;
     let mut sent_packets: u32 = 0;
     let max_payload = UDP_MAX_TOTAL - 27 - 16;
     let mut frame_id: u32 = 0;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while sent_frames < 120 && std::time::Instant::now() < deadline {
-        let Some(frame) = capture.next_frame().map_err(|e| e.to_string())? else {
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    let mut capture_retries: u32 = 0;
+    while sent_frames < max_frames && (seconds == 0 || std::time::Instant::now() < deadline) {
+        let frame_opt = match capture.next_frame() {
+            Ok(f) => f,
+            Err(e) => {
+                // Mất quyền chụp (thường do driver nạp lại màn hình ảo): tạo lại capture rồi đi tiếp.
+                if e.to_string().contains("TS-CAP-008") && capture_retries < 40 {
+                    capture_retries += 1;
+                    std::thread::sleep(Duration::from_millis(400));
+                    if let Ok(c) = DxgiCapture::new_last_output() {
+                        capture = c;
+                    } else if let Ok(c) = DxgiCapture::new() {
+                        capture = c;
+                    }
+                    continue;
+                }
+                return Err(e.to_string());
+            }
+        };
+        let Some(frame) = frame_opt else {
             continue;
         };
         let bgra = match &frame.payload {
@@ -761,14 +814,15 @@ pub(crate) fn run_net_send_capture(target: &str, pin: &str) -> Result<String, St
         frame_id = frame_id.wrapping_add(1);
         sent_frames += 1;
     }
+    let _ = driver::set_virtual_display_count(0);
     Ok(format!(
-        "Đã gửi hình tới {target}: sent_frames={sent_frames}, sent_packets={sent_packets}"
+        "Đã gửi hình tới {target}: sent_frames={sent_frames}, sent_packets={sent_packets}, driver ảo: {driver_note}"
     ))
 }
 
 fn run_net_send_mode(args: &[String]) -> Result<(), String> {
     let target = get_arg(args, "--target").unwrap_or_else(|| "127.0.0.1:9999".to_string());
-    let summary = run_net_send_capture(&target, "twinscreen-loopback-test-secret")?;
+    let summary = run_net_send_capture(&target, "twinscreen-loopback-test-secret", 10, 120)?;
     println!("{summary}");
     Ok(())
 }
