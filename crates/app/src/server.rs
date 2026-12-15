@@ -408,6 +408,23 @@ fn download_update(host: &str) -> Result<String, String> {
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "phản hồi tải bản mới không hợp lệ".to_string())?;
     let body = &raw[split + 4..];
+    let header_text = String::from_utf8_lossy(&raw[..split]).to_string();
+    if let Some(pos) = header_text.to_ascii_lowercase().find("content-length:") {
+        let rest = &header_text[pos + "content-length:".len()..];
+        let expected: usize = rest
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if expected > 0 && body.len() != expected {
+            return Err(format!(
+                "tải thiếu file bản mới: nhận {}/{} byte",
+                body.len(),
+                expected
+            ));
+        }
+    }
     if body.len() < 2 || body[0] != b'M' || body[1] != b'Z' {
         return Err("file tải về không phải chương trình Windows hợp lệ".to_string());
     }
@@ -420,19 +437,23 @@ fn download_update(host: &str) -> Result<String, String> {
     std::fs::write(&update_path, body).map_err(|e| format!("ghi file bản mới: {e}"))?;
     let bat_path = std::env::temp_dir().join("TwinScreen-update.bat");
     let bat = format!(
-        "@echo off\r\necho ==== bat dau cap nhat ====>>\"%TEMP%\\TwinScreen-update.log\"\r\ntimeout /t 2 /nobreak >nul\r\ncopy /y \"{}\" \"{}\" >>\"%TEMP%\\TwinScreen-update.log\" 2>&1\r\necho copy errorlevel %errorlevel%>>\"%TEMP%\\TwinScreen-update.log\"\r\nstart \"\" \"{}\"\r\necho da khoi dong lai ban moi>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"{}\" >nul 2>&1\r\ndel \"%~f0\" >nul 2>&1\r\n",
+        "@echo off\r\necho ==== bat dau cap nhat ====>>\"%TEMP%\\TwinScreen-update.log\"\r\nset n=0\r\n:retry\r\ncopy /y \"{}\" \"{}\" >>\"%TEMP%\\TwinScreen-update.log\" 2>&1\r\nif %errorlevel%==0 goto copied\r\nset /a n+=1\r\necho copy lan %n% loi, thu lai>>\"%TEMP%\\TwinScreen-update.log\"\r\nif %n% GEQ 15 goto failed\r\nping -n 2 127.0.0.1 >nul\r\ngoto retry\r\n:copied\r\necho copy thanh cong sau %n% lan thu>>\"%TEMP%\\TwinScreen-update.log\"\r\nstart \"\" \"{}\"\r\necho da khoi dong lai ban moi>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"{}\" >nul 2>&1\r\ndel \"%~f0\" >nul 2>&1\r\nexit\r\n:failed\r\necho copy THAT BAI sau 15 lan thu>>\"%TEMP%\\TwinScreen-update.log\"\r\ndel \"%~f0\" >nul 2>&1\r\n",
         update_path.display(),
         exe_path.display(),
         exe_path.display(),
         update_path.display()
     );
     std::fs::write(&bat_path, bat).map_err(|e| format!("ghi kịch bản cập nhật: {e}"))?;
-    std::process::Command::new("cmd")
-        .args(["/C", &bat_path.to_string_lossy()])
-        .spawn()
-        .map_err(|e| format!("khởi chạy cập nhật: {e}"))?;
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", &bat_path.to_string_lossy()])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("khởi chạy cập nhật: {e}"))?;
+    }
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        std::thread::sleep(std::time::Duration::from_millis(1200));
         std::process::exit(0);
     });
     Ok(format!(
