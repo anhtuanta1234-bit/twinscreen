@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     PREVIEW_HTML, run_local_loop_mode_capture, run_loopback_mode_capture, run_net_recv_capture,
@@ -9,6 +10,8 @@ use crate::{
 };
 
 static LISTEN_STATE: Mutex<String> = Mutex::new(String::new());
+static SEND_STATE: Mutex<String> = Mutex::new(String::new());
+static SEND_CANCEL: AtomicBool = AtomicBool::new(false);
 
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
@@ -88,10 +91,49 @@ pub fn serve() -> Result<(), String> {
                 let secs: u64 = query_param(&raw_path, "seconds")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600);
-                let body = match run_net_send_capture(&target, &pin, secs, 3_600_000) {
-                    Ok(s) => json_ok(&s),
-                    Err(e) => json_err(&e),
+                let already = SEND_STATE
+                    .lock()
+                    .map(|s| s.starts_with("ĐANG GỬI"))
+                    .unwrap_or(false);
+                let body = if already {
+                    json_err("Đang gửi rồi. Bấm Dừng gửi trước khi gửi lại.")
+                } else {
+                    SEND_CANCEL.store(false, Ordering::Relaxed);
+                    if let Ok(mut st) = SEND_STATE.lock() {
+                        *st = format!("ĐANG GỬI tới {target}...");
+                    }
+                    let target_move = target.clone();
+                    std::thread::spawn(move || {
+                        let msg = match run_net_send_capture(
+                            &target_move,
+                            &pin,
+                            secs,
+                            3_600_000,
+                            &SEND_CANCEL,
+                        ) {
+                            Ok(s) => format!("XONG: {s}"),
+                            Err(e) => format!("XONG (lỗi): {e}"),
+                        };
+                        if let Ok(mut st) = SEND_STATE.lock() {
+                            *st = msg;
+                        }
+                    });
+                    json_ok(&format!("Đã bắt đầu gửi tới {target}."))
                 };
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/send-status" => {
+                let st = SEND_STATE.lock().map(|s| s.clone()).unwrap_or_default();
+                let body = json_ok(if st.is_empty() {
+                    "Chưa gửi kết nối nào."
+                } else {
+                    &st
+                });
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            "/api/send-stop" => {
+                SEND_CANCEL.store(true, Ordering::Relaxed);
+                let body = json_ok("Đang dừng gửi...");
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/listen" => {

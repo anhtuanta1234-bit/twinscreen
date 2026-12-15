@@ -712,6 +712,7 @@ pub(crate) fn run_net_send_capture(
     pin: &str,
     seconds: u64,
     max_frames: u32,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
     let target = target.to_string();
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
@@ -737,7 +738,10 @@ pub(crate) fn run_net_send_capture(
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut capture_retries: u32 = 0;
-    while sent_frames < max_frames && (seconds == 0 || std::time::Instant::now() < deadline) {
+    while sent_frames < max_frames
+        && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        && (seconds == 0 || std::time::Instant::now() < deadline)
+    {
         let frame_opt = match capture.next_frame() {
             Ok(f) => f,
             Err(e) => {
@@ -822,7 +826,9 @@ pub(crate) fn run_net_send_capture(
 
 fn run_net_send_mode(args: &[String]) -> Result<(), String> {
     let target = get_arg(args, "--target").unwrap_or_else(|| "127.0.0.1:9999".to_string());
-    let summary = run_net_send_capture(&target, "twinscreen-loopback-test-secret", 10, 120)?;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let summary =
+        run_net_send_capture(&target, "twinscreen-loopback-test-secret", 10, 120, &cancel)?;
     println!("{summary}");
     Ok(())
 }
