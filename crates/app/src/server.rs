@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::time::Duration;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +18,16 @@ static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
 pub fn serve() -> Result<(), String> {
+    // Chỉ một tiến trình được chạy; mở thêm bản nữa thì thoát ngay, tránh chạy ngầm trùng lặp.
+    let _instance_mutex = match create_instance_mutex() {
+        Some(h) => h,
+        None => return Ok(()),
+    };
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Không mở cổng nội bộ: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Không đặt cổng nội bộ ở chế độ không chặn: {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("Không lấy địa chỉ cổng nội bộ: {e}"))?;
@@ -29,9 +38,18 @@ pub fn serve() -> Result<(), String> {
     let url = format!("http://127.0.0.1:{}/", addr.port());
     open_app_window(&url)?;
 
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
+    let started = std::time::Instant::now();
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Bấm X đóng cửa sổ app thì tiến trình cũng thoát luôn, không chạy ngầm nữa.
+                if started.elapsed() > Duration::from_secs(30) && !app_window_exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
             Err(_) => continue,
         };
         let mut buf = [0u8; 4096];
@@ -460,6 +478,53 @@ fn download_update(host: &str) -> Result<String, String> {
         "Đã tải bản cập nhật ({} byte). App sẽ tự đóng, thay file rồi mở lại bằng bản mới.",
         body.len()
     ))
+}
+
+/// Giữ mutex một tiến trình duy nhất. Trả None nếu đã có tiến trình TwinScreen khác đang chạy.
+fn create_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::FALSE;
+    use windows::Win32::System::Threading::CreateMutexW;
+    match unsafe {
+        CreateMutexW(
+            None,
+            FALSE,
+            windows::core::w!("TwinScreenSingleInstanceMutex"),
+        )
+    } {
+        Ok(h) => {
+            let last = unsafe { windows::Win32::Foundation::GetLastError() };
+            if last == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+                None
+            } else {
+                Some(h)
+            }
+        }
+        Err(_) => Some(windows::Win32::Foundation::HANDLE::default()),
+    }
+}
+
+static APP_WINDOW_FOUND: AtomicBool = AtomicBool::new(false);
+
+/// Còn cửa sổ Edge app-mode "TwinScreen" nào đang mở không?
+fn app_window_exists() -> bool {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW};
+
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe extern "system" fn enum_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "TwinScreen" {
+            APP_WINDOW_FOUND.store(true, Ordering::Relaxed);
+        }
+        BOOL(1)
+    }
+
+    APP_WINDOW_FOUND.store(false, Ordering::Relaxed);
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(0));
+    }
+    APP_WINDOW_FOUND.load(Ordering::Relaxed)
 }
 
 /// Đóng các cửa sổ Edge app-mode "TwinScreen" còn sót từ tiến trình trước (ví dụ sau tự cập nhật),
