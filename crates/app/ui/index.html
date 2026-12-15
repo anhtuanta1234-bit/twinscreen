@@ -125,6 +125,18 @@
     .dev-row .btn{margin-left:auto;padding:9px 18px}
     .panel{display:none}
     .panel.active{display:block}
+    .two>*{min-width:0}
+    .input-wrap input,.pin-input{min-width:0}
+    @media (max-width:920px){
+      .side{width:88px;flex-basis:88px;padding:20px 10px 14px}
+      .logo-name,.ver,.me .nm,.me .tag{display:none}
+      .nav button{justify-content:center;padding:13px 0;font-size:0}
+      .nav button .ic{margin:0}
+      .main{padding:14px 22px}
+    }
+    @media (max-width:760px){
+      .two{grid-template-columns:1fr}
+    }
     ::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#d3e2ef;border-radius:8px}
   </style>
 </head>
@@ -132,14 +144,14 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.10</div>
+      <div class="ver">v0.2.11</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
       </div>
       <nav class="nav">
         <button class="active" data-panel="home" onclick="showPanel('home',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg> Mở rộng màn hình</button>
-        <button data-panel="devices" onclick="showPanel('devices',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2.5" y="5" width="12" height="9" rx="2"/><rect x="9.5" y="10" width="12" height="9" rx="2"/></svg> Thiết bị của tôi</button>
+        
         <button data-panel="test" onclick="showPanel('test',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5L13 2.5Z"/></svg> Công cụ</button>
         <button data-panel="settings" onclick="showPanel('settings',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg> Cài đặt</button>
       </nav>
@@ -151,10 +163,7 @@
             <span class="tag">Miễn phí</span>
           </div>
         </div>
-        <div class="foot-row">
-          <button class="side-btn" onclick="showPanel('test',document.querySelector('[data-panel=test]'))">Trung tâm<br/>công cụ</button>
-          <button class="grid-btn" title="Các mục khác" onclick="showPanel('settings',document.querySelector('[data-panel=settings]'))"><svg width="20" height="20" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2" fill="#f0524f"/><rect x="13" y="3" width="8" height="8" rx="2" fill="#ffb940"/><rect x="3" y="13" width="8" height="8" rx="2" fill="#2fbf71"/><path d="M14 15l7 7M21 15l-7 7" stroke="#2f9bff" stroke-width="2.4" stroke-linecap="round"/></svg></button>
-        </div>
+        
       </div>
     </aside>
 
@@ -162,8 +171,7 @@
     <main class="main">
       <div class="toolbar">
         <button class="btn-checkver" onclick="checkVersionButton()" title="Kiểm tra xem máy cầm mã nguồn có phiên bản mới hơn không"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16.5 3.5h4v4M19.8 4.2A8.5 8.5 0 1 0 20.5 12"/><path d="M20.5 3.5 14 10"/></svg> Kiểm tra phiên bản</button>
-        <button class="tool-btn blue" title="Thiết bị này" onclick="showPanel('home',document.querySelector('[data-panel=home]'))"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 18.5h3"/></svg></button>
-        <button class="tool-btn" title="Menu cài đặt" onclick="showPanel('settings',document.querySelector('[data-panel=settings]'))"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+        
       </div>
 
       <!-- Panel: Mở rộng màn hình -->
@@ -177,9 +185,9 @@
           <div class="box">
             <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Địa chỉ IP của máy còn lại</div>
             <div class="input-wrap" style="margin-top:8px">
-              <input id="target" style="height:48px" placeholder="Nhập IP máy còn lại (ví dụ: 192.168.1.10)" spellcheck="false" autocomplete="off" />
+              <input id="target" style="height:48px" placeholder="Nhập IP máy còn lại" spellcheck="false" autocomplete="off" />
               <button class="in-btn" id="starBtn" title="Lưu máy này vào danh sách ưa thích" onclick="toggleStar(this)"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3.2 2.8 5.7 6.3.9-4.6 4.4 1.1 6.2L12 17.5l-5.6 2.9L7.5 14.2 2.9 9.8l6.3-.9L12 3.2Z"/></svg></button>
-              <button class="in-btn chev" title="Mở danh sách thiết bị" onclick="showPanel('devices',document.querySelector('[data-panel=devices]'))"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9.5 6 6 6-6"/></svg></button>
+              
             </div>
           </div>
           <div class="box">
@@ -188,7 +196,7 @@
           </div>
           <div class="box">
             <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Mã PIN của máy còn lại</div>
-            <input id="pinOther" class="pin-input" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="12" placeholder="Nhập PIN hiển thị trên máy còn lại" oninput="this.value=this.value.replace(/[^0-9]/g,'')" />
+            <input id="pinOther" class="pin-input" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="12" placeholder="Nhập PIN của máy còn lại" oninput="this.value=this.value.replace(/[^0-9]/g,'')" />
           </div>
         </div>
         <div class="box confirm-box" style="margin-top:14px">
@@ -210,30 +218,13 @@
           <label><input type="radio" name="role" value="send" checked /> Máy gửi (màn hình chính)</label>
           <label><input type="radio" name="role" value="recv" /> Máy nhận (màn hình mở rộng)</label>
         </div>
-        <div class="ready"><svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z"/></svg><span id="readyText">Sẵn sàng kết nối (mã hóa đầu cuối được kích hoạt)</span></div>
+        
         <div class="status-line"><span class="dot" id="dot"></span><span id="statusText">Chưa kết nối. Hãy chọn vai trò và bấm Kết nối.</span></div>
-        <div class="banner">
-          <div>
-            <span class="pill">MỚI</span>
-            <div class="t1">Biến laptop thứ hai thành màn hình mở rộng</div>
-            <div class="t2">Cùng mạng WiFi, mở TwinScreen trên cả hai máy và kết nối bằng IP + PIN — không cần cáp.</div>
-          </div>
-          <button class="btn-buy" onclick="fakeDiscover()">Tìm máy ngay</button>
-        </div>
-        <p class="hint">TwinScreen v0.2.10 • Mã hóa AES-256-GCM • Tự động cập nhật qua GitHub</p>
+        
       </section>
 
       <!-- Panel: Thiết bị của tôi -->
-      <section class="panel" id="panel-devices">
-        <h2>Thiết bị của tôi</h2>
-        <div class="mini"><h3>Máy này</h3><p>Địa chỉ IP: <b id="devCode2">Đang lấy IP...</b> • Vai trò mặc định: <span id="roleText2">Máy gửi (màn hình chính)</span></p></div>
-        <div class="mini"><h3>Máy trong mạng LAN</h3><p id="stDev">Chưa phát hiện máy khác.</p><div id="foundList"></div></div>
-        <div class="row-btns">
-          <button class="btn btn-pri" onclick="fakeDiscover()">Tìm máy trong mạng</button>
-          <button class="btn" onclick="showPanel('home',document.querySelector('[data-panel=home]'))">Về trang kết nối</button>
-        </div>
-        <p class="hint">Nhập địa chỉ IP của máy còn lại ở trang Mở rộng màn hình để kết nối.</p>
-      </section>
+      
 
       <!-- Panel: Công cụ -->
       <section class="panel" id="panel-test">
@@ -328,11 +319,8 @@
     }
     function onConfirmPin(){
       const v = document.getElementById('confirmPin').checked;
-      document.getElementById('readyText').textContent = v
-        ? 'Sẵn sàng kết nối — máy còn lại cần nhập đúng PIN để xác nhận'
-        : 'Sẵn sàng kết nối (mã hóa đầu cuối được kích hoạt)';
-    }
-    function saveSettings(){
+      if (v) setStatus('Đã bật xác nhận PIN: máy còn lại phải nhập đúng mã PIN.', false);
+    }    function saveSettings(){
       const q = document.getElementById('quality').value;
       const port = document.getElementById('port').value.trim() || '9999';
       try { localStorage.setItem('ts-settings', JSON.stringify({q, port})); } catch(e) {}
@@ -348,12 +336,6 @@
       const roleNow = document.querySelector('input[name=role]:checked');
       const has = document.getElementById('target').value.trim().length > 0 || (roleNow && roleNow.value === 'recv');
       document.getElementById('btnConnect').classList.toggle('lit', has);
-    }
-    function connectTo(ip){
-      document.getElementById('target').value = ip;
-      updateConnectBtn();
-      showPanel('home', document.querySelector('[data-panel=home]'));
-      fakeConnect();
     }
     async function fakeConnect(){
       const btn = document.getElementById('btnConnect');
@@ -538,8 +520,6 @@
       log('Vẫn đang nghe... Hãy chờ thêm hoặc bấm Kết nối lại.');
     }
     function fakeDiscover(){
-      showPanel('devices', document.querySelector('[data-panel=devices]'));
-      document.getElementById('stDev').textContent = 'Hãy nhập địa chỉ IP của máy còn lại ở trang Mở rộng màn hình để kết nối.';
       setStatus('Nhập địa chỉ IP của máy còn lại rồi bấm Kết nối.', false);
       log('Hãy nhập địa chỉ IP của máy còn lại ở trang Mở rộng màn hình để kết nối.');
     }
@@ -569,7 +549,6 @@
       .then(j => {
         if (j.ok && j.text) {
           document.getElementById('devCode').textContent = j.text;
-          document.getElementById('devCode2').textContent = j.text;
         }
       })
       .catch(() => {});
@@ -592,10 +571,7 @@
     // Tự dò tìm bản mới trong mạng LAN, không cần nhập IP của máy còn lại.
     setInterval(pollPeer, 4000);
     setTimeout(pollPeer, 1500);
-    document.querySelectorAll('input[name=role]').forEach(r => r.addEventListener('change', () => {
-      document.getElementById('roleText2').textContent = r.value === 'recv' ? 'Máy nhận (màn hình mở rộng)' : 'Máy gửi (màn hình chính)';
-      updateConnectBtn();
-    }));
+    document.querySelectorAll('input[name=role]').forEach(r => r.addEventListener('change', updateConnectBtn));
   </script>
 </body>
 </html>

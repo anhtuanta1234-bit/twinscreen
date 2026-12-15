@@ -503,6 +503,7 @@ fn run_native_window(url: &str) -> Result<(), String> {
     let window = WindowBuilder::new()
         .with_title("TwinScreen")
         .with_inner_size(tao::dpi::LogicalSize::new(900.0, 600.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(840.0, 560.0))
         .with_position(tao::dpi::LogicalPosition::new(
             ((sw - 900).max(0) / 2) as f64,
             ((sh - 600).max(0) / 2) as f64,
