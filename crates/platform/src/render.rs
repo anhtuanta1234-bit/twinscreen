@@ -92,7 +92,7 @@ impl D3D11Renderer {
             self.context
                 .UpdateSubresource(&backbuffer, 0, None, data.as_ptr().cast(), pitch, 0);
         }
-        unsafe { self.swapchain.Present(0, Default::default()) }
+        unsafe { self.swapchain.Present(1, Default::default()) }
             .ok()
             .map_err(|e| BackendError::Message(format!("TS-REN-012 Present: {e}")))?;
         Ok(())

@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClientRect, GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
     MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
     SW_SHOW, SWP_FRAMECHANGED, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW,
-    WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_QUIT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -75,6 +75,7 @@ unsafe extern "system" fn display_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_CLOSE => {
             WINDOW_CLOSED.store(true, Ordering::Relaxed);
             LRESULT(0)
@@ -142,6 +143,9 @@ fn client_size(hwnd: HWND) -> (i32, i32, i32, i32) {
 }
 
 fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) {
+    std::panic::set_hook(Box::new(|info| {
+        dlog(&format!("PANIC in display thread: {info}"));
+    }));
     // Đợi frame đầu tiên để biết kích thước hình gửi tới.
     let first = match rx.recv() {
         Ok(f) => f,
@@ -166,17 +170,17 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
         };
         let _ = RegisterClassW(&wc);
         let title = to_wide("TwinScreen - Màn hình mở rộng (nhấp đúp để toàn màn hình)");
-        let win_w = (frame_w.min(1280)) as i32;
-        let win_h = (((frame_w.min(1280)) as u64 * frame_h as u64) / frame_w as u64) as i32 + 39;
+        let scr_w = GetSystemMetrics(SM_CXSCREEN);
+        let scr_h = GetSystemMetrics(SM_CYSCREEN);
         match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPED | WS_CAPTION | WS_MINIMIZEBOX | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            win_w.max(320),
-            win_h.max(240),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            scr_w,
+            scr_h,
             None,
             None,
             hinstance,
@@ -295,7 +299,14 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
                 payload: FramePayload::Cpu(bgra),
             };
             match renderer.render(&frame) {
-                Ok(()) => {}
+                Ok(()) => {
+                    static BEAT: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    let n = BEAT.fetch_add(1, Ordering::Relaxed);
+                    if n.is_multiple_of(60) {
+                        dlog(&format!("alive rendered={n} client={client_w}x{client_h}"));
+                    }
+                }
                 Err(e) => dlog(&format!(
                     "render loi: {e} frame={w}x{h} client={client_w}x{client_h}"
                 )),
