@@ -96,7 +96,7 @@ fn run_gui_mode() -> Result<(), String> {
         if atom == 0 {
             return Err("Không đăng ký được lớp cửa sổ".to_string());
         }
-        let title = to_wide("TwinScreen - Màn hình mở rộng qua WiFi (bản xem trước)");
+        let title = to_wide("TwinScreen - Màn hình mở rộng qua WiFi");
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
@@ -204,7 +204,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
         hwnd,
         hinst,
         stat,
-        "TwinScreen - Biến laptop thứ hai thành màn hình mở rộng (bản xem trước)",
+        "TwinScreen - Biến laptop thứ hai thành màn hình mở rộng",
         20,
         15,
         800,
@@ -313,7 +313,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
         hwnd,
         hinst,
         stat,
-        "Chức năng chạy thử ngay (1 máy, không cần driver/máy thứ hai):",
+        "Kiểm tra nhanh trên một máy (không cần driver/máy thứ hai):",
         20,
         190,
         700,
@@ -326,7 +326,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
         hwnd,
         hinst,
         btn,
-        "Chạy thử local-loop",
+        "Kiểm tra local-loop",
         20,
         218,
         200,
@@ -339,7 +339,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
         hwnd,
         hinst,
         btn,
-        "Chạy thử loopback (mã hóa)",
+        "Kiểm tra loopback (mã hóa)",
         240,
         218,
         240,
@@ -366,7 +366,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
         hwnd,
         hinst,
         edit,
-        "TwinScreen đã sẵn sàng (bản xem trước).\r\n\r\n- Đây là giao diện xem trước, chưa kết nối 2 máy thật.\r\n- Bấm 'Chạy thử local-loop' để đo capture/encode/decode trên máy này.\r\n- Bấm 'Chạy thử loopback' để thử phân mảnh + mã hóa AES-GCM + decode.\r\n- Các nút Gửi/Nhận sẽ dùng khi có máy thứ hai và hoàn thiện mạng/driver.\r\n\r\n[CẦN NGƯỜI TEST] Kết nối 2 máy thật, driver ảo MttVDD, ký driver/đóng gói sẽ làm sau.\r\n",
+        "TwinScreen đã sẵn sàng.\r\n\r\n- Nhập IP máy nhận rồi bấm Kết nối để bắt đầu.\r\n- Trước khi kết nối, bật driver màn hình ảo và chuyển máy gửi sang Extend.\r\n- Máy nhận di chuyển chuột lên cạnh trên hoặc nhấn Esc để thoát.\r\n\r\n[CẦN NGƯỜI TEST] Kiểm tra trên hai laptop thật qua WiFi/LAN.\r\n",
         20,
         292,
         800,
@@ -748,6 +748,19 @@ pub(crate) fn run_net_recv_capture(
                                 displayed += 1;
                             }
                         }
+                        for _ in 0..16 {
+                            let Ok(Some(extra)) = dec.drain_latest() else {
+                                break;
+                            };
+                            decoded += 1;
+                            let (ew, eh) = (extra.meta.width, extra.meta.height);
+                            if let FramePayload::Cpu(env12) = extra.payload
+                                && ew > 0
+                                && display.tx.try_send((env12, ew, eh)).is_ok()
+                            {
+                                displayed += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -832,6 +845,17 @@ fn spawn_input_listener(
             let kind = buf[4];
             let a = i32::from_le_bytes(buf[5..9].try_into().unwrap_or([0; 4]));
             let b = i32::from_le_bytes(buf[9..13].try_into().unwrap_or([0; 4]));
+            {
+                use std::io::Write;
+                let path = std::env::temp_dir().join("TwinScreen-input.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(path)
+                {
+                    let _ = writeln!(f, "nhan goi kind={kind} a={a} b={b}");
+                }
+            }
             inject_input(kind, a, b, &origin_state);
         }
     });
@@ -841,46 +865,41 @@ fn spawn_input_listener(
 fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, i32, f32, f32)>) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-        MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+        VIRTUAL_KEY,
     };
 
     let (ox, oy, ow, oh) = match origin_state.lock() {
         Ok(g) => *g,
         Err(p) => *p.into_inner(),
     };
-    let virt_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f32;
-    let virt_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f32;
-    let virt_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as f32;
-    let virt_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as f32;
 
     let mut input = INPUT::default();
     match kind {
         0..=6 => {
             let fx = f32::from_bits(a as u32);
             let fy = f32::from_bits(b as u32);
-            let dx =
-                (((ox as f32 + fx * ow - virt_x) / virt_w) * 65535.0).clamp(0.0, 65535.0) as i32;
-            let dy =
-                (((oy as f32 + fy * oh - virt_y) / virt_h) * 65535.0).clamp(0.0, 65535.0) as i32;
+            // Điểm đến tuyệt đối trên desktop ảo của máy gửi.
+            let tx = (ox as f32 + fx * ow).round() as i32;
+            let ty = (oy as f32 + fy * oh).round() as i32;
+            // Di chuyển bằng SetCursorPos: SendInput tuyệt đối bị một số môi trường bỏ qua.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(tx, ty) };
+            if kind == 0 {
+                return;
+            }
             let flags = match kind {
-                0 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                1 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_LEFTDOWN,
-                2 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_LEFTUP,
-                3 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_RIGHTDOWN,
-                4 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_RIGHTUP,
-                5 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MIDDLEDOWN,
-                _ => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MIDDLEUP,
+                1 => MOUSEEVENTF_LEFTDOWN,
+                2 => MOUSEEVENTF_LEFTUP,
+                3 => MOUSEEVENTF_RIGHTDOWN,
+                4 => MOUSEEVENTF_RIGHTUP,
+                5 => MOUSEEVENTF_MIDDLEDOWN,
+                _ => MOUSEEVENTF_MIDDLEUP,
             };
             input.r#type = INPUT_MOUSE;
             input.Anonymous.mi = MOUSEINPUT {
-                dx,
-                dy,
+                dx: 0,
+                dy: 0,
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
@@ -917,12 +936,71 @@ fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, 
             };
         }
     }
-    unsafe {
+    let sent = unsafe {
         SendInput(
             std::slice::from_ref(&input),
             std::mem::size_of::<INPUT>() as i32,
-        );
+        )
+    };
+    use std::io::Write;
+    let path = std::env::temp_dir().join("TwinScreen-input.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        if sent == 0 {
+            let _ = writeln!(f, "SendInput THAT BAI kind={kind}");
+        } else {
+            let _ = writeln!(f, "SendInput OK kind={kind} sent={sent}");
+        }
     }
+}
+
+fn spawn_cursor_sender(
+    sock: UdpSocket,
+    target: String,
+    origin_state: std::sync::Arc<std::sync::Mutex<(i32, i32, f32, f32)>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut last: Option<(f32, f32, bool)> = None;
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_err() {
+                continue;
+            }
+            let (ox, oy, ow, oh) = match origin_state.lock() {
+                Ok(g) => *g,
+                Err(p) => *p.into_inner(),
+            };
+            if ow <= 0.0 || oh <= 0.0 {
+                continue;
+            }
+            let fx = (pt.x - ox) as f32 / ow;
+            let fy = (pt.y - oy) as f32 / oh;
+            let vis = (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
+            let changed = match &last {
+                Some((lx, ly, lv)) => {
+                    (*lx - fx).abs() > 0.0015 || (*ly - fy).abs() > 0.0015 || *lv != vis
+                }
+                None => true,
+            };
+            if changed {
+                let mut cp = Vec::with_capacity(13);
+                cp.extend_from_slice(b"TSC1");
+                cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
+                cp.extend_from_slice(&fy.clamp(0.0, 1.0).to_bits().to_le_bytes());
+                cp.push(if vis { 1 } else { 0 });
+                let _ = sock.send_to(&cp, &target);
+                last = Some((fx, fy, vis));
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -988,8 +1066,6 @@ pub(crate) fn run_net_send_capture(
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut capture_retries: u32 = 0;
-    let mut last_cursor_sent: Option<(f32, f32, bool)> = None;
-    let mut last_cursor_at = std::time::Instant::now();
     let mut org_x: i32 = 0;
     let mut org_y: i32 = 0;
     let origin_state = std::sync::Arc::new(std::sync::Mutex::new((
@@ -1002,6 +1078,14 @@ pub(crate) fn run_net_send_capture(
         std::sync::Arc::clone(&origin_state),
         std::sync::Arc::clone(cancel),
     );
+    if let Ok(cursor_sock) = sock.try_clone() {
+        spawn_cursor_sender(
+            cursor_sock,
+            target.clone(),
+            std::sync::Arc::clone(&origin_state),
+            std::sync::Arc::clone(cancel),
+        );
+    }
     let mut last_nv12: Option<Vec<u8>> = None;
     let mut last_sent_at = std::time::Instant::now();
     let mut idle_since = std::time::Instant::now();
@@ -1020,36 +1104,6 @@ pub(crate) fn run_net_send_capture(
         } else {
             now + frame_interval
         };
-        {
-            let mut pt = windows::Win32::Foundation::POINT::default();
-            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                let (ox, oy, ow, oh) = match origin_state.lock() {
-                    Ok(g) => *g,
-                    Err(p) => *p.into_inner(),
-                };
-                if ow > 0.0 && oh > 0.0 {
-                    let fx = (pt.x - ox) as f32 / ow;
-                    let fy = (pt.y - oy) as f32 / oh;
-                    let vis = (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
-                    let changed = match &last_cursor_sent {
-                        Some((lx, ly, lv)) => {
-                            (*lx - fx).abs() > 0.002 || (*ly - fy).abs() > 0.002 || *lv != vis
-                        }
-                        None => true,
-                    };
-                    if changed && last_cursor_at.elapsed() >= Duration::from_millis(33) {
-                        let mut cp = Vec::with_capacity(13);
-                        cp.extend_from_slice(b"TSC1");
-                        cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
-                        cp.extend_from_slice(&fy.clamp(0.0, 1.0).to_bits().to_le_bytes());
-                        cp.push(if vis { 1 } else { 0 });
-                        let _ = sock.send_to(&cp, &target);
-                        last_cursor_sent = Some((fx, fy, vis));
-                        last_cursor_at = std::time::Instant::now();
-                    }
-                }
-            }
-        }
         let frame_opt = match capture.next_frame() {
             Ok(f) => f,
             Err(e) => {
@@ -1201,4 +1255,58 @@ fn run_net_send_mode(args: &[String]) -> Result<(), String> {
     )?;
     println!("{summary}");
     Ok(())
+}
+
+#[cfg(test)]
+mod input_diag_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    fn cursor_pos() -> (i32, i32) {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        (pt.x, pt.y)
+    }
+
+    #[test]
+    #[ignore = "diagnostic moves the real mouse cursor on the dev machine"]
+    fn diag_set_cursor_pos_moves_pointer() {
+        let ox = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let oy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let ow = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let oh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        assert!(ow > 0 && oh > 0, "không đọc được kích thước màn hình ảo");
+        let original = cursor_pos();
+        let (tx, ty) = (ox + ow / 3, oy + oh / 2);
+        let fx = (tx - ox) as f32 / ow as f32;
+        let fy = (ty - oy) as f32 / oh as f32;
+        let state = Mutex::new((ox, oy, ow as f32, oh as f32));
+        inject_input(0, fx.to_bits() as i32, fy.to_bits() as i32, &state);
+        let actual = cursor_pos();
+        eprintln!("CURSOR_MOVE expected=({tx},{ty}) actual={actual:?}");
+        let moved = (actual.0 - tx).abs() <= 2 && (actual.1 - ty).abs() <= 2;
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetCursorPos(original.0, original.1)
+        };
+        assert!(moved, "SetCursorPos không đưa chuột tới vị trí mong đợi");
+    }
+
+    #[test]
+    #[ignore = "diagnostic sends real wheel/key events and prints SendInput log"]
+    fn diag_sendinput_log() {
+        let state = Mutex::new((0, 0, 1920.0, 1080.0));
+        inject_input(7, 120, 0, &state);
+        inject_input(8, 0x7c, 0, &state);
+        inject_input(9, 0x7c, 0, &state);
+        let path = std::env::temp_dir().join("TwinScreen-input.log");
+        let log = std::fs::read_to_string(path).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(8).collect();
+        eprintln!("INPUTLOG_XE={}", tail.len());
+        for line in tail.iter().rev() {
+            eprintln!("INPUTLOG {line}");
+        }
+    }
 }

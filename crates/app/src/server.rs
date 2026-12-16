@@ -710,9 +710,9 @@ fn serve_http_loop(listener: TcpListener) {
                             .unwrap_or(600);
                         let (max_edge, bitrate, fps) =
                             match query_param(&raw_path, "quality").as_deref() {
-                                Some("smooth") => (1280u32, 8_000_000u32, 30u32),
-                                Some("sharp") => (1920u32, 20_000_000u32, 60u32),
-                                _ => (1920u32, 12_000_000u32, 45u32),
+                                Some("smooth") => (1920u32, 12_000_000u32, 60u32),
+                                Some("sharp") => (1920u32, 25_000_000u32, 60u32),
+                                _ => (1920u32, 16_000_000u32, 60u32),
                             };
                         let already = SEND_STATE
                             .lock()

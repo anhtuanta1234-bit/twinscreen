@@ -272,5 +272,20 @@ frame_id(4) || frag_index(2) || reserved(2)` (little-endian).
 
 **Quyết định:** vá cục bộ crate `webview2-com-sys` tại `third_party/webview2-com-sys` (chỉ giữ thư viện tĩnh x64 trong build script và luôn `link(name = "WebView2LoaderStatic", kind = "static")`) qua `[patch.crates-io]` ở workspace root; exe không còn import DLL rời. Asset `WebView2Loader.dll` vẫn đăng kèm trong các bản phát hành để tương thích ngược với bộ cập nhật cũ (0.2.6), nhưng exe từ 0.2.7 chạy độc lập.
 
+## D021 — Độ trễ thấp: MF_LOW_LATENCY + kênh con trỏ/điều khiển riêng
+
+**Quyết định:** đặt `MF_LOW_LATENCY=1` lên activate và transform của bộ nén, lên activate/media type của bộ giải mã, **trước** khi đặt input/output type; con trỏ chuột được gửi bằng luồng riêng ~60 lần/giây (độc lập nhịp hình) và vẽ mũi tên lên khung hình ở máy nhận; di chuyển chuột ở máy nhận dùng `SetCursorPos` (vì `SendInput` tuyệt đối bị máy thử nghiệm bỏ qua dù trả về 1), còn bấm/lăn/phím dùng `SendInput` và ghi log khi thất bại. Các thay đổi này nhằm giảm trễ thao tác tiến tới tiệm cận cảm giác cắm màn hình; độ trễ đệm còn lại của đường giải+nén phần mềm vẫn tồn tại và được ghi rõ trong báo cáo đo đạc.
+
+---
+
+## D022 — Giới hạn độ trễ đo được của decoder Media Foundation phần mềm
+
+**Bối cảnh:** chạy `diag_codec_delay` và `diag_synthetic_roundtrip` trên máy phát triển (Windows 11 build 26300, i5-1135G7, Iris Xe, nhưng chỉ có `H264 Encoder MFT` và `Microsoft H264 Video Decoder MFT` đồng bộ/phần mềm). Sau khi đặt cờ low-latency sớm: encoder phát gói đầu tiên ngay tại input thứ 0, decoder chỉ trả ảnh đầu tiên sau input thứ 17–19, độ trễ ổn định **18 frame** (~300 ms ở 60fps); synthetic 1080p nén 90 khung chỉ giải được 72 khung cần drain.
+
+**Đã thử và đo lại (không giảm được):** đổi Main → Baseline (SPS đọc được profile 66, POC type 2, 1 reference frame), đặt `MF_MT_ALL_SAMPLES_INDEPENDENT` trên output, gọi `CODECAPI_AVEncVideoForceKeyFrame` với `VT_EMPTY` lẫn `VT_UI4`, đặt `MF_LOW_LATENCY` trên activate decoder, gắn `MFSampleExtension_Discontinuity` cho khung đầu, và `MFT_MESSAGE_COMMAND_DRAIN` sau mỗi gói kèm `START_OF_STREAM`/discontinuity theo tài liệu MF. DRAIN chỉ trả đúng 1 khung rồi không tiếp tục được; các cách còn lại vẫn cho `lags=18`.
+
+**Quyết định:** giữ đường H.264 MF đồng bộ hiện tại cho bản 0.2.28, không báo đã đạt HDMI-like, không tự ý đổi sang API chưa biên dịch được. Tiếp tục dùng kênh con trỏ riêng, input ngược riêng, swap-chain tearing để giảm trễ cảm nhận; ghi số đo thật vào báo cáo và đánh dấu **[CẦN NGƯỜI TEST]** việc đo trên hai laptop có decoder DXVA/async. Chỉ thay đường giải mã khi có MFT async/GPU được xác nhận bằng compile và đo lại.
+
+
 
 

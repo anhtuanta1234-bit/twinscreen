@@ -186,7 +186,7 @@ impl CaptureBackend for DxgiCapture {
     fn next_frame(&mut self) -> BackendResult<Option<VideoFrame>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        let acquired = unsafe { self.dup.AcquireNextFrame(100, &mut info, &mut resource) };
+        let acquired = unsafe { self.dup.AcquireNextFrame(16, &mut info, &mut resource) };
         if let Err(e) = acquired {
             if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 return Ok(None);

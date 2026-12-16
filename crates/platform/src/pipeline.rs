@@ -346,6 +346,109 @@ mod tests {
         assert_eq!(nv12.len(), 2 * 2 * 3 / 2);
     }
 
+    /// Đo độ trễ nội bộ của cặp nén/giải nén: mỗi frame có mức xám Y riêng,
+    /// đọc mức xám của frame đầu ra để biết nó thuộc frame đầu vào số mấy.
+    #[test]
+    #[ignore = "diagnostic measures encoder/decoder pipeline delay"]
+    fn diag_codec_delay() {
+        use crate::traits::{DecodeBackend, EncodeBackend};
+        let (w, h) = (640u32, 360u32);
+        let mut encoder = MfH264Encoder::new(w, h, 60, 4_000_000).expect("encoder");
+        let mut decoder = MfH264Decoder::new().expect("decoder");
+        let mut lags: Vec<i64> = Vec::new();
+        for i in 0..60u32 {
+            let y = 30u8 + (i as u8).wrapping_mul(2);
+            let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+            nv12[..(w * h) as usize].fill(y);
+            let frame = VideoFrame {
+                meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
+                    width: w,
+                    height: h,
+                    timestamp_100ns: i64::from(i) * 166_666,
+                    keyframe: true,
+                },
+                payload: FramePayload::Cpu(nv12),
+            };
+            if let Some(pkt) = encoder.encode(&frame).expect("encode")
+                && let Some(out) = decoder.decode(&pkt).expect("decode")
+            {
+                let FramePayload::Cpu(nv12o) = out.payload else {
+                    continue;
+                };
+                let center = nv12o[((h / 2) * w + w / 2) as usize] as i64;
+                let src = (center - 30).max(0) / 2;
+                lags.push(i64::from(i) - src);
+            }
+        }
+        eprintln!("DELAY samples={} lags={lags:?}", lags.len());
+        // Tách pha: nén một mạch ghi chỉ số đầu vào khi gói đầu ra xuất hiện,
+        // rồi giải nén từ danh sách gói đã có để đo riêng phía giải mã.
+        let mut enc2 = MfH264Encoder::new(w, h, 60, 4_000_000).expect("encoder2");
+        let mut packets: Vec<(u32, Vec<u8>)> = Vec::new();
+        for i in 0..60u32 {
+            let y = 30u8 + (i as u8).wrapping_mul(2);
+            let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+            nv12[..(w * h) as usize].fill(y);
+            let frame = VideoFrame {
+                meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
+                    width: w,
+                    height: h,
+                    timestamp_100ns: i64::from(i) * 166_666,
+                    keyframe: i == 0,
+                },
+                payload: FramePayload::Cpu(nv12),
+            };
+            if let Some(pkt) = enc2.encode(&frame).expect("encode2") {
+                packets.push((i, pkt.bytes));
+            }
+        }
+        eprintln!(
+            "ENCDELAY packets={} first_at={:?}",
+            packets.len(),
+            packets.first().map(|p| p.0)
+        );
+        let mut dec2 = MfH264Decoder::new().expect("decoder2");
+        let mut first_out_at: Option<usize> = None;
+        let mut out_count = 0u32;
+        for (idx, (_src, bytes)) in packets.iter().enumerate() {
+            let dp = crate::traits::EncodedPacket {
+                meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
+                    width: w,
+                    height: h,
+                    timestamp_100ns: 0,
+                    keyframe: false,
+                },
+                bytes: bytes.clone(),
+            };
+            if let Ok(Some(_)) = dec2.decode(&dp) {
+                if first_out_at.is_none() {
+                    first_out_at = Some(idx);
+                }
+                out_count += 1;
+            }
+        }
+        eprintln!("DECDELAY first_out_at={first_out_at:?} out_count={out_count}");
+        for (idx, (_s, b)) in packets.iter().take(4).enumerate() {
+            let hex: Vec<String> = b.iter().take(48).map(|x| format!("{x:02x}")).collect();
+            eprintln!("PKT{idx} len={} {}", b.len(), hex.join(" "));
+        }
+    }
+
     fn save_bmp(testa_bgra: &[u8], w: u32, h: u32, path: &std::path::Path) {
         let row = (w * 4) as usize;
         let pixels = row * h as usize;

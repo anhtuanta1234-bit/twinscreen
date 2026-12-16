@@ -5,17 +5,19 @@
 //! input NV12 CPU. Đường async/GPU sẽ thay thế ở bước tiếp theo.
 
 use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVEncVideoMaxNumRefFrame, ICodecAPI, IMFActivate, IMFMediaType, IMFSample,
-    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_GlobalLowDelayVBR,
+    eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
@@ -45,6 +47,32 @@ impl MfH264Encoder {
 
         let transform = find_software_encoder()?;
 
+        // Thuộc tính trễ thấp đặt trực tiếp trên transform TRƯỚC khi cấu hình
+        // định dạng đầu vào/ra (thứ tự Media Foundation yêu cầu).
+        let r_tattr =
+            match transform.cast::<windows::Win32::Media::MediaFoundation::IMFAttributes>() {
+                Ok(attrs) => unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) },
+                Err(e) => Err(e),
+            };
+        if let Ok(codec) = transform.cast::<ICodecAPI>() {
+            let var_ll = VARIANT::from(true);
+            let r_ll = unsafe { codec.SetValue(&CODECAPI_AVEncCommonLowLatency, &var_ll) };
+            let var_ref = VARIANT::from(1i32);
+            let r_ref = unsafe { codec.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &var_ref) };
+            use std::io::Write;
+            let path = std::env::temp_dir().join("TwinScreen-enc.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+            {
+                let _ = writeln!(
+                    f,
+                    "pre-type tattr={r_tattr:?} lowlatency={r_ll:?} ref={r_ref:?}"
+                );
+            }
+        }
+
         let out_type = make_output_type(width, height, fps, bitrate_bps)?;
         unsafe { transform.SetOutputType(0, &out_type, 0) }
             .map_err(|e| BackendError::Message(format!("TS-ENC-010 SetOutputType: {e}")))?;
@@ -66,6 +94,25 @@ impl MfH264Encoder {
         if let Ok(codec) = transform.cast::<ICodecAPI>() {
             let var = VARIANT::from(1i32);
             let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &var) };
+        }
+        // Chế độ trễ thấp toàn cục: tắt B-frame + thứ tự hiển thị ngược, GlobalLowDelayVBR
+        // bám bitrate theo thời gian thực mà không tích lũy độ trễ như CBR đệm dài.
+        if let Ok(codec) = transform.cast::<ICodecAPI>() {
+            let var_ll = VARIANT::from(true);
+            let r_ll = unsafe { codec.SetValue(&CODECAPI_AVEncCommonLowLatency, &var_ll) };
+            let var_rc = VARIANT::from(eAVEncCommonRateControlMode_GlobalLowDelayVBR.0);
+            let r_rc = unsafe { codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_rc) };
+            let var_cbr = VARIANT::from(0i32);
+            let r_cbr = unsafe { codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_cbr) };
+            use std::io::Write;
+            let path = std::env::temp_dir().join("TwinScreen-enc.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "lowlatency={r_ll:?} lowdelayvbr={r_rc:?} cbr={r_cbr:?}");
+            }
         }
         unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
             .map_err(|e| BackendError::Message(format!("TS-ENC-013 BEGIN_STREAMING: {e}")))?;
@@ -234,6 +281,20 @@ fn find_software_encoder() -> BackendResult<IMFTransform> {
     }
     unsafe { CoTaskMemFree(Some(raw as *const core::ffi::c_void)) };
     let activate = first.ok_or_else(|| BackendError::Message("TS-ENC-004 activate rỗng".into()))?;
+    // Đặt MF_LOW_LATENCY ngay trên activate trước khi tạo transform (đường được
+    // tài liệu MF khuyến nghị cho MFT encoder phần cứng/phần mềm).
+    let r_attr = unsafe { activate.SetUINT32(&MF_LOW_LATENCY, 1) };
+    {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("TwinScreen-enc.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "activate MF_LOW_LATENCY={r_attr:?}");
+        }
+    }
     let transform: IMFTransform = unsafe { activate.ActivateObject() }
         .map_err(|e| BackendError::Message(format!("TS-ENC-005 ActivateObject: {e}")))?;
     Ok(transform)
@@ -254,6 +315,8 @@ fn make_output_type(
             .map_err(|e| BackendError::Message(format!("TS-ENC-006 subtype: {e}")))?;
         t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
             .map_err(|e| BackendError::Message(format!("TS-ENC-006 bitrate: {e}")))?;
+        t.SetUINT32(&MF_LOW_LATENCY, 1)
+            .map_err(|e| BackendError::Message(format!("TS-ENC-006 lowlatency: {e}")))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|e| BackendError::Message(format!("TS-ENC-006 interlace: {e}")))?;
         t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
@@ -286,6 +349,7 @@ fn make_input_type(width: u32, height: u32, fps: u32) -> BackendResult<IMFMediaT
             .map_err(|e| BackendError::Message(format!("TS-ENC-007 par: {e}")))?;
         t.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)
             .map_err(|e| BackendError::Message(format!("TS-ENC-007 indep: {e}")))?;
+        let _ = t.SetUINT32(&MF_LOW_LATENCY, 1);
     }
     Ok(t)
 }
@@ -306,4 +370,122 @@ fn sample_to_vec(sample: &IMFSample) -> BackendResult<Vec<u8>> {
 
 fn pack_u32(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
+}
+
+#[cfg(test)]
+mod diag_encoders {
+    use super::*;
+    use windows::Win32::Media::MediaFoundation::{
+        MF_TRANSFORM_ASYNC, MFT_CATEGORY_VIDEO_DECODER, MFT_FRIENDLY_NAME_Attribute,
+    };
+
+    #[test]
+    #[ignore = "diagnostic enumerates MFT encoders"]
+    fn diag_list_encoders() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) };
+        let input = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
+        let output = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        };
+        // Liệt kê cả decoder H.264.
+        {
+            let input_dec = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_H264,
+            };
+            let mut raw: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            let r = unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFT_ENUM_FLAG(MFT_ENUM_FLAG_SORTANDFILTER.0),
+                    Some(&input_dec),
+                    None,
+                    &mut raw,
+                    &mut count,
+                )
+            };
+            eprintln!("decoders result={r:?} count={count}");
+            if !raw.is_null() && count > 0 {
+                let slice = unsafe { std::slice::from_raw_parts_mut(raw, count as usize) };
+                for a in slice.iter().flatten() {
+                    let mut pw = windows::core::PWSTR::null();
+                    let mut len: u32 = 0;
+                    let name = match unsafe {
+                        a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pw, &mut len)
+                    } {
+                        Ok(()) => unsafe {
+                            let s = pw.to_string().unwrap_or_default();
+                            windows::Win32::System::Com::CoTaskMemFree(Some(
+                                pw.as_ptr() as *const core::ffi::c_void
+                            ));
+                            s
+                        },
+                        Err(_) => String::new(),
+                    };
+                    let is_async = unsafe { a.GetUINT32(&MF_TRANSFORM_ASYNC) }
+                        .map(|v| v != 0)
+                        .unwrap_or(false);
+                    eprintln!("  decoder async={is_async} name={name}");
+                }
+                for item in slice.iter_mut() {
+                    *item = None;
+                }
+                unsafe { CoTaskMemFree(Some(raw as *const core::ffi::c_void)) };
+            }
+        }
+        for sync in [true, false] {
+            let mut flags_val = MFT_ENUM_FLAG_SORTANDFILTER.0;
+            if sync {
+                flags_val |= MFT_ENUM_FLAG_SYNCMFT.0;
+            }
+            let flags = MFT_ENUM_FLAG(flags_val);
+            let mut raw: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            let r = unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    Some(&input),
+                    Some(&output),
+                    &mut raw,
+                    &mut count,
+                )
+            };
+            eprintln!("sync={sync} result={r:?} count={count}");
+            if !raw.is_null() && count > 0 {
+                let slice = unsafe { std::slice::from_raw_parts_mut(raw, count as usize) };
+                for a in slice.iter().flatten() {
+                    let name = unsafe {
+                        let mut pw = windows::core::PWSTR::null();
+                        let mut len: u32 = 0;
+                        match a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pw, &mut len)
+                        {
+                            Ok(()) => {
+                                let s = pw.to_string().unwrap_or_default();
+                                windows::Win32::System::Com::CoTaskMemFree(Some(
+                                    pw.as_ptr() as *const core::ffi::c_void
+                                ));
+                                s
+                            }
+                            Err(_) => String::new(),
+                        }
+                    };
+                    let is_async = unsafe { a.GetUINT32(&MF_TRANSFORM_ASYNC) }
+                        .map(|v| v != 0)
+                        .unwrap_or(false);
+                    eprintln!("  sync={sync} async={is_async} name={name}");
+                }
+                for item in slice.iter_mut() {
+                    *item = None;
+                }
+                unsafe { CoTaskMemFree(Some(raw as *const core::ffi::c_void)) };
+            }
+        }
+    }
 }

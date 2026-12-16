@@ -233,37 +233,58 @@ fn hinstance_for_class() -> HINSTANCE {
         .unwrap_or_default()
 }
 
+/// Vẽ mũi tên con trỏ chuột chuẩn Windows (đa giác 7 đỉnh, phóng 2 lần cho rõ ở 1080p):
+/// đầu mũi tên tại (ox, oy), thân xiên xuống phải, ruột trắng viền đen 2px.
 fn draw_cursor_arrow(bgra: &mut [u8], width: u32, height: u32, ox: i32, oy: i32) {
-    fn inside(px: i32, py: i32, a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
-        let sign = |x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32| {
-            (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3)
-        };
-        let d1 = sign(px, py, a.0, a.1, b.0, b.1);
-        let d2 = sign(px, py, b.0, b.1, c.0, c.1);
-        let d3 = sign(px, py, c.0, c.1, a.0, a.1);
-        let neg = (d1 < 0) || (d2 < 0) || (d3 < 0);
-        let pos = (d1 > 0) || (d2 > 0) || (d3 > 0);
-        !(neg && pos)
+    // Đa giác mũi tên Windows gốc (11x19) nhân đôi.
+    let outer: [(i32, i32); 7] = [
+        (0, 0),
+        (0, 34),
+        (9, 25),
+        (14, 38),
+        (18, 36),
+        (13, 23),
+        (22, 23),
+    ];
+    // Đa giác trong thu nhỏ về phía đầu mũi tên để tạo viền đen ~2px.
+    let inner: [(i32, i32); 7] = [
+        (2, 2),
+        (2, 31),
+        (9, 24),
+        (13, 34),
+        (16, 32),
+        (12, 22),
+        (19, 22),
+    ];
+    fn inside_poly(px: i32, py: i32, poly: &[(i32, i32); 7]) -> bool {
+        let mut inside = false;
+        let mut j = 6usize;
+        for i in 0..7 {
+            let (xi, yi) = poly[i];
+            let (xj, yj) = poly[j];
+            if (yi > py) != (yj > py) {
+                let x_at = xi + (py - yi) * (xj - xi) / (yj - yi);
+                if px < x_at {
+                    inside = !inside;
+                }
+            }
+            j = i;
+        }
+        inside
     }
-    let t1 = [(0, 0), (0, 28), (11, 20)];
-    let t2 = [(0, 28), (11, 20), (15, 32)];
-    for dy in -1..34i32 {
-        for dx in -1..18i32 {
+    for dy in -2..42i32 {
+        for dx in -2..26i32 {
             let x = ox + dx;
             let y = oy + dy;
             if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
                 continue;
             }
-            let in_outer =
-                inside(dx, dy, t1[0], t1[1], t1[2]) || inside(dx, dy, t2[0], t2[1], t2[2]);
-            if !in_outer {
+            if !inside_poly(dx, dy, &outer) {
                 continue;
             }
-            let in_inner = inside(dx - 1, dy - 1, t1[0], t1[1], t1[2])
-                || inside(dx - 1, dy - 1, t2[0], t2[1], t2[2]);
             let p = ((y as u32 * width + x as u32) * 4) as usize;
             if p + 3 < bgra.len() {
-                if in_inner {
+                if inside_poly(dx, dy, &inner) {
                     bgra[p] = 255;
                     bgra[p + 1] = 255;
                     bgra[p + 2] = 255;
@@ -273,6 +294,28 @@ fn draw_cursor_arrow(bgra: &mut [u8], width: u32, height: u32, ox: i32, oy: i32)
                     bgra[p + 2] = 0;
                 }
                 bgra[p + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Khôi phục một vùng chữ nhật từ khung sạch vào khung đang hiển thị (xóa con trỏ cũ).
+fn restore_rect(dst: &mut [u8], src: &[u8], width: u32, x0: i32, y0: i32, rw: i32, rh: i32) {
+    let w = width as i32;
+    for yy in y0..y0 + rh {
+        if yy < 0 {
+            continue;
+        }
+        for xx in x0..x0 + rw {
+            if xx < 0 || xx >= w {
+                continue;
+            }
+            let p = ((yy * w + xx) * 4) as usize;
+            if p + 3 < dst.len() && p + 3 < src.len() {
+                dst[p] = src[p];
+                dst[p + 1] = src[p + 1];
+                dst[p + 2] = src[p + 2];
+                dst[p + 3] = src[p + 3];
             }
         }
     }
@@ -400,6 +443,12 @@ fn run_display_loop(
     let mut last_cursor_sent_at = std::time::Instant::now();
     let mut client_w: u32 = 0;
     let mut client_h: u32 = 0;
+    // Khung sạch (chưa vẽ con trỏ) và khung đang hiển thị: con trỏ được vẽ lại
+    // độc lập với nhịp hình mới để chuột chạy tức thì kể cả khi hình đứng yên.
+    let mut clean_frame: Option<Vec<u8>> = None;
+    let mut shown_frame: Option<Vec<u8>> = None;
+    let mut prev_cursor_px: Option<(i32, i32)> = None;
+    let mut prev_hover = false;
     loop {
         // Bơm thông điệp cửa sổ.
         let mut msg = MSG::default();
@@ -469,8 +518,8 @@ fn run_display_loop(
                 && client_h > 0
                 && (cursor_pt.x - last_sent_cursor.0).abs()
                     + (cursor_pt.y - last_sent_cursor.1).abs()
-                    >= 4
-                && last_cursor_sent_at.elapsed() >= Duration::from_millis(33)
+                    >= 2
+                && last_cursor_sent_at.elapsed() >= Duration::from_millis(16)
             {
                 let fx = cursor_pt.x as f32 / client_w as f32;
                 let fy = cursor_pt.y as f32 / client_h as f32;
@@ -484,12 +533,15 @@ fn run_display_loop(
                 last_cursor_sent_at = std::time::Instant::now();
             }
         }
-        // Lấy frame mới nhất (bỏ các frame cũ dồn hàng).
-        match rx.try_recv() {
-            Ok(f) => pending = Some(f),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                // Giữ cửa sổ với khung hình cuối; đóng bằng nút X hoặc nhấp đúp để thu nhỏ.
+        // Lấy frame mới nhất (xả hết hàng đợi, chỉ giữ khung hình cuối cùng).
+        loop {
+            match rx.try_recv() {
+                Ok(f) => pending = Some(f),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // Giữ cửa sổ với khung hình cuối; đóng bằng nút X hoặc nhấp đúp để thu nhỏ.
+                    break;
+                }
             }
         }
         // Cửa sổ đổi cỡ (toàn màn hình): giãn bộ đệm theo cửa sổ để hình kín màn hình.
@@ -500,6 +552,9 @@ fn run_display_loop(
         if cw > 0 && ch > 0 && (cw != client_w || ch != client_h) {
             client_w = cw;
             client_h = ch;
+            clean_frame = None;
+            shown_frame = None;
+            prev_cursor_px = None;
             // Tạo lại bộ hiển thị đúng kích thước cửa sổ mới (an toàn hơn ResizeBuffers).
             let recreated = {
                 drop(renderer);
@@ -516,17 +571,20 @@ fn run_display_loop(
                 }
             }
         }
+        let mut rendered_new = false;
         if let Some((nv12, w, h)) = pending.take()
             && w == frame_w
             && h == frame_h
             && client_w > 0
             && let Ok(bgra) = nv12_to_bgra(&nv12, w, h)
         {
+            rendered_new = true;
             let mut bgra = if w == client_w && h == client_h {
                 bgra
             } else {
                 scale_pixels(&bgra, w, h, client_w, client_h)
             };
+            clean_frame = Some(bgra.clone());
             if hover_top {
                 let x0 = ((client_w / 2).saturating_sub(140)) as usize;
                 let y0 = 8usize;
@@ -593,19 +651,20 @@ fn run_display_loop(
                     }
                 }
             }
-            if let Ok(Some((cfx, cfy, cvis))) = cursor_state.lock().map(|g| *g)
-                && cvis
-                && (0.0..=1.0).contains(&cfx)
-                && (0.0..=1.0).contains(&cfy)
-            {
-                draw_cursor_arrow(
-                    &mut bgra,
-                    client_w,
-                    client_h,
-                    (cfx * client_w as f32) as i32,
-                    (cfy * client_h as f32) as i32,
-                );
+            match cursor_state.lock().map(|g| *g) {
+                Ok(Some((cfx, cfy, cvis))) if cvis => {
+                    prev_cursor_px = Some((
+                        (cfx * client_w as f32) as i32,
+                        (cfy * client_h as f32) as i32,
+                    ));
+                }
+                _ => prev_cursor_px = None,
             }
+            if let Some((cpx, cpy)) = prev_cursor_px {
+                draw_cursor_arrow(&mut bgra, client_w, client_h, cpx, cpy);
+            }
+            shown_frame = Some(bgra.clone());
+            prev_hover = hover_top;
             let frame = VideoFrame {
                 meta: FrameMeta {
                     cursor_x: 0,
@@ -634,6 +693,99 @@ fn run_display_loop(
                 )),
             }
         }
+        // Không có hình mới: vẫn vẽ lại con trỏ + dải THOÁT theo vị trí hiện tại để
+        // chuột máy chính chạy tức thì ở máy phụ, không chờ nhịp hình.
+        if !rendered_new && let (Some(clean), Some(shown)) = (&clean_frame, &mut shown_frame) {
+            let cur_pos = match cursor_state.lock().map(|g| *g) {
+                Ok(Some((cfx, cfy, cvis)))
+                    if cvis && (0.0..=1.0).contains(&cfx) && (0.0..=1.0).contains(&cfy) =>
+                {
+                    Some((
+                        (cfx * client_w as f32) as i32,
+                        (cfy * client_h as f32) as i32,
+                    ))
+                }
+                _ => None,
+            };
+            if cur_pos != prev_cursor_px || hover_top != prev_hover {
+                if let Some((px, py)) = prev_cursor_px {
+                    restore_rect(shown, clean, client_w, px - 3, py - 3, 30, 46);
+                }
+                if prev_hover && !hover_top {
+                    let sx0 = (client_w / 2).saturating_sub(140) as i32;
+                    restore_rect(shown, clean, client_w, sx0, 6, 284, 42);
+                }
+                if let Some((cpx, cpy)) = cur_pos {
+                    draw_cursor_arrow(shown, client_w, client_h, cpx, cpy);
+                }
+                prev_cursor_px = cur_pos;
+                prev_hover = hover_top;
+                let out = shown.clone();
+                let frame = VideoFrame {
+                    meta: FrameMeta {
+                        cursor_x: 0,
+                        cursor_y: 0,
+                        cursor_visible: false,
+                        output_origin_x: 0,
+                        output_origin_y: 0,
+                        width: client_w,
+                        height: client_h,
+                        timestamp_100ns: 0,
+                        keyframe: false,
+                    },
+                    payload: FramePayload::Cpu(out),
+                };
+                if let Err(e) = renderer.render(&frame) {
+                    dlog(&format!("render con tro loi: {e}"));
+                }
+            }
+        }
         thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diag_cursor_arrow_shape() {
+        let (w, h) = (96u32, 96u32);
+        let mut bgra = vec![64u8; (w * h * 4) as usize];
+        for p in (3..bgra.len()).step_by(4) {
+            bgra[p] = 255;
+        }
+        draw_cursor_arrow(&mut bgra, w, h, 10, 10);
+
+        let (mut black, mut white) = (0u32, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let p = ((y * w + x) * 4) as usize;
+                if bgra[p] == 0 && bgra[p + 1] == 0 && bgra[p + 2] == 0 {
+                    black += 1;
+                } else if bgra[p] == 255 && bgra[p + 1] == 255 && bgra[p + 2] == 255 {
+                    white += 1;
+                }
+            }
+        }
+
+        let row = (w * 4) as usize;
+        let pixels = row * h as usize;
+        let mut bmp = Vec::with_capacity(54 + pixels);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&((54 + pixels) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 24]);
+        bmp.extend_from_slice(&bgra);
+        let path = std::env::temp_dir().join("ts_arrow_diag.bmp");
+        std::fs::write(&path, bmp).expect("ghi ảnh mũi tên");
+        eprintln!("ARROW black={black} white={white} path={}", path.display());
+        assert!(black > 80 && white > 80, "mũi tên không có viền/ruột rõ");
     }
 }

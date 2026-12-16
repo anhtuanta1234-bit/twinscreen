@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD, IDXGIFactory2,
+    IDXGISwapChain1,
 };
 
 use crate::traits::{BackendError, BackendResult, FramePayload, RenderBackend, VideoFrame};
@@ -63,7 +64,8 @@ impl D3D11Renderer {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-            Flags: 0,
+            // Cho phép tearing: Presents ngay không chờ đồng bộ dọc để giảm độ trễ hiển thị.
+            Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
         };
         let swapchain = unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) }
             .map_err(|e| BackendError::Message(format!("TS-REN-003 swapchain: {e}")))?;
@@ -92,7 +94,8 @@ impl D3D11Renderer {
             self.context
                 .UpdateSubresource(&backbuffer, 0, None, data.as_ptr().cast(), pitch, 0);
         }
-        unsafe { self.swapchain.Present(1, Default::default()) }
+        // Present(0): không chờ vsync (đã bật ALLOW_TEARING) để chuột/hình phản hồi tức thì.
+        unsafe { self.swapchain.Present(0, Default::default()) }
             .ok()
             .map_err(|e| BackendError::Message(format!("TS-REN-012 Present: {e}")))?;
         Ok(())

@@ -5,20 +5,20 @@
 
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL,
-    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_NV12,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::core::Interface;
 
 use crate::traits::{
     BackendError, BackendResult, DecodeBackend, EncodedPacket, FrameMeta, FramePayload, VideoFrame,
 };
-
-const HNS_PER_SEC: i64 = 10_000_000;
 
 pub struct MfH264Decoder {
     transform: IMFTransform,
@@ -37,6 +37,12 @@ impl MfH264Decoder {
             .map_err(|e| BackendError::Message(format!("TS-DEC-002 MFStartup: {e}")))?;
 
         let transform = find_decoder()?;
+        // Cờ trễ thấp trên transform trước khi cấu hình định dạng (như phía nén):
+        // giảm đệm tái thứ tự khung của bộ giải mã.
+        if let Ok(attrs) = transform.cast::<windows::Win32::Media::MediaFoundation::IMFAttributes>()
+        {
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+        }
         let in_type = make_h264_input()?;
         unsafe { transform.SetInputType(0, &in_type, 0) }
             .map_err(|e| BackendError::Message(format!("TS-DEC-010 SetInputType: {e}")))?;
@@ -114,7 +120,7 @@ impl MfH264Decoder {
 
     /// Xả các frame còn lại trong bộ đệm giải mã mà không cần thêm đầu vào.
     pub fn drain_latest(&mut self) -> BackendResult<Option<VideoFrame>> {
-        if let Some(nv12) = self.pending.pop_front() {
+        if let Some(nv12) = self.pending.pop_back() {
             return Ok(Some(VideoFrame {
                 meta: FrameMeta {
                     cursor_x: 0,
@@ -131,11 +137,12 @@ impl MfH264Decoder {
             }));
         }
         let mut frames = self.collect_output()?;
-        if frames.is_empty() {
+        if frames.is_empty() && self.pending.is_empty() {
             return Ok(None);
         }
-        let first = frames.remove(0);
-        self.pending.extend(frames);
+        // Chỉ giữ frame mới nhất: frame cũ xếp hàng chỉ làm tăng độ trễ hiển thị.
+        self.pending.clear();
+        let first = frames.pop().unwrap_or_default();
         Ok(Some(VideoFrame {
             meta: FrameMeta {
                 cursor_x: 0,
@@ -166,8 +173,10 @@ impl DecodeBackend for MfH264Decoder {
             .map_err(|e| BackendError::Message(format!("TS-DEC-020 ProcessInput: {e}")))?;
         let frames = self.collect_output()?;
         self.frame_index = self.frame_index.saturating_add(1);
+        // Chỉ trả frame mới nhất; bỏ frame cũ trong hàng đợi để hình luôn là mới nhất.
+        self.pending.clear();
         self.pending.extend(frames);
-        match self.pending.pop_front() {
+        match self.pending.pop_back() {
             Some(nv12) => Ok(Some(VideoFrame {
                 meta: FrameMeta {
                     cursor_x: 0,
@@ -223,6 +232,9 @@ fn find_decoder() -> BackendResult<IMFTransform> {
     }
     unsafe { CoTaskMemFree(Some(raw as *const core::ffi::c_void)) };
     let activate = first.ok_or_else(|| BackendError::Message("TS-DEC-004 activate rỗng".into()))?;
+    // Đặt cờ trễ thấp trên activate TRƯỚC khi tạo MFT: một số decoder chỉ đọc
+    // thuộc tính này ở thời điểm activate, giống như encoder bên phát.
+    let _ = unsafe { activate.SetUINT32(&MF_LOW_LATENCY, 1) };
     let transform: IMFTransform = unsafe { activate.ActivateObject() }
         .map_err(|e| BackendError::Message(format!("TS-DEC-005 ActivateObject: {e}")))?;
     Ok(transform)
@@ -236,6 +248,8 @@ fn make_h264_input() -> BackendResult<IMFMediaType> {
             .map_err(|e| BackendError::Message(format!("TS-DEC-006 major: {e}")))?;
         t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
             .map_err(|e| BackendError::Message(format!("TS-DEC-006 subtype: {e}")))?;
+        let _ = t.SetUINT32(&MF_LOW_LATENCY, 1);
+        let _ = t.SetUINT64(&MF_MT_FRAME_RATE, ((60u64) << 32) | 1u64);
     }
     Ok(t)
 }
@@ -251,6 +265,7 @@ fn set_nv12_output(transform: &IMFTransform) -> BackendResult<(u32, u32)> {
         if subtype.ok() != Some(MFVideoFormat_NV12) {
             continue;
         }
+        let _ = unsafe { candidate.SetUINT32(&MF_LOW_LATENCY, 1) };
         unsafe { transform.SetOutputType(0, &candidate, 0) }
             .map_err(|e| BackendError::Message(format!("TS-DEC-007 SetOutputType: {e}")))?;
         let fs = unsafe { candidate.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
@@ -281,8 +296,8 @@ fn make_input_sample(bytes: &[u8], frame_index: u32) -> BackendResult<IMFSample>
     unsafe { sample.AddBuffer(&buffer) }
         .map_err(|e| BackendError::Message(format!("TS-DEC-035 add: {e}")))?;
     // 60fps nominal timestamp for decoder ordering.
-    let ts = i64::from(frame_index) * (HNS_PER_SEC / 60);
-    unsafe { sample.SetSampleTime(ts) }
+    let _ = frame_index;
+    unsafe { sample.SetSampleTime(0) }
         .map_err(|e| BackendError::Message(format!("TS-DEC-036 time: {e}")))?;
     Ok(sample)
 }
