@@ -638,6 +638,7 @@ pub(crate) fn run_net_recv_capture(
     seconds: u64,
     pin: &str,
     idle_seconds: u64,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
@@ -658,6 +659,10 @@ pub(crate) fn run_net_recv_capture(
     let mut ended_reason = "hết thời gian nghe";
     while std::time::Instant::now() < deadline {
         if display.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            ended_reason = "đã dừng nghe theo yêu cầu";
             break;
         }
         if last_packet.elapsed() > Duration::from_secs(idle_seconds) {
@@ -742,7 +747,14 @@ fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
     let port: u16 = get_arg(args, "--port")
         .and_then(|s| s.parse().ok())
         .unwrap_or(9999);
-    let summary = run_net_recv_capture(port, 30, "twinscreen-loopback-test-secret", 30)?;
+    let recv_cancel = std::sync::atomic::AtomicBool::new(false);
+    let summary = run_net_recv_capture(
+        port,
+        30,
+        "twinscreen-loopback-test-secret",
+        30,
+        &recv_cancel,
+    )?;
     println!("{summary}");
     Ok(())
 }

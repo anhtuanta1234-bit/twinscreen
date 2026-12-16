@@ -13,6 +13,7 @@ use crate::{
 static LISTEN_STATE: Mutex<String> = Mutex::new(String::new());
 static SEND_STATE: Mutex<String> = Mutex::new(String::new());
 static SEND_CANCEL: AtomicBool = AtomicBool::new(false);
+static LISTEN_CANCEL: AtomicBool = AtomicBool::new(false);
 static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
 
 const FAVICON: &[u8] = include_bytes!("../app.ico");
@@ -620,6 +621,11 @@ fn serve_http_loop(listener: TcpListener) {
                 let body = json_ok(&st);
                 ("200 OK", "application/json; charset=utf-8", body)
             }
+            "/api/stop-listen" => {
+                LISTEN_CANCEL.store(true, Ordering::Relaxed);
+                let body = json_ok("Đang dừng nghe...");
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
             "/api/quit" => {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(300));
@@ -674,9 +680,9 @@ fn serve_http_loop(listener: TcpListener) {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600);
                 let (max_edge, bitrate, fps) = match query_param(&raw_path, "quality").as_deref() {
-                    Some("smooth") => (1280u32, 4_000_000u32, 30u32),
-                    Some("sharp") => (1920u32, 12_000_000u32, 60u32),
-                    _ => (1920u32, 8_000_000u32, 45u32),
+                    Some("smooth") => (1280u32, 8_000_000u32, 30u32),
+                    Some("sharp") => (1920u32, 20_000_000u32, 60u32),
+                    _ => (1920u32, 12_000_000u32, 45u32),
                 };
                 let already = SEND_STATE
                     .lock()
@@ -739,8 +745,9 @@ fn serve_http_loop(listener: TcpListener) {
                 let secs: u64 = query_param(&raw_path, "seconds")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600);
+                LISTEN_CANCEL.store(false, Ordering::Relaxed);
                 std::thread::spawn(move || {
-                    let msg = match run_net_recv_capture(port, secs, &pin, 45) {
+                    let msg = match run_net_recv_capture(port, secs, &pin, 45, &LISTEN_CANCEL) {
                         Ok(s) => format!("XONG: {s}"),
                         Err(e) => format!("XONG (lỗi): {e}"),
                     };

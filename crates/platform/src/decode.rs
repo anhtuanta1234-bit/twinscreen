@@ -149,8 +149,16 @@ impl MfH264Decoder {
 
 impl DecodeBackend for MfH264Decoder {
     fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
-        if let Some(nv12) = self.pending.pop_front() {
-            return Ok(Some(VideoFrame {
+        // Luôn đưa gói vào bộ giải mã trước (giữ liền mạch tham chiếu P-frame),
+        // rồi trả frame cũ nhất trong hàng đợi nếu có.
+        let sample = make_input_sample(packet.bytes.as_slice(), self.frame_index)?;
+        unsafe { self.transform.ProcessInput(0, &sample, 0) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-020 ProcessInput: {e}")))?;
+        let frames = self.collect_output()?;
+        self.frame_index = self.frame_index.saturating_add(1);
+        self.pending.extend(frames);
+        match self.pending.pop_front() {
+            Some(nv12) => Ok(Some(VideoFrame {
                 meta: FrameMeta {
                     width: self.width,
                     height: self.height,
@@ -158,27 +166,9 @@ impl DecodeBackend for MfH264Decoder {
                     keyframe: packet.meta.keyframe,
                 },
                 payload: FramePayload::Cpu(nv12),
-            }));
+            })),
+            None => Ok(None),
         }
-        let sample = make_input_sample(packet.bytes.as_slice(), self.frame_index)?;
-        unsafe { self.transform.ProcessInput(0, &sample, 0) }
-            .map_err(|e| BackendError::Message(format!("TS-DEC-020 ProcessInput: {e}")))?;
-        let mut frames = self.collect_output()?;
-        self.frame_index = self.frame_index.saturating_add(1);
-        if frames.is_empty() {
-            return Ok(None);
-        }
-        let first = frames.remove(0);
-        self.pending.extend(frames);
-        Ok(Some(VideoFrame {
-            meta: FrameMeta {
-                width: self.width,
-                height: self.height,
-                timestamp_100ns: packet.meta.timestamp_100ns,
-                keyframe: packet.meta.keyframe,
-            },
-            payload: FramePayload::Cpu(first),
-        }))
     }
 }
 impl Drop for MfH264Decoder {

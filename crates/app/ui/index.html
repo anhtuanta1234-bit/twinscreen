@@ -80,6 +80,7 @@
     .connect-row .btn-conn{flex:1}
     .btn-conn.lit{background:#1f8ef5;cursor:pointer}
     .btn-conn.busy{background:#1787f0;cursor:wait;color:#fff}
+    .btn-conn.connected{background:#1d9e62;cursor:default}
     .btn-conn.lit:hover{background:var(--pri-dark)}
     .btn-conn:not(.lit):hover{background:#7dafd4}
     .radios{display:flex;gap:30px;margin-top:14px;font-size:15px;color:#33465c}
@@ -142,7 +143,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.20</div>
+      <div class="ver">v0.2.22</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -359,7 +360,9 @@
           setStatus('Đang gửi hình tới ' + target + ' (mã hóa)...', false);
           log('Đang gửi hình tới ' + target + '...');
           btn.textContent = 'Đang gửi...';
-          document.getElementById('btnStop').style.display = '';
+          const stopBtn = document.getElementById('btnStop');
+          stopBtn.textContent = 'Dừng kết nối';
+          stopBtn.style.display = '';
           const r = await fetch('/api/send?target=' + encodeURIComponent(target) + '&pin=' + encodeURIComponent(pinOther) + '&quality=' + encodeURIComponent(document.getElementById('quality').value));
           const j = await r.json();
           log(j.text || JSON.stringify(j));
@@ -370,6 +373,7 @@
         setStatus('Không gọi được app nội bộ — hãy chạy bằng TwinScreen.exe.', false);
       } finally {
         btn.classList.remove('busy');
+        btn.classList.remove('connected');
         btn.textContent = 'Kết nối';
         document.getElementById('btnStop').style.display = 'none';
         updateConnectBtn();
@@ -491,16 +495,19 @@
             return;
           }
           const secs = Math.floor((Date.now() - t0) / 1000);
+          btn.textContent = 'Đã kết nối';
+          btn.classList.add('connected');
           setStatus('Đang gửi hình tới ' + target + '... (đã ' + secs + ' giây). Máy nhận phải bấm Kết nối nghe trước, cùng một PIN.', false);
         } catch (e) { return; }
       }
     }
     async function stopSend(){
-      try { await fetch('/api/send-stop'); } catch(e) {}
-      setStatus('Đang dừng gửi...', false);
-      log('Đã bấm Dừng gửi.');
-    }
-    async function pollListen(){
+      const roleEl = document.querySelector('input[name=role]:checked');
+      const isRecv = roleEl && roleEl.value === 'recv';
+      try { await fetch(isRecv ? '/api/stop-listen' : '/api/send-stop'); } catch(e) {}
+      setStatus(isRecv ? 'Đang dừng nghe...' : 'Đang dừng kết nối...', false);
+      log(isRecv ? 'Đã bấm Dừng nghe.' : 'Đã bấm Dừng kết nối.');
+    }    async function pollListen(){
       for (let i = 0; i < 240; i++) {
         await new Promise(res => setTimeout(res, 2500));
         try {

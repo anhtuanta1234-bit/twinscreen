@@ -14,15 +14,18 @@ use twinscreen_platform::{
     D3D11Renderer, FrameMeta, FramePayload, RenderBackend, VideoFrame, nv12_to_bgra,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GWL_STYLE, GetClientRect, GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_FRAMECHANGED, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_POPUP, WS_VISIBLE,
+    GWL_STYLE, GetClientRect, GetCursorPos, GetSystemMetrics, HMENU, HWND_TOP, HWND_TOPMOST,
+    IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -78,6 +81,12 @@ unsafe extern "system" fn display_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_COMMAND => {
+            if (wparam.0 >> 16) == 0 && (wparam.0 & 0xffff) == 9001 {
+                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             WINDOW_CLOSED.store(true, Ordering::Relaxed);
             LRESULT(0)
@@ -150,6 +159,12 @@ fn client_size(hwnd: HWND) -> (i32, i32, i32, i32) {
     (rect.left, rect.top, rect.right, rect.bottom)
 }
 
+fn hinstance_for_class() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None) }
+        .map(|h| HINSTANCE(h.0))
+        .unwrap_or_default()
+}
+
 fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) {
     std::panic::set_hook(Box::new(|info| {
         dlog(&format!("PANIC in display thread: {info}"));
@@ -199,6 +214,33 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
         }
     };
     PREV_DISPLAY_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+    let _ = unsafe {
+        windows::Win32::UI::Controls::InitCommonControlsEx(
+            &windows::Win32::UI::Controls::INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<windows::Win32::UI::Controls::INITCOMMONCONTROLSEX>()
+                    as u32,
+                dwICC: windows::Win32::UI::Controls::ICC_STANDARD_CLASSES,
+            },
+        )
+    };
+    let exit_btn: HWND = unsafe {
+        let scr_w_now = GetSystemMetrics(SM_CXSCREEN);
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            w!("Thoát khỏi màn hình máy chính (Esc)"),
+            WS_POPUP,
+            ((scr_w_now - 280) / 2).max(0),
+            8,
+            280,
+            38,
+            hwnd,
+            HMENU(9001usize as *mut core::ffi::c_void),
+            hinstance_for_class(),
+            None,
+        )
+        .unwrap_or_default()
+    };
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         // Tự mở toàn màn hình ngay khi có hình đầu tiên.
@@ -258,6 +300,32 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
             let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
             dlog("window was hidden, reshown");
         }
+        let mut cursor_pt = windows::Win32::Foundation::POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+        let _ = unsafe { ScreenToClient(hwnd, &mut cursor_pt) };
+        let hover_top = cursor_pt.y >= 0 && cursor_pt.y < 48 && cursor_pt.x >= 0;
+        if hover_top {
+            let _ = unsafe { ShowWindow(exit_btn, SW_SHOW) };
+            let _ = unsafe {
+                SetWindowPos(
+                    exit_btn,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                )
+            };
+            if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        } else if cursor_pt.y > 110 {
+            let _ = unsafe { ShowWindow(exit_btn, SW_HIDE) };
+        }
+        if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
+            let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
         // Lấy frame mới nhất (bỏ các frame cũ dồn hàng).
         match rx.try_recv() {
             Ok(f) => pending = Some(f),
@@ -296,11 +364,74 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
             && client_w > 0
             && let Ok(bgra) = nv12_to_bgra(&nv12, w, h)
         {
-            let bgra = if w == client_w && h == client_h {
+            let mut bgra = if w == client_w && h == client_h {
                 bgra
             } else {
                 scale_pixels(&bgra, w, h, client_w, client_h)
             };
+            if hover_top {
+                let x0 = ((client_w / 2).saturating_sub(140)) as usize;
+                let y0 = 8usize;
+                let bw = 280usize;
+                let bh = 38usize;
+                for yy in y0..(y0 + bh).min(client_h as usize) {
+                    for xx in x0..(x0 + bw).min(client_w as usize) {
+                        let p = (yy * client_w as usize + xx) * 4;
+                        if p + 3 < bgra.len() {
+                            bgra[p] = 240;
+                            bgra[p + 1] = 140;
+                            bgra[p + 2] = 30;
+                            bgra[p + 3] = 255;
+                        }
+                    }
+                }
+            }
+            if hover_top {
+                let x0 = ((client_w / 2).saturating_sub(140)) as usize;
+                let y0 = 8usize;
+                let bw = 280usize;
+                let glyphs: [&[u8; 7]; 4] = [
+                    &[
+                        0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+                    ],
+                    &[
+                        0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001, 0b10001,
+                    ],
+                    &[
+                        0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+                    ],
+                    &[
+                        0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+                    ],
+                ];
+                let text_w = 4 * 12 - 2;
+                let tx0 = x0 + (bw - text_w) / 2;
+                let ty0 = y0 + 11;
+                for (gi, glyph) in glyphs.iter().enumerate() {
+                    for row in 0..7 {
+                        for col in 0..5 {
+                            if (glyph[row] >> (4 - col)) & 1 == 0 {
+                                continue;
+                            }
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let xx = tx0 + gi * 12 + col * 2 + dx;
+                                    let yy = ty0 + row * 2 + dy;
+                                    if yy < client_h as usize && xx < client_w as usize {
+                                        let p = (yy * client_w as usize + xx) * 4;
+                                        if p + 3 < bgra.len() {
+                                            bgra[p] = 255;
+                                            bgra[p + 1] = 255;
+                                            bgra[p + 2] = 255;
+                                            bgra[p + 3] = 255;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let frame = VideoFrame {
                 meta: FrameMeta {
                     width: client_w,
