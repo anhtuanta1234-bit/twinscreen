@@ -810,9 +810,20 @@ pub(crate) fn run_net_send_capture(
             Err(e) => format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
         }
     };
-    let mut capture = match DxgiCapture::new_last_output() {
-        Ok(c) => c,
-        Err(_) => DxgiCapture::new().map_err(|e| e.to_string())?,
+    // Topology màn hình vừa đổi (bật màn hình ảo/Extend) cần vài giây để ổn định: thử lại tối đa 5 giây.
+    let mut capture_opt = None;
+    for _ in 0..10 {
+        match DxgiCapture::new_virtual_output() {
+            Ok(c) => {
+                capture_opt = Some(c);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    let mut capture = match capture_opt {
+        Some(c) => c,
+        None => DxgiCapture::new().map_err(|e| e.to_string())?,
     };
     let (cap_w, cap_h) = capture.size();
     let scale = (max_long_edge as f32 / cap_w.max(cap_h) as f32).min(1.0);
@@ -850,7 +861,7 @@ pub(crate) fn run_net_send_capture(
                 if e.to_string().contains("TS-CAP-008") && capture_retries < 6 {
                     capture_retries += 1;
                     std::thread::sleep(Duration::from_millis(400));
-                    if let Ok(c) = DxgiCapture::new_last_output() {
+                    if let Ok(c) = DxgiCapture::new_virtual_output() {
                         capture = c;
                     } else if let Ok(c) = DxgiCapture::new() {
                         capture = c;
@@ -896,7 +907,7 @@ pub(crate) fn run_net_send_capture(
                 {
                     capture_retries += 1;
                     idle_since = std::time::Instant::now();
-                    if let Ok(c) = DxgiCapture::new_last_output() {
+                    if let Ok(c) = DxgiCapture::new_virtual_output() {
                         capture = c;
                     } else if let Ok(c) = DxgiCapture::new() {
                         capture = c;
@@ -964,7 +975,6 @@ pub(crate) fn run_net_send_capture(
         frame_id = frame_id.wrapping_add(1);
         sent_frames += 1;
     }
-    let _ = driver::set_virtual_display_count(0);
     Ok(format!(
         "Đã gửi hình tới {target}: sent_frames={sent_frames}, sent_packets={sent_packets}, driver ảo: {driver_note}"
     ))

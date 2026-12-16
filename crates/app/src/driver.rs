@@ -72,7 +72,11 @@ pub fn count_attached_displays() -> u32 {
     };
     for i in 0..16u32 {
         if unsafe { EnumDisplayDevicesW(None, i, &mut dev, 0) }.as_bool() {
-            count += 1;
+            // Chỉ tính màn hình đang gắn thật vào desktop (STATE_ATTACHED_TO_DESKTOP = 0x1),
+            // không tính thiết bị ảo đã ngắt kết nối còn sót trong danh sách.
+            if dev.StateFlags & 1 != 0 {
+                count += 1;
+            }
         } else {
             break;
         }

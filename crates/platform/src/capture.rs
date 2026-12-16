@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice,
-    IDXGIOutput, IDXGIOutput1, IDXGIResource,
+    IDXGIOutput1, IDXGIResource,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Interface;
@@ -27,20 +27,42 @@ pub struct DxgiCapture {
 
 impl DxgiCapture {
     pub fn new() -> BackendResult<Self> {
-        Self::new_inner(false)
+        Self::new_inner(0)
     }
 
-    /// Chụp đầu ra cuối cùng của bộ điều hợp (thường là màn hình ảo vừa bật ở máy gửi).
-    /// [CẦN NGƯỜI TEST] xác nhận thứ tự liệt kê trên máy thật có driver MttVDD.
+    /// Chụp đầu ra cuối cùng của bộ điều hợp mặc định (hành vi cũ).
     pub fn new_last_output() -> BackendResult<Self> {
-        Self::new_inner(true)
+        Self::new_inner(1)
     }
 
-    fn new_inner(pick_last: bool) -> BackendResult<Self> {
+    /// Chụp đầu ra màn hình ảo trên bất kỳ bộ điều hợp nào: đầu ra có tọa độ desktop
+    /// không bắt đầu ở gốc (0,0) như màn hình chính khi đang Extend. Không thấy thì
+    /// rơi về đầu ra đầu tiên của bộ điều hợp mặc định.
+    pub fn new_virtual_output() -> BackendResult<Self> {
+        Self::new_inner(2)
+    }
+
+    // mode: 0 = đầu ra đầu của adapter mặc định, 1 = đầu ra cuối của adapter mặc định,
+    //       2 = đầu ra màn hình ảo trên mọi adapter (rơi về đầu ra đầu khi không thấy).
+    fn new_inner(mode: u8) -> BackendResult<Self> {
+        let caplog = |msg: &str| {
+            use std::io::Write;
+            let path = std::env::temp_dir().join("TwinScreen-capture.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{msg}");
+            }
+        };
+        caplog(&format!("new_inner mode={mode}"));
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .map_err(|e| BackendError::Message(format!("TS-CAP-001 COM init: {e}")))?;
 
+        // Thiết bị mặc định (adapter phần cứng chính): việc truyền adapter tường minh
+        // từ factory_enum luôn lỗi 0x80070057 trên máy này nên không dùng cách đó.
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         unsafe {
@@ -68,18 +90,49 @@ impl DxgiCapture {
             .map_err(|e| BackendError::Message(format!("TS-CAP-003 QI IDXGIDevice: {e}")))?;
         let adapter = unsafe { dxgi.GetAdapter() }
             .map_err(|e| BackendError::Message(format!("TS-CAP-003 adapter: {e}")))?;
-        let output: IDXGIOutput = if pick_last {
-            let mut last: Option<IDXGIOutput> = None;
-            for i in 0..16u32 {
-                match unsafe { adapter.EnumOutputs(i) } {
-                    Ok(o) => last = Some(o),
-                    Err(_) => break,
-                }
+
+        let mut outputs: Vec<windows::Win32::Graphics::Dxgi::IDXGIOutput> = Vec::new();
+        for oi in 0..16u32 {
+            match unsafe { adapter.EnumOutputs(oi) } {
+                Ok(o) => outputs.push(o),
+                Err(_) => break,
             }
-            last.ok_or_else(|| BackendError::Message("TS-CAP-003 không có output nào".into()))?
-        } else {
-            unsafe { adapter.EnumOutputs(0) }
-                .map_err(|e| BackendError::Message(format!("TS-CAP-003 output: {e}")))?
+        }
+        caplog(&format!("default adapter outputs={}", outputs.len()));
+        if outputs.is_empty() {
+            return Err(BackendError::Message(
+                "TS-CAP-003 không có output nào".into(),
+            ));
+        }
+        for o in &outputs {
+            if let Ok(d) = unsafe { o.GetDesc() } {
+                caplog(&format!(
+                    "output coords=({},{})-({},{}) attached={}",
+                    d.DesktopCoordinates.left,
+                    d.DesktopCoordinates.top,
+                    d.DesktopCoordinates.right,
+                    d.DesktopCoordinates.bottom,
+                    d.AttachedToDesktop.as_bool()
+                ));
+            }
+        }
+        let output: windows::Win32::Graphics::Dxgi::IDXGIOutput = match mode {
+            1 => outputs
+                .last()
+                .cloned()
+                .unwrap_or_else(|| outputs[0].clone()),
+            2 => outputs
+                .iter()
+                .find(|o| match unsafe { (*o).GetDesc() } {
+                    Ok(d) => {
+                        (d.DesktopCoordinates.left != 0 || d.DesktopCoordinates.top != 0)
+                            && d.AttachedToDesktop.as_bool()
+                    }
+                    Err(_) => false,
+                })
+                .cloned()
+                .unwrap_or_else(|| outputs[0].clone()),
+            _ => outputs[0].clone(),
         };
         let output1: IDXGIOutput1 = output
             .cast()
@@ -178,5 +231,137 @@ impl DxgiCapture {
 
     pub fn context(&self) -> &ID3D11DeviceContext {
         &self.context
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    #[test]
+    #[ignore = "diagnostic enumerates DXGI adapters/outputs"]
+    fn diag_enumerate_displays() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.expect("factory");
+        for ai in 0..8u32 {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters(ai) }) else {
+                break;
+            };
+            let desc = unsafe { adapter.GetDesc() }.expect("adapter desc");
+            {
+                use windows::Win32::Foundation::HMODULE;
+                use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+                use windows::Win32::Graphics::Direct3D11::{
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+                    ID3D11Device, ID3D11DeviceContext,
+                };
+                let mut dev: Option<ID3D11Device> = None;
+                let mut ctx: Option<ID3D11DeviceContext> = None;
+                let levels = [
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_1,
+                ];
+                let r1 = unsafe {
+                    D3D11CreateDevice(
+                        Some(&adapter),
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut dev),
+                        None,
+                        Some(&mut ctx),
+                    )
+                };
+                eprintln!("  CREATE_DEVICE_ON_ADAPTER: {r1:?}");
+                {
+                    use windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG;
+                    let mut d3: Option<ID3D11Device> = None;
+                    let mut c3: Option<ID3D11DeviceContext> = None;
+                    let r3 = unsafe {
+                        D3D11CreateDevice(
+                            Some(&adapter),
+                            D3D_DRIVER_TYPE_HARDWARE,
+                            HMODULE::default(),
+                            D3D11_CREATE_DEVICE_FLAG(0),
+                            None,
+                            D3D11_SDK_VERSION,
+                            Some(&mut d3),
+                            None,
+                            Some(&mut c3),
+                        )
+                    };
+                    eprintln!("  CREATE_NO_FLAGS: {r3:?}");
+                    let mut d4: Option<ID3D11Device> = None;
+                    let mut c4: Option<ID3D11DeviceContext> = None;
+                    let r4 = unsafe {
+                        D3D11CreateDevice(
+                            Some(&adapter),
+                            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_REFERENCE,
+                            HMODULE::default(),
+                            D3D11_CREATE_DEVICE_FLAG(0),
+                            None,
+                            D3D11_SDK_VERSION,
+                            Some(&mut d4),
+                            None,
+                            Some(&mut c4),
+                        )
+                    };
+                    eprintln!("  CREATE_REFERENCE: {r4:?}");
+                }
+                let mut dev2: Option<ID3D11Device> = None;
+                let mut ctx2: Option<ID3D11DeviceContext> = None;
+                let r2 = unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut dev2),
+                        None,
+                        Some(&mut ctx2),
+                    )
+                };
+                eprintln!("  CREATE_DEVICE_DEFAULT: {r2:?}");
+            }
+            let name: String = desc
+                .Description
+                .iter()
+                .take_while(|c| **c != 0)
+                .map(|c| char::from_u32(*c as u32).unwrap_or('?'))
+                .collect();
+            eprintln!("ADAPTER {ai}: {name}");
+            for oi in 0..16u32 {
+                let Ok(out) = (unsafe { adapter.EnumOutputs(oi) }) else {
+                    break;
+                };
+                match unsafe { out.GetDesc() } {
+                    Ok(d) => {
+                        let oname: String = d
+                            .DeviceName
+                            .iter()
+                            .take_while(|c| **c != 0)
+                            .map(|c| char::from_u32(*c as u32).unwrap_or('?'))
+                            .collect();
+                        eprintln!(
+                            "  OUTPUT {oi}: {oname} coords=({},{})-({},{}) attached={}",
+                            d.DesktopCoordinates.left,
+                            d.DesktopCoordinates.top,
+                            d.DesktopCoordinates.right,
+                            d.DesktopCoordinates.bottom,
+                            d.AttachedToDesktop.as_bool()
+                        );
+                    }
+                    Err(e) => eprintln!("  OUTPUT {oi}: GetDesc loi {e}"),
+                }
+            }
+        }
     }
 }
