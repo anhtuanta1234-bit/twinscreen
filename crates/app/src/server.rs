@@ -200,7 +200,23 @@ fn serve_lan() {
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .unwrap_or("/");
-        if path == "/api/version" {
+        if path == "/api/peer-status" {
+            let listen = LISTEN_STATE.lock().map(|s| s.clone()).unwrap_or_default();
+            let send = SEND_STATE.lock().map(|s| s.clone()).unwrap_or_default();
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "'");
+            let body = format!(
+                "{{\"listen\":\"{}\",\"send\":\"{}\"}}",
+                esc(&listen),
+                esc(&send)
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else if path == "/api/version" {
             let body = version_manifest();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
