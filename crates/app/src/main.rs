@@ -615,6 +615,24 @@ fn run_loopback_mode() -> Result<(), String> {
     Ok(())
 }
 
+fn set_recv_buffer(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{SO_RCVBUF, SOCKET, SOL_SOCKET, setsockopt};
+    let size: i32 = 4 * 1024 * 1024;
+    unsafe {
+        let bytes = std::slice::from_raw_parts(
+            (&size as *const i32).cast::<u8>(),
+            std::mem::size_of::<i32>(),
+        );
+        let _ = setsockopt(
+            SOCKET(sock.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_RCVBUF,
+            Some(bytes),
+        );
+    }
+}
+
 pub(crate) fn run_net_recv_capture(
     port: u16,
     seconds: u64,
@@ -624,6 +642,7 @@ pub(crate) fn run_net_recv_capture(
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind UDP {port}: {e}"))?;
+    set_recv_buffer(&sock);
     sock.set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     let display = display::spawn_display();
@@ -873,6 +892,9 @@ pub(crate) fn run_net_send_capture(
             sock.send_to(&out, &target)
                 .map_err(|e| format!("send UDP: {e}"))?;
             sent_packets += 1;
+            if sent_packets.is_multiple_of(16) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         frame_id = frame_id.wrapping_add(1);
         sent_frames += 1;
