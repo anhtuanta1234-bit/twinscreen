@@ -673,10 +673,10 @@ fn serve_http_loop(listener: TcpListener) {
                 let secs: u64 = query_param(&raw_path, "seconds")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600);
-                let (max_edge, bitrate) = match query_param(&raw_path, "quality").as_deref() {
-                    Some("smooth") => (1280u32, 4_000_000u32),
-                    Some("sharp") => (1920u32, 12_000_000u32),
-                    _ => (1920u32, 8_000_000u32),
+                let (max_edge, bitrate, fps) = match query_param(&raw_path, "quality").as_deref() {
+                    Some("smooth") => (1280u32, 4_000_000u32, 30u32),
+                    Some("sharp") => (1920u32, 12_000_000u32, 60u32),
+                    _ => (1920u32, 8_000_000u32, 45u32),
                 };
                 let already = SEND_STATE
                     .lock()
@@ -699,6 +699,7 @@ fn serve_http_loop(listener: TcpListener) {
                             &SEND_CANCEL,
                             max_edge,
                             bitrate,
+                            fps,
                         ) {
                             Ok(s) => format!("XONG: {s}"),
                             Err(e) => format!("XONG (lỗi): {e}"),

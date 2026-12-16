@@ -19,7 +19,7 @@ pub use decode::MfH264Decoder;
 pub use encode::MfH264Encoder;
 pub use pipeline::{
     LocalLoopReport, StageTiming, bgra_to_nv12, encode_decode_loop, nv12_to_bgra,
-    read_texture_bgra, run_local_loop_baseline,
+    read_texture_bgra, read_texture_nv12, run_local_loop_baseline,
 };
 pub use render::D3D11Renderer;
 pub use traits::{

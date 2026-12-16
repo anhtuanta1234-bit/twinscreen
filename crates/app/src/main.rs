@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use twinscreen_platform::{
     CaptureBackend, DecodeBackend, DxgiCapture, EncodeBackend, FrameMeta, FramePayload,
-    MfH264Decoder, MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra,
+    MfH264Decoder, MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra, read_texture_nv12,
     run_local_loop_baseline,
 };
 use twinscreen_proto::reassembly::Reassembler;
@@ -532,7 +532,7 @@ pub(crate) fn run_loopback_mode_capture() -> Result<String, String> {
             meta: FrameMeta {
                 width: w,
                 height: h,
-                timestamp_100ns: frame.meta.timestamp_100ns,
+                timestamp_100ns: 0,
                 keyframe: encoded == 0,
             },
             payload: FramePayload::Cpu(nv12),
@@ -761,6 +761,7 @@ fn scale_bgra(bgra: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_net_send_capture(
     target: &str,
     pin: &str,
@@ -769,6 +770,7 @@ pub(crate) fn run_net_send_capture(
     cancel: &std::sync::atomic::AtomicBool,
     max_long_edge: u32,
     bitrate_bps: u32,
+    fps: u32,
 ) -> Result<String, String> {
     let target = target.to_string();
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
@@ -811,10 +813,24 @@ pub(crate) fn run_net_send_capture(
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut capture_retries: u32 = 0;
+    let mut last_nv12: Option<Vec<u8>> = None;
+    let mut last_sent_at = std::time::Instant::now();
+    let mut idle_since = std::time::Instant::now();
+    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    let mut next_tick = std::time::Instant::now();
     while sent_frames < max_frames
         && !cancel.load(std::sync::atomic::Ordering::Relaxed)
         && (seconds == 0 || std::time::Instant::now() < deadline)
     {
+        let now = std::time::Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        }
+        next_tick = if next_tick + frame_interval > now {
+            next_tick + frame_interval
+        } else {
+            now + frame_interval
+        };
         let frame_opt = match capture.next_frame() {
             Ok(f) => f,
             Err(e) => {
@@ -832,29 +848,66 @@ pub(crate) fn run_net_send_capture(
                 return Err(e.to_string());
             }
         };
-        let Some(frame) = frame_opt else {
-            continue;
-        };
-        let bgra = match &frame.payload {
-            FramePayload::GpuTexture(tex) => {
-                read_texture_bgra(capture.device(), capture.context(), tex)
-                    .map_err(|e| e.to_string())?
-                    .0
+        let nv12 = match frame_opt {
+            Some(frame) => {
+                idle_since = std::time::Instant::now();
+                if w == cap_w && h == cap_h {
+                    match &frame.payload {
+                        FramePayload::GpuTexture(tex) => {
+                            read_texture_nv12(capture.device(), capture.context(), tex)
+                                .map_err(|e| e.to_string())?
+                        }
+                        FramePayload::Cpu(b) => bgra_to_nv12(b, w, h).map_err(|e| e.to_string())?,
+                    }
+                } else {
+                    let bgra = match &frame.payload {
+                        FramePayload::GpuTexture(tex) => {
+                            read_texture_bgra(capture.device(), capture.context(), tex)
+                                .map_err(|e| e.to_string())?
+                                .0
+                        }
+                        FramePayload::Cpu(b) => b.clone(),
+                    };
+                    let bgra = scale_bgra(&bgra, cap_w, cap_h, w, h);
+                    bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())?
+                }
             }
-            FramePayload::Cpu(b) => b.clone(),
+            None => {
+                if let Some(prev) = &last_nv12
+                    && last_sent_at.elapsed() >= Duration::from_secs(2)
+                {
+                    // Màn hình đứng yên: phát lại khung tĩnh để giữ phiên sống ở máy nhận.
+                    prev.clone()
+                } else if last_nv12.is_none()
+                    && idle_since.elapsed() > Duration::from_secs(3)
+                    && capture_retries < 6
+                {
+                    capture_retries += 1;
+                    idle_since = std::time::Instant::now();
+                    if let Ok(c) = DxgiCapture::new_last_output() {
+                        capture = c;
+                    } else if let Ok(c) = DxgiCapture::new() {
+                        capture = c;
+                    }
+                    continue;
+                } else if last_nv12.is_none() && capture_retries >= 6 {
+                    // Màn hình ảo không gửi frame khởi tạo: tự tạo khung nền tối để có hình ngay.
+                    let mut solid = vec![128u8; (w * h * 3 / 2) as usize];
+                    solid[..(w * h) as usize].fill(32);
+                    solid
+                } else {
+                    continue;
+                }
+            }
         };
-        let bgra = if w != cap_w || h != cap_h {
-            scale_bgra(&bgra, cap_w, cap_h, w, h)
-        } else {
-            bgra
-        };
-        let nv12 = bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())?;
+        last_nv12 = Some(nv12.clone());
+        last_sent_at = std::time::Instant::now();
         let nv12_frame = VideoFrame {
             meta: FrameMeta {
                 width: w,
                 height: h,
-                timestamp_100ns: frame.meta.timestamp_100ns,
-                keyframe: sent_frames == 0,
+                timestamp_100ns: 0,
+                keyframe: sent_frames.is_multiple_of(90),
             },
             payload: FramePayload::Cpu(nv12),
         };
@@ -916,6 +969,7 @@ fn run_net_send_mode(args: &[String]) -> Result<(), String> {
         &cancel,
         1920,
         8_000_000,
+        60,
     )?;
     println!("{summary}");
     Ok(())

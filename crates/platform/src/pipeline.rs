@@ -200,6 +200,65 @@ pub fn read_texture_bgra(
     Ok((out, width, height))
 }
 
+/// Đọc texture GPU thẳng sang NV12 trong một lượt, bỏ khâu trung gian BGRA trên RAM.
+pub fn read_texture_nv12(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+) -> BackendResult<Vec<u8>> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    desc.MiscFlags = 0;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+
+    let mut staging: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-020 staging: {e}")))?;
+    let staging =
+        staging.ok_or_else(|| BackendError::Message("TS-PIPE-020 missing staging".into()))?;
+    unsafe { context.CopyResource(&staging, texture) };
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-021 map: {e}")))?;
+
+    let w = desc.Width as usize;
+    let h = desc.Height as usize;
+    let row_pitch = mapped.RowPitch as usize;
+    let src = mapped.pData as *const u8;
+    let mut out = vec![0u8; w * h * 3 / 2];
+    let (y_plane, uv_plane) = out.split_at_mut(w * h);
+    let px = |row: usize, col: usize| -> (i32, i32, i32) {
+        unsafe {
+            let p = src.add(row * row_pitch + col * 4);
+            (*p as i32, *p.add(1) as i32, *p.add(2) as i32)
+        }
+    };
+    for row in 0..h {
+        for col in 0..w {
+            let (b, g, r) = px(row, col);
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_plane[row * w + col] = y.clamp(0, 255) as u8;
+        }
+    }
+    for row in (0..h).step_by(2) {
+        for col in (0..w).step_by(2) {
+            let (b, g, r) = px(row, col);
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            let uv = (row / 2) * w + col;
+            uv_plane[uv] = u.clamp(0, 255) as u8;
+            uv_plane[uv + 1] = v.clamp(0, 255) as u8;
+        }
+    }
+    unsafe { context.Unmap(&staging, 0) };
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LocalLoopReport {
     pub captured: u32,
