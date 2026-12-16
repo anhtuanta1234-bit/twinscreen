@@ -25,8 +25,8 @@ mod stubs;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HMENU,
-    IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
+    HMENU, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW,
     SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
@@ -988,9 +988,8 @@ pub(crate) fn run_net_send_capture(
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut capture_retries: u32 = 0;
-    let mut cur_x: i32 = 0;
-    let mut cur_y: i32 = 0;
-    let mut cur_vis = false;
+    let mut last_cursor_sent: Option<(f32, f32, bool)> = None;
+    let mut last_cursor_at = std::time::Instant::now();
     let mut org_x: i32 = 0;
     let mut org_y: i32 = 0;
     let origin_state = std::sync::Arc::new(std::sync::Mutex::new((
@@ -1021,6 +1020,36 @@ pub(crate) fn run_net_send_capture(
         } else {
             now + frame_interval
         };
+        {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let (ox, oy, ow, oh) = match origin_state.lock() {
+                    Ok(g) => *g,
+                    Err(p) => *p.into_inner(),
+                };
+                if ow > 0.0 && oh > 0.0 {
+                    let fx = (pt.x - ox) as f32 / ow;
+                    let fy = (pt.y - oy) as f32 / oh;
+                    let vis = (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
+                    let changed = match &last_cursor_sent {
+                        Some((lx, ly, lv)) => {
+                            (*lx - fx).abs() > 0.002 || (*ly - fy).abs() > 0.002 || *lv != vis
+                        }
+                        None => true,
+                    };
+                    if changed && last_cursor_at.elapsed() >= Duration::from_millis(33) {
+                        let mut cp = Vec::with_capacity(13);
+                        cp.extend_from_slice(b"TSC1");
+                        cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
+                        cp.extend_from_slice(&fy.clamp(0.0, 1.0).to_bits().to_le_bytes());
+                        cp.push(if vis { 1 } else { 0 });
+                        let _ = sock.send_to(&cp, &target);
+                        last_cursor_sent = Some((fx, fy, vis));
+                        last_cursor_at = std::time::Instant::now();
+                    }
+                }
+            }
+        }
         let frame_opt = match capture.next_frame() {
             Ok(f) => f,
             Err(e) => {
@@ -1041,9 +1070,6 @@ pub(crate) fn run_net_send_capture(
         let nv12 = match frame_opt {
             Some(frame) => {
                 idle_since = std::time::Instant::now();
-                cur_x = frame.meta.cursor_x;
-                cur_y = frame.meta.cursor_y;
-                cur_vis = frame.meta.cursor_visible;
                 org_x = frame.meta.output_origin_x;
                 org_y = frame.meta.output_origin_y;
                 if w == cap_w && h == cap_h {
@@ -1153,18 +1179,6 @@ pub(crate) fn run_net_send_capture(
         sent_frames += 1;
         if let Ok(mut st) = origin_state.lock() {
             *st = (org_x, org_y, cap_w as f32, cap_h as f32);
-        }
-        if cur_vis && cap_w > 0 && cap_h > 0 {
-            let fx = cur_x as f32 / cap_w as f32;
-            let fy = cur_y as f32 / cap_h as f32;
-            if (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy) {
-                let mut cp = Vec::with_capacity(13);
-                cp.extend_from_slice(b"TSC1");
-                cp.extend_from_slice(&fx.to_bits().to_le_bytes());
-                cp.extend_from_slice(&fy.to_bits().to_le_bytes());
-                cp.push(1u8);
-                let _ = sock.send_to(&cp, &target);
-            }
         }
     }
     Ok(format!(
