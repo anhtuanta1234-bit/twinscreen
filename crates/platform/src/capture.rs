@@ -23,6 +23,8 @@ pub struct DxgiCapture {
     device: ID3D11Device,
     width: u32,
     height: u32,
+    origin_x: i32,
+    origin_y: i32,
 }
 
 impl DxgiCapture {
@@ -134,6 +136,10 @@ impl DxgiCapture {
                 .unwrap_or_else(|| outputs[0].clone()),
             _ => outputs[0].clone(),
         };
+        let (origin_x, origin_y) = match unsafe { output.GetDesc() } {
+            Ok(d) => (d.DesktopCoordinates.left, d.DesktopCoordinates.top),
+            Err(_) => (0, 0),
+        };
         let output1: IDXGIOutput1 = output
             .cast()
             .map_err(|e| BackendError::Message(format!("TS-CAP-004 QI Output1: {e}")))?;
@@ -150,6 +156,8 @@ impl DxgiCapture {
             device,
             width,
             height,
+            origin_x,
+            origin_y,
         })
     }
 
@@ -208,12 +216,18 @@ impl CaptureBackend for DxgiCapture {
             .map_err(|e| BackendError::Message(format!("TS-CAP-007 release: {e}")))?;
 
         let ts = info.LastPresentTime;
+        let pp = info.PointerPosition;
         Ok(Some(VideoFrame {
             meta: FrameMeta {
                 width: self.width,
                 height: self.height,
                 timestamp_100ns: ts,
                 keyframe: false,
+                cursor_x: pp.Position.x - self.origin_x,
+                cursor_y: pp.Position.y - self.origin_y,
+                cursor_visible: pp.Visible.as_bool(),
+                output_origin_x: self.origin_x,
+                output_origin_y: self.origin_y,
             },
             payload: FramePayload::GpuTexture(texture),
         }))

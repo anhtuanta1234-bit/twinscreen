@@ -530,6 +530,11 @@ pub(crate) fn run_loopback_mode_capture() -> Result<String, String> {
         let nv12 = bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())?;
         let nv12_frame = VideoFrame {
             meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
                 width: w,
                 height: h,
                 timestamp_100ns: 0,
@@ -588,6 +593,11 @@ pub(crate) fn run_loopback_mode_capture() -> Result<String, String> {
             reassembled += 1;
             let dec_packet = twinscreen_platform::EncodedPacket {
                 meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
                     width: w,
                     height: h,
                     timestamp_100ns: 0,
@@ -646,7 +656,10 @@ pub(crate) fn run_net_recv_capture(
     set_recv_buffer(&sock);
     sock.set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
-    let display = display::spawn_display();
+    let cursor_state: std::sync::Arc<std::sync::Mutex<Option<(f32, f32, bool)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let display = display::spawn_display(cursor_state.clone());
+    let mut addr_sent = false;
     let mut displayed: u32 = 0;
     let mut reasm = Reassembler::new(60);
     let mut decoder: Option<MfH264Decoder> = None;
@@ -670,8 +683,25 @@ pub(crate) fn run_net_recv_capture(
             break;
         }
         match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
+            Ok((n, addr)) => {
                 last_packet = std::time::Instant::now();
+                if !addr_sent {
+                    addr_sent = true;
+                    let _ = display
+                        .addr_tx
+                        .send(std::net::SocketAddr::new(addr.ip(), 9998));
+                }
+                if n >= 13 && &buf[..4] == b"TSC1" {
+                    let fx =
+                        f32::from_bits(u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4])));
+                    let fy =
+                        f32::from_bits(u32::from_le_bytes(buf[8..12].try_into().unwrap_or([0; 4])));
+                    let vis = buf[12] != 0;
+                    if let Ok(mut st) = cursor_state.lock() {
+                        *st = Some((fx, fy, vis));
+                    }
+                    continue;
+                }
                 let Ok(pkt) = parse_udp_packet(&buf[..n]) else {
                     continue;
                 };
@@ -696,6 +726,11 @@ pub(crate) fn run_net_recv_capture(
                     if let Some(dec) = decoder.as_mut() {
                         let dp = twinscreen_platform::EncodedPacket {
                             meta: FrameMeta {
+                                cursor_x: 0,
+                                cursor_y: 0,
+                                cursor_visible: false,
+                                output_origin_x: 0,
+                                output_origin_y: 0,
                                 width: 0,
                                 height: 0,
                                 timestamp_100ns: 0,
@@ -773,13 +808,130 @@ fn scale_bgra(bgra: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     out
 }
 
+fn spawn_input_listener(
+    origin_state: std::sync::Arc<std::sync::Mutex<(i32, i32, f32, f32)>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let sock = match UdpSocket::bind("0.0.0.0:9998") {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buf = [0u8; 64];
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Ok((n, _)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if n < 13 || &buf[..4] != b"TSIN" {
+                continue;
+            }
+            let kind = buf[4];
+            let a = i32::from_le_bytes(buf[5..9].try_into().unwrap_or([0; 4]));
+            let b = i32::from_le_bytes(buf[9..13].try_into().unwrap_or([0; 4]));
+            inject_input(kind, a, b, &origin_state);
+        }
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, i32, f32, f32)>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    let (ox, oy, ow, oh) = match origin_state.lock() {
+        Ok(g) => *g,
+        Err(p) => *p.into_inner(),
+    };
+    let virt_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f32;
+    let virt_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f32;
+    let virt_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as f32;
+    let virt_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as f32;
+
+    let mut input = INPUT::default();
+    match kind {
+        0..=6 => {
+            let fx = f32::from_bits(a as u32);
+            let fy = f32::from_bits(b as u32);
+            let dx =
+                (((ox as f32 + fx * ow - virt_x) / virt_w) * 65535.0).clamp(0.0, 65535.0) as i32;
+            let dy =
+                (((oy as f32 + fy * oh - virt_y) / virt_h) * 65535.0).clamp(0.0, 65535.0) as i32;
+            let flags = match kind {
+                0 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                1 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_LEFTDOWN,
+                2 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_LEFTUP,
+                3 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_RIGHTDOWN,
+                4 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_RIGHTUP,
+                5 => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MIDDLEDOWN,
+                _ => MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MIDDLEUP,
+            };
+            input.r#type = INPUT_MOUSE;
+            input.Anonymous.mi = MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+        }
+        7 => {
+            input.r#type = INPUT_MOUSE;
+            input.Anonymous.mi = MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: a as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+        }
+        _ => {
+            let mut flags = if kind == 9 {
+                KEYEVENTF_KEYUP
+            } else {
+                windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
+            };
+            if b != 0 {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            input.r#type = INPUT_KEYBOARD;
+            input.Anonymous.ki = KEYBDINPUT {
+                wVk: VIRTUAL_KEY(a as u16),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+        }
+    }
+    unsafe {
+        SendInput(
+            std::slice::from_ref(&input),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_net_send_capture(
     target: &str,
     pin: &str,
     seconds: u64,
     max_frames: u32,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     max_long_edge: u32,
     bitrate_bps: u32,
     fps: u32,
@@ -836,6 +988,21 @@ pub(crate) fn run_net_send_capture(
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut capture_retries: u32 = 0;
+    let mut cur_x: i32 = 0;
+    let mut cur_y: i32 = 0;
+    let mut cur_vis = false;
+    let mut org_x: i32 = 0;
+    let mut org_y: i32 = 0;
+    let origin_state = std::sync::Arc::new(std::sync::Mutex::new((
+        0i32,
+        0i32,
+        cap_w as f32,
+        cap_h as f32,
+    )));
+    spawn_input_listener(
+        std::sync::Arc::clone(&origin_state),
+        std::sync::Arc::clone(cancel),
+    );
     let mut last_nv12: Option<Vec<u8>> = None;
     let mut last_sent_at = std::time::Instant::now();
     let mut idle_since = std::time::Instant::now();
@@ -874,6 +1041,11 @@ pub(crate) fn run_net_send_capture(
         let nv12 = match frame_opt {
             Some(frame) => {
                 idle_since = std::time::Instant::now();
+                cur_x = frame.meta.cursor_x;
+                cur_y = frame.meta.cursor_y;
+                cur_vis = frame.meta.cursor_visible;
+                org_x = frame.meta.output_origin_x;
+                org_y = frame.meta.output_origin_y;
                 if w == cap_w && h == cap_h {
                     match &frame.payload {
                         FramePayload::GpuTexture(tex) => {
@@ -927,6 +1099,11 @@ pub(crate) fn run_net_send_capture(
         last_sent_at = std::time::Instant::now();
         let nv12_frame = VideoFrame {
             meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
                 width: w,
                 height: h,
                 timestamp_100ns: 0,
@@ -974,6 +1151,21 @@ pub(crate) fn run_net_send_capture(
         }
         frame_id = frame_id.wrapping_add(1);
         sent_frames += 1;
+        if let Ok(mut st) = origin_state.lock() {
+            *st = (org_x, org_y, cap_w as f32, cap_h as f32);
+        }
+        if cur_vis && cap_w > 0 && cap_h > 0 {
+            let fx = cur_x as f32 / cap_w as f32;
+            let fy = cur_y as f32 / cap_h as f32;
+            if (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy) {
+                let mut cp = Vec::with_capacity(13);
+                cp.extend_from_slice(b"TSC1");
+                cp.extend_from_slice(&fx.to_bits().to_le_bytes());
+                cp.extend_from_slice(&fy.to_bits().to_le_bytes());
+                cp.push(1u8);
+                let _ = sock.send_to(&cp, &target);
+            }
+        }
     }
     Ok(format!(
         "Đã gửi hình tới {target}: sent_frames={sent_frames}, sent_packets={sent_packets}, driver ảo: {driver_note}"
@@ -982,7 +1174,7 @@ pub(crate) fn run_net_send_capture(
 
 fn run_net_send_mode(args: &[String]) -> Result<(), String> {
     let target = get_arg(args, "--target").unwrap_or_else(|| "127.0.0.1:9999".to_string());
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let summary = run_net_send_capture(
         &target,
         "twinscreen-loopback-test-secret",

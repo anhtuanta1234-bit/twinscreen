@@ -131,6 +131,11 @@ pub fn encode_decode_loop(
     for (i, nv12) in frames.iter().enumerate() {
         let frame = VideoFrame {
             meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
                 width,
                 height,
                 timestamp_100ns: i as i64,
@@ -302,6 +307,11 @@ pub fn run_local_loop_baseline(max_frames: u32) -> BackendResult<LocalLoopReport
 
         let nv12_frame = VideoFrame {
             meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
                 width: w,
                 height: h,
                 timestamp_100ns: frame.meta.timestamp_100ns,
@@ -386,6 +396,11 @@ mod tests {
             let nv12 = bgra_to_nv12(&bgra, w, h).expect("nv12");
             let frame = VideoFrame {
                 meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
                     width: w,
                     height: h,
                     timestamp_100ns: i64::from(i) * 333_333,

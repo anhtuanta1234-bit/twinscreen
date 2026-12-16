@@ -12,7 +12,8 @@ use crate::{
 
 static LISTEN_STATE: Mutex<String> = Mutex::new(String::new());
 static SEND_STATE: Mutex<String> = Mutex::new(String::new());
-static SEND_CANCEL: AtomicBool = AtomicBool::new(false);
+static SEND_CANCEL: std::sync::LazyLock<std::sync::Arc<AtomicBool>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(AtomicBool::new(false)));
 static LISTEN_CANCEL: AtomicBool = AtomicBool::new(false);
 static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
 
@@ -1008,6 +1009,11 @@ mod online_tests {
             let nv12 = bgra_to_nv12(&bgra, w, h).expect("nv12");
             let frame = VideoFrame {
                 meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
                     width: w,
                     height: h,
                     timestamp_100ns: i64::from(i) * 333_333,
@@ -1078,6 +1084,11 @@ mod online_tests {
                     }
                     let dp = twinscreen_platform::EncodedPacket {
                         meta: FrameMeta {
+                            cursor_x: 0,
+                            cursor_y: 0,
+                            cursor_visible: false,
+                            output_origin_x: 0,
+                            output_origin_y: 0,
                             width: 0,
                             height: 0,
                             timestamp_100ns: 0,

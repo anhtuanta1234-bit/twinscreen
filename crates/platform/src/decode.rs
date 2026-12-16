@@ -117,6 +117,11 @@ impl MfH264Decoder {
         if let Some(nv12) = self.pending.pop_front() {
             return Ok(Some(VideoFrame {
                 meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
                     width: self.width,
                     height: self.height,
                     timestamp_100ns: 0,
@@ -133,6 +138,11 @@ impl MfH264Decoder {
         self.pending.extend(frames);
         Ok(Some(VideoFrame {
             meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
                 width: self.width,
                 height: self.height,
                 timestamp_100ns: 0,
@@ -160,6 +170,11 @@ impl DecodeBackend for MfH264Decoder {
         match self.pending.pop_front() {
             Some(nv12) => Ok(Some(VideoFrame {
                 meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
                     width: self.width,
                     height: self.height,
                     timestamp_100ns: packet.meta.timestamp_100ns,

@@ -24,17 +24,41 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-    WS_VISIBLE,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
+
+pub type CursorState = std::sync::Arc<std::sync::Mutex<Option<(f32, f32, bool)>>>;
 
 pub struct DisplayHandle {
     pub tx: SyncSender<(Vec<u8>, u32, u32)>,
     pub closed: Arc<AtomicBool>,
+    pub addr_tx: std::sync::mpsc::Sender<std::net::SocketAddr>,
 }
 
 static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+static INPUT_QUEUE: std::sync::Mutex<std::collections::VecDeque<(u8, i32, i32)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn queue_input(kind: u8, a: i32, b: i32) {
+    if let Ok(mut q) = INPUT_QUEUE.lock()
+        && q.len() < 512
+    {
+        q.push_back((kind, a, b));
+    }
+}
+
+fn point_frac(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+    let x = (lparam.0 & 0xffff) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+    let w = (rect.right - rect.left).max(1) as f32;
+    let h = (rect.bottom - rect.top).max(1) as f32;
+    (x as f32 / w, y as f32 / h)
+}
 static PREV_DISPLAY_HWND: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -87,6 +111,45 @@ unsafe extern "system" fn display_wndproc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let (fx, fy) = point_frac(hwnd, lparam);
+            let kind = match msg {
+                WM_LBUTTONDOWN => 1,
+                WM_RBUTTONDOWN => 3,
+                _ => 5,
+            };
+            queue_input(kind, fx.to_bits() as i32, fy.to_bits() as i32);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            let (fx, fy) = point_frac(hwnd, lparam);
+            let kind = match msg {
+                WM_LBUTTONUP => 2,
+                WM_RBUTTONUP => 4,
+                _ => 6,
+            };
+            queue_input(kind, fx.to_bits() as i32, fy.to_bits() as i32);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            queue_input(7, delta, 0);
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if wparam.0 != 27 {
+                let ext = ((lparam.0 >> 24) & 1) as i32;
+                queue_input(8, wparam.0 as i32, ext);
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            if wparam.0 != 27 {
+                let ext = ((lparam.0 >> 24) & 1) as i32;
+                queue_input(9, wparam.0 as i32, ext);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             WINDOW_CLOSED.store(true, Ordering::Relaxed);
             LRESULT(0)
@@ -108,7 +171,7 @@ unsafe extern "system" fn display_wndproc(
 }
 
 /// Bật luồng cửa sổ hiển thị. Gửi frame BGRA qua `handle.tx`.
-pub fn spawn_display() -> DisplayHandle {
+pub fn spawn_display(cursor_state: CursorState) -> DisplayHandle {
     let prev = PREV_DISPLAY_HWND.swap(0, Ordering::Relaxed);
     if prev != 0 {
         let prev_hwnd = HWND(prev as *mut core::ffi::c_void);
@@ -120,11 +183,16 @@ pub fn spawn_display() -> DisplayHandle {
     let closed_thread = Arc::clone(&closed);
     WINDOW_CLOSED.store(false, Ordering::Relaxed);
 
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
     thread::spawn(move || {
-        run_display_loop(rx, closed_thread);
+        run_display_loop(rx, addr_rx, cursor_state, closed_thread);
     });
 
-    DisplayHandle { tx, closed }
+    DisplayHandle {
+        tx,
+        closed,
+        addr_tx,
+    }
 }
 
 fn scale_pixels(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
@@ -165,7 +233,57 @@ fn hinstance_for_class() -> HINSTANCE {
         .unwrap_or_default()
 }
 
-fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) {
+fn draw_cursor_arrow(bgra: &mut [u8], width: u32, height: u32, ox: i32, oy: i32) {
+    fn inside(px: i32, py: i32, a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
+        let sign = |x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32| {
+            (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3)
+        };
+        let d1 = sign(px, py, a.0, a.1, b.0, b.1);
+        let d2 = sign(px, py, b.0, b.1, c.0, c.1);
+        let d3 = sign(px, py, c.0, c.1, a.0, a.1);
+        let neg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+        let pos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+        !(neg && pos)
+    }
+    let t1 = [(0, 0), (0, 28), (11, 20)];
+    let t2 = [(0, 28), (11, 20), (15, 32)];
+    for dy in -1..34i32 {
+        for dx in -1..18i32 {
+            let x = ox + dx;
+            let y = oy + dy;
+            if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+                continue;
+            }
+            let in_outer =
+                inside(dx, dy, t1[0], t1[1], t1[2]) || inside(dx, dy, t2[0], t2[1], t2[2]);
+            if !in_outer {
+                continue;
+            }
+            let in_inner = inside(dx - 1, dy - 1, t1[0], t1[1], t1[2])
+                || inside(dx - 1, dy - 1, t2[0], t2[1], t2[2]);
+            let p = ((y as u32 * width + x as u32) * 4) as usize;
+            if p + 3 < bgra.len() {
+                if in_inner {
+                    bgra[p] = 255;
+                    bgra[p + 1] = 255;
+                    bgra[p + 2] = 255;
+                } else {
+                    bgra[p] = 0;
+                    bgra[p + 1] = 0;
+                    bgra[p + 2] = 0;
+                }
+                bgra[p + 3] = 255;
+            }
+        }
+    }
+}
+
+fn run_display_loop(
+    rx: Receiver<(Vec<u8>, u32, u32)>,
+    addr_rx: std::sync::mpsc::Receiver<std::net::SocketAddr>,
+    cursor_state: CursorState,
+    closed: Arc<AtomicBool>,
+) {
     std::panic::set_hook(Box::new(|info| {
         dlog(&format!("PANIC in display thread: {info}"));
     }));
@@ -277,6 +395,9 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
     };
 
     let mut quit = false;
+    let input_sock: Option<std::net::UdpSocket> = std::net::UdpSocket::bind("0.0.0.0:0").ok();
+    let mut last_sent_cursor: (i32, i32) = (i32::MIN, i32::MIN);
+    let mut last_cursor_sent_at = std::time::Instant::now();
     let mut client_w: u32 = 0;
     let mut client_h: u32 = 0;
     loop {
@@ -325,6 +446,43 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
         }
         if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
             let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        if let Ok(addr) = addr_rx.try_recv()
+            && let Some(s) = &input_sock
+        {
+            let _ = s.connect(addr);
+        }
+        if let Some(s) = &input_sock {
+            if let Ok(mut q) = INPUT_QUEUE.lock() {
+                while let Some((kind, a, b)) = q.pop_front() {
+                    let mut pkt = Vec::with_capacity(13);
+                    pkt.extend_from_slice(b"TSIN");
+                    pkt.push(kind);
+                    pkt.extend_from_slice(&a.to_le_bytes());
+                    pkt.extend_from_slice(&b.to_le_bytes());
+                    let _ = s.send(&pkt);
+                }
+            }
+            if cursor_pt.x >= 0
+                && cursor_pt.y >= 0
+                && client_w > 0
+                && client_h > 0
+                && (cursor_pt.x - last_sent_cursor.0).abs()
+                    + (cursor_pt.y - last_sent_cursor.1).abs()
+                    >= 4
+                && last_cursor_sent_at.elapsed() >= Duration::from_millis(33)
+            {
+                let fx = cursor_pt.x as f32 / client_w as f32;
+                let fy = cursor_pt.y as f32 / client_h as f32;
+                let mut pkt = Vec::with_capacity(13);
+                pkt.extend_from_slice(b"TSIN");
+                pkt.push(0u8);
+                pkt.extend_from_slice(&fx.to_bits().to_le_bytes());
+                pkt.extend_from_slice(&fy.to_bits().to_le_bytes());
+                let _ = s.send(&pkt);
+                last_sent_cursor = (cursor_pt.x, cursor_pt.y);
+                last_cursor_sent_at = std::time::Instant::now();
+            }
         }
         // Lấy frame mới nhất (bỏ các frame cũ dồn hàng).
         match rx.try_recv() {
@@ -390,7 +548,7 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
                 let x0 = ((client_w / 2).saturating_sub(140)) as usize;
                 let y0 = 8usize;
                 let bw = 280usize;
-                let glyphs: [&[u8; 7]; 4] = [
+                let glyphs: [&[u8; 7]; 5] = [
                     &[
                         0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
                     ],
@@ -403,8 +561,11 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
                     &[
                         0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
                     ],
+                    &[
+                        0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+                    ],
                 ];
-                let text_w = 4 * 12 - 2;
+                let text_w = 5 * 12 - 2;
                 let tx0 = x0 + (bw - text_w) / 2;
                 let ty0 = y0 + 11;
                 for (gi, glyph) in glyphs.iter().enumerate() {
@@ -432,8 +593,26 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
                     }
                 }
             }
+            if let Ok(Some((cfx, cfy, cvis))) = cursor_state.lock().map(|g| *g)
+                && cvis
+                && (0.0..=1.0).contains(&cfx)
+                && (0.0..=1.0).contains(&cfy)
+            {
+                draw_cursor_arrow(
+                    &mut bgra,
+                    client_w,
+                    client_h,
+                    (cfx * client_w as f32) as i32,
+                    (cfy * client_h as f32) as i32,
+                );
+            }
             let frame = VideoFrame {
                 meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
                     width: client_w,
                     height: client_h,
                     timestamp_100ns: 0,
