@@ -8,6 +8,13 @@ pub struct FrameMeta {
     pub height: u32,
     pub timestamp_100ns: i64,
     pub keyframe: bool,
+    /// Vị trí con trỏ trong hệ tọa độ đầu ra này (pixel), từ thông tin con trỏ của DXGI duplication.
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub cursor_visible: bool,
+    /// Gốc desktop của đầu ra này (để đổi sang tọa độ tương đối đầu ra).
+    pub output_origin_x: i32,
+    pub output_origin_y: i32,
 }
 
 #[derive(Clone)]
@@ -72,6 +79,11 @@ mod tests {
             self.n += 1;
             Ok(Some(VideoFrame {
                 meta: FrameMeta {
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: false,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
                     width: 2,
                     height: 2,
                     timestamp_100ns: i64::from(self.n),
