@@ -142,7 +142,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.13</div>
+      <div class="ver">v0.2.14</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -360,7 +360,7 @@
           log('Đang gửi hình tới ' + target + '...');
           btn.textContent = 'Đang gửi...';
           document.getElementById('btnStop').style.display = '';
-          const r = await fetch('/api/send?target=' + encodeURIComponent(target) + '&pin=' + encodeURIComponent(pinOther));
+          const r = await fetch('/api/send?target=' + encodeURIComponent(target) + '&pin=' + encodeURIComponent(pinOther) + '&quality=' + encodeURIComponent(document.getElementById('quality').value));
           const j = await r.json();
           log(j.text || JSON.stringify(j));
           if (j.ok) { await pollSend(target); } else { setStatus('Gửi lỗi: ' + j.text, false); }

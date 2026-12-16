@@ -736,6 +736,8 @@ pub(crate) fn run_net_send_capture(
     seconds: u64,
     max_frames: u32,
     cancel: &std::sync::atomic::AtomicBool,
+    max_long_edge: u32,
+    bitrate_bps: u32,
 ) -> Result<String, String> {
     let target = target.to_string();
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
@@ -759,10 +761,10 @@ pub(crate) fn run_net_send_capture(
         Err(_) => DxgiCapture::new().map_err(|e| e.to_string())?,
     };
     let (cap_w, cap_h) = capture.size();
-    let scale = (1920.0 / cap_w as f32).min(1080.0 / cap_h as f32).min(1.0);
+    let scale = (max_long_edge as f32 / cap_w.max(cap_h) as f32).min(1.0);
     let w = (((cap_w as f32 * scale) as u32) & !1).max(2);
     let h = (((cap_h as f32 * scale) as u32) & !1).max(2);
-    let mut encoder = MfH264Encoder::new(w, h, 60, 8_000_000).map_err(|e| e.to_string())?;
+    let mut encoder = MfH264Encoder::new(w, h, 60, bitrate_bps).map_err(|e| e.to_string())?;
     let mut sent_frames: u32 = 0;
     let mut sent_packets: u32 = 0;
     let max_payload = UDP_MAX_TOTAL - 27 - 16;
@@ -863,8 +865,15 @@ pub(crate) fn run_net_send_capture(
 fn run_net_send_mode(args: &[String]) -> Result<(), String> {
     let target = get_arg(args, "--target").unwrap_or_else(|| "127.0.0.1:9999".to_string());
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let summary =
-        run_net_send_capture(&target, "twinscreen-loopback-test-secret", 10, 120, &cancel)?;
+    let summary = run_net_send_capture(
+        &target,
+        "twinscreen-loopback-test-secret",
+        10,
+        120,
+        &cancel,
+        1920,
+        8_000_000,
+    )?;
     println!("{summary}");
     Ok(())
 }
