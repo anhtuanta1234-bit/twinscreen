@@ -57,6 +57,35 @@ pub fn serve() -> Result<(), String> {
     }
 }
 
+fn sanitize_target(raw: &str, port_param: Option<String>) -> Result<String, String> {
+    use std::net::ToSocketAddrs;
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned = cleaned.trim_end_matches('.').to_string();
+    if cleaned.is_empty() {
+        return Err("Chưa nhập địa chỉ IP của máy còn lại".to_string());
+    }
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    let (host, port_text) = match parts.len() {
+        1 => (parts[0], port_param.unwrap_or_else(|| "9999".to_string())),
+        _ => (
+            parts[0],
+            parts.get(1).copied().unwrap_or("9999").to_string(),
+        ),
+    };
+    let port_num: u16 = port_text
+        .parse()
+        .map_err(|_| format!("Cổng kết nối '{port_text}' không hợp lệ"))?;
+    if host.parse::<std::net::Ipv4Addr>().is_err() {
+        let probe = format!("{host}:{port_num}");
+        if probe.to_socket_addrs().is_err() {
+            return Err(format!(
+                "Địa chỉ IP '{raw}' không đúng (đã nhận thành '{cleaned}'). Hãy nhập đúng dạng 192.168.1.170"
+            ));
+        }
+    }
+    Ok(format!("{host}:{port_num}"))
+}
+
 fn query_param(path: &str, key: &str) -> Option<String> {
     let qs = path.split('?').nth(1)?;
     for pair in qs.split('&') {
@@ -667,54 +696,56 @@ fn serve_http_loop(listener: TcpListener) {
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/send" => {
-                let mut target =
+                let raw_target =
                     query_param(&raw_path, "target").unwrap_or_else(|| "127.0.0.1".to_string());
-                if !target.contains(':') {
-                    let port = query_param(&raw_path, "port").unwrap_or_else(|| "9999".to_string());
-                    target = format!("{target}:{port}");
-                }
-                let pin = query_param(&raw_path, "pin")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
-                let secs: u64 = query_param(&raw_path, "seconds")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(600);
-                let (max_edge, bitrate, fps) = match query_param(&raw_path, "quality").as_deref() {
-                    Some("smooth") => (1280u32, 8_000_000u32, 30u32),
-                    Some("sharp") => (1920u32, 20_000_000u32, 60u32),
-                    _ => (1920u32, 12_000_000u32, 45u32),
-                };
-                let already = SEND_STATE
-                    .lock()
-                    .map(|s| s.starts_with("ĐANG GỬI"))
-                    .unwrap_or(false);
-                let body = if already {
-                    json_err("Đang gửi rồi. Bấm Dừng gửi trước khi gửi lại.")
-                } else {
-                    SEND_CANCEL.store(false, Ordering::Relaxed);
-                    if let Ok(mut st) = SEND_STATE.lock() {
-                        *st = format!("ĐANG GỬI tới {target}...");
-                    }
-                    let target_move = target.clone();
-                    std::thread::spawn(move || {
-                        let msg = match run_net_send_capture(
-                            &target_move,
-                            &pin,
-                            secs,
-                            3_600_000,
-                            &SEND_CANCEL,
-                            max_edge,
-                            bitrate,
-                            fps,
-                        ) {
-                            Ok(s) => format!("XONG: {s}"),
-                            Err(e) => format!("XONG (lỗi): {e}"),
-                        };
-                        if let Ok(mut st) = SEND_STATE.lock() {
-                            *st = msg;
+                let body = match sanitize_target(&raw_target, query_param(&raw_path, "port")) {
+                    Err(e) => json_err(&e),
+                    Ok(target) => {
+                        let pin = query_param(&raw_path, "pin")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
+                        let secs: u64 = query_param(&raw_path, "seconds")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(600);
+                        let (max_edge, bitrate, fps) =
+                            match query_param(&raw_path, "quality").as_deref() {
+                                Some("smooth") => (1280u32, 8_000_000u32, 30u32),
+                                Some("sharp") => (1920u32, 20_000_000u32, 60u32),
+                                _ => (1920u32, 12_000_000u32, 45u32),
+                            };
+                        let already = SEND_STATE
+                            .lock()
+                            .map(|s| s.starts_with("ĐANG GỬI"))
+                            .unwrap_or(false);
+                        if already {
+                            json_err("Đang gửi rồi. Bấm Dừng gửi trước khi gửi lại.")
+                        } else {
+                            SEND_CANCEL.store(false, Ordering::Relaxed);
+                            if let Ok(mut st) = SEND_STATE.lock() {
+                                *st = format!("ĐANG GỬI tới {target}...");
+                            }
+                            let target_move = target.clone();
+                            std::thread::spawn(move || {
+                                let msg = match run_net_send_capture(
+                                    &target_move,
+                                    &pin,
+                                    secs,
+                                    3_600_000,
+                                    &SEND_CANCEL,
+                                    max_edge,
+                                    bitrate,
+                                    fps,
+                                ) {
+                                    Ok(s) => format!("XONG: {s}"),
+                                    Err(e) => format!("XONG (lỗi): {e}"),
+                                };
+                                if let Ok(mut st) = SEND_STATE.lock() {
+                                    *st = msg;
+                                }
+                            });
+                            json_ok(&format!("Đã bắt đầu gửi tới {target}."))
                         }
-                    });
-                    json_ok(&format!("Đã bắt đầu gửi tới {target}."))
+                    }
                 };
                 ("200 OK", "application/json; charset=utf-8", body)
             }

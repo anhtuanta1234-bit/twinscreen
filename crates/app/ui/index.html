@@ -143,7 +143,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.23</div>
+      <div class="ver">v0.2.24</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -344,6 +344,7 @@
       const isRecv = roleEl && roleEl.value === 'recv';
       const port = (document.getElementById('port').value || '9999').trim();
       if (!isRecv && !ip){ setStatus('Hãy nhập địa chỉ IP của máy nhận trước khi bấm \u201cKết nối\u201d.', false); document.getElementById('target').focus(); return; }
+      if (!isRecv && ip && !/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(ip)){ setStatus('Địa chỉ IP chưa đúng định dạng. Hãy nhập đúng dạng 192.168.1.170 (chỉ số và dấu chấm, không chữ, không dấu cách).', false); document.getElementById('target').focus(); return; }
       const pinOther = document.getElementById('pinOther').value.trim();
       if (!isRecv && document.getElementById('confirmPin').checked && !pinOther){ setStatus('Hãy nhập mã PIN của máy còn lại (hiển thị ở ô Mã PIN của máy này bên kia).', false); document.getElementById('pinOther').focus(); return; }
       btn.classList.add('busy');
