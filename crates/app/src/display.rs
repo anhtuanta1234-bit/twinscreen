@@ -5,7 +5,7 @@
 //! Đóng cửa sổ (nút X) sẽ đặt cờ `closed` để luồng mạng dừng nghe.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Duration;
@@ -17,11 +17,12 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GWL_STYLE, GetClientRect, GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
-    MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-    SW_SHOW, SWP_FRAMECHANGED, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_QUIT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    GWL_STYLE, GetClientRect, GetSystemMetrics, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
+    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_FRAMECHANGED, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_QUIT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -31,6 +32,7 @@ pub struct DisplayHandle {
 }
 
 static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+static PREV_DISPLAY_HWND: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -98,6 +100,12 @@ unsafe extern "system" fn display_wndproc(
 
 /// Bật luồng cửa sổ hiển thị. Gửi frame BGRA qua `handle.tx`.
 pub fn spawn_display() -> DisplayHandle {
+    let prev = PREV_DISPLAY_HWND.swap(0, Ordering::Relaxed);
+    if prev != 0 {
+        let prev_hwnd = HWND(prev as *mut core::ffi::c_void);
+        let _ = unsafe { PostMessageW(prev_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
     let (tx, rx) = sync_channel::<(Vec<u8>, u32, u32)>(4);
     let closed = Arc::new(AtomicBool::new(false));
     let closed_thread = Arc::clone(&closed);
@@ -190,10 +198,12 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
             Err(_) => return,
         }
     };
+    PREV_DISPLAY_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         // Tự mở toàn màn hình ngay khi có hình đầu tiên.
         set_fullscreen(hwnd, true);
+        let _ = ShowWindow(hwnd, SW_SHOW);
         FULLSCREEN.with(|c| c.set(true));
         let _ = SetForegroundWindow(hwnd);
     }
@@ -244,14 +254,16 @@ fn run_display_loop(rx: Receiver<(Vec<u8>, u32, u32)>, closed: Arc<AtomicBool>) 
             break;
         }
 
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+            dlog("window was hidden, reshown");
+        }
         // Lấy frame mới nhất (bỏ các frame cũ dồn hàng).
         match rx.try_recv() {
             Ok(f) => pending = Some(f),
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                if pending.is_none() {
-                    break;
-                }
+                // Giữ cửa sổ với khung hình cuối; đóng bằng nút X hoặc nhấp đúp để thu nhỏ.
             }
         }
         // Cửa sổ đổi cỡ (toàn màn hình): giãn bộ đệm theo cửa sổ để hình kín màn hình.
