@@ -615,7 +615,12 @@ fn run_loopback_mode() -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result<String, String> {
+pub(crate) fn run_net_recv_capture(
+    port: u16,
+    seconds: u64,
+    pin: &str,
+    idle_seconds: u64,
+) -> Result<String, String> {
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind UDP {port}: {e}"))?;
@@ -630,12 +635,19 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
     let mut decoded: u32 = 0;
     let mut buf = vec![0u8; UDP_MAX_TOTAL + 64];
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    let mut last_packet = std::time::Instant::now();
+    let mut ended_reason = "hết thời gian nghe";
     while std::time::Instant::now() < deadline {
         if display.closed.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        if last_packet.elapsed() > Duration::from_secs(idle_seconds) {
+            ended_reason = "không thấy gói nào lâu, tự dừng nghe";
+            break;
+        }
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
+                last_packet = std::time::Instant::now();
                 let Ok(pkt) = parse_udp_packet(&buf[..n]) else {
                     continue;
                 };
@@ -703,7 +715,7 @@ pub(crate) fn run_net_recv_capture(port: u16, seconds: u64, pin: &str) -> Result
     }
     drop(display.tx);
     Ok(format!(
-        "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={decoded}, displayed={displayed}"
+        "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={decoded}, displayed={displayed}, kết thúc: {ended_reason}"
     ))
 }
 
@@ -711,7 +723,7 @@ fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
     let port: u16 = get_arg(args, "--port")
         .and_then(|s| s.parse().ok())
         .unwrap_or(9999);
-    let summary = run_net_recv_capture(port, 30, "twinscreen-loopback-test-secret")?;
+    let summary = run_net_recv_capture(port, 30, "twinscreen-loopback-test-secret", 30)?;
     println!("{summary}");
     Ok(())
 }
@@ -744,17 +756,26 @@ pub(crate) fn run_net_send_capture(
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
     // Bật màn hình ảo ở máy gửi để Win+P Extend trỏ vào đó, rồi chụp đầu ra cuối (màn hình ảo).
-    let driver_note = match driver::set_virtual_display_count(1) {
-        Ok(()) => {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            match driver::apply_extend_topology() {
-                Ok(()) => "đã bật 1 màn hình ảo + tự chuyển Extend".to_string(),
-                Err(e) => format!(
-                    "đã bật màn hình ảo nhưng chưa tự Extend được ({e}) - nhấn Win+P chọn Extend"
-                ),
-            }
+    let driver_note = if driver::count_attached_displays() >= 2 {
+        match driver::apply_extend_topology() {
+            Ok(()) => "màn hình ảo đã có sẵn + đã chuyển Extend".to_string(),
+            Err(e) => format!(
+                "màn hình ảo đã có sẵn nhưng chưa Extend được ({e}) - nhấn Win+P chọn Extend"
+            ),
         }
-        Err(e) => format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
+    } else {
+        match driver::set_virtual_display_count(1) {
+            Ok(()) => {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                match driver::apply_extend_topology() {
+                    Ok(()) => "đã bật 1 màn hình ảo + tự chuyển Extend".to_string(),
+                    Err(e) => format!(
+                        "đã bật màn hình ảo nhưng chưa tự Extend được ({e}) - nhấn Win+P chọn Extend"
+                    ),
+                }
+            }
+            Err(e) => format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
+        }
     };
     let mut capture = match DxgiCapture::new_last_output() {
         Ok(c) => c,
@@ -779,7 +800,7 @@ pub(crate) fn run_net_send_capture(
             Ok(f) => f,
             Err(e) => {
                 // Mất quyền chụp (thường do driver nạp lại màn hình ảo): tạo lại capture rồi đi tiếp.
-                if e.to_string().contains("TS-CAP-008") && capture_retries < 40 {
+                if e.to_string().contains("TS-CAP-008") && capture_retries < 6 {
                     capture_retries += 1;
                     std::thread::sleep(Duration::from_millis(400));
                     if let Ok(c) = DxgiCapture::new_last_output() {

@@ -723,7 +723,7 @@ fn serve_http_loop(listener: TcpListener) {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600);
                 std::thread::spawn(move || {
-                    let msg = match run_net_recv_capture(port, secs, &pin) {
+                    let msg = match run_net_recv_capture(port, secs, &pin, 45) {
                         Ok(s) => format!("XONG: {s}"),
                         Err(e) => format!("XONG (lỗi): {e}"),
                     };

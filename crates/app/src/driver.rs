@@ -61,3 +61,21 @@ pub fn apply_extend_topology() -> Result<(), String> {
         Err(format!("SetDisplayConfig Extend lỗi (mã {code})"))
     }
 }
+
+/// Đếm số màn hình đang gắn (kể cả màn hình ảo) để tránh bật lại màn hình ảo khi đã có sẵn.
+pub fn count_attached_displays() -> u32 {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    let mut count = 0u32;
+    let mut dev = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    for i in 0..16u32 {
+        if unsafe { EnumDisplayDevicesW(None, i, &mut dev, 0) }.as_bool() {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
