@@ -398,3 +398,75 @@ toàn bị mất và nhấp nháy.
 **Hệ quả:** bấm/phải/bấm giữa/lăn chuột hoạt động ở máy nhận; con trỏ luôn hiện khi đang điều
 khiển và không còn nhấp nháy do trạng thái ẩn/hiện; ra khỏi cửa sổ vẫn thấy chuột.
 [CẦN NGƯỜI TEST] bấm chuột ở nhiều cửa sổ khác nhau trên hai máy thật.
+
+---
+
+## D028 — Bộ giải mã độ trễ thấp OpenH264 làm mặc định, MFT Windows là dự phòng
+
+**Bối cảnh:** người dùng yêu cầu hình sang máy phụ phải mượt như cắm HDMI. Spike DXVA (D026)
+và spike giải mã phần cứng đều không đi được trên máy phát triển, nên phải xử lý ở tầng phần
+mềm. Đo trước khi làm (0.2.33): `diag_codec_delay` cho `first_out_at=18` khung, tức bộ giải mã
+H.264 phần mềm của Windows luôn giữ ~18 khung (~300 ms ở 60 fps) trong bộ đệm tái thứ tự. Đó
+là nguyên nhân chính khiến thao tác "trễ như chơi game qua mạng" chứ không phải HDMI.
+
+**Khảo sát:** bộ giải mã phần cứng QuickSync không tồn tại trên máy này (`MFT_ENUM_FLAG_HARDWARE`
+trả `count=0`), DXVA qua D3D manager chỉ cải thiện ~25% (10–17 khung) — không đủ. Vì vậy thử
+OpenH264 (Cisco, BSD-2) — bộ giải mã phần mềm **đồng bộ**, không có hàng đợi tái thứ tự.
+
+**Số đo (máy LENOVO 82FG, i5-1135G7, `cargo test --release -- --ignored --nocapture`):**
+
+| Phép đo | MFT Windows | OpenH264 |
+| --- | --- | --- |
+| 720p: khung đầu ra ở gói số | 17 | **0** |
+| 1080p: khung đầu ra ở gói số | 17–18 | **0** |
+| 1080p: giải mã trung bình/khung (gồm đổi YUV420P→NV12) | 5,1–6,6 ms | 6,0–6,3 ms |
+| Loopback đầy đủ: giải mã được / 120 gói | **102** | **120** |
+
+Loopback `decoded=102/120` chính là 18 khung bị kẹt trong bộ đệm của MFT — trong phiên trực
+tiếp, 18 khung đó là độ trễ thường trực. OpenH264 ra đủ 120/120 nên độ trễ codec về 0 khung.
+
+**Quyết định:**
+1. Thêm `OpenH264Decoder` (crates/platform/src/decode.rs) bọc sau `DecodeBackend`, và enum
+   `H264Decoder` chọn bộ giải mã; nếu khởi tạo OpenH264 lỗi thì tự lùi về MFT Windows.
+2. Giao diện có mục **Bộ giải mã ở máy nhận**: "Độ trễ thấp (khuyên dùng)" / "Bộ giải mã của
+   Windows (dự phòng)". Mặc định là độ trễ thấp. Tham số `decoder=lowlatency|windows` đi qua
+   `/api/listen`.
+3. Thêm phụ thuộc `openh264 = "0.9.10"` (build kèm mã C qua `cc`) — ngoài danh sách thư viện
+   ban đầu ở AGENTS.md mục 2, thêm vì lý do độ trễ nêu trên; đã cập nhật lại AGENTS.md.
+4. Giữ nguyên toàn bộ đường MFT (không xoá) để còn dự phòng và so sánh.
+
+**Hệ quả:** độ trễ codec từ ~18 khung xuống 0; CPU giải mã 1080p tương đương (chênh ≤1 ms/khung
+do phải đổi YUV420P→NV12). OpenH264 là phần mềm thuần nên không dùng GPU — chấp nhận được vì
+máy nhận vốn không có đường giải mã phần cứng.
+[CẦN NGƯỜI TEST] mất gói UDP trên WiFi thật: OpenH264 có thể báo lỗi cho tới keyframe kế tiếp;
+cần xác nhận hình tự hồi phục nhanh.
+
+---
+
+## D029 — Tối ưu CPU máy nhận: SIMD đổi màu, cắt thay vì co giãn, dùng lại bộ đệm
+
+**Bối cảnh:** đo CPU đường hiển thị ở máy nhận cho thấy `nv12_to_bgra` tốn **~25 ms/khung
+1080p** (bản vô hướng), tức hơn 100% một nhân ở 60 fps. Đây là chi phí lớn nhất, lớn hơn cả
+giải mã.
+
+**Đã thử và loại:**
+- Bảng tra (LUT) 256 phần tử: 6,4 ms/khung — chậm hơn vì phá vector hóa.
+- Ghi 2 điểm ảnh mỗi cặp U,V bằng vòng lặp vô hướng: 7,8 ms/khung — vẫn chậm.
+- Nhận `&mut Vec<u8>` thay vì `&mut [u8]`: 24 ms — mất `noalias` nên không vector hóa được.
+
+**Quyết định:**
+1. Viết `nv12_to_bgra_sse2` bằng SSE2 (`_mm_madd_epi16` để nhân hệ số BT.601 trong 32 bit,
+   `_mm_packs_epi32` + kẹp 0..255, ghép BGRA bằng `slli`+`or`): **~3 ms/khung 1080p**, nhanh
+   hơn ~8 lần, tương đương tốc độ memcpy 8 MB trên máy này. Kết quả từng byte khớp công thức
+   tham chiếu (`tests::nv12_to_bgra_matches_reference`, chạy cho 16×8, 12×6, 1920×1088, 8×2).
+   SSE2 luôn có trên x64 nên không cần dò CPU; đường vô hướng vẫn giữ cho chiều rộng lẻ.
+2. `fit_bgra`: khung giải mã ra 1088 hàng (bội số 16 của macroblock) trong khi cửa sổ 1080
+   hàng — trước đây chạy `scale_pixels` toàn khung mỗi khung. Nay chỉ `truncate()` bỏ 8 hàng
+   đệm; OpenH264 vốn trả đúng 1080 nên không cần bước nào.
+3. Dùng lại bộ đệm `shown_frame` thay vì `clone()` 8 MB mỗi khung.
+4. `scale_pixels` (chỉ dùng khi cửa sổ khác cỡ hình) tính trước bảng chỉ số cột, bỏ phép
+   nhân/chia trong vòng lặp điểm ảnh.
+
+**Hệ quả:** CPU đổi màu mỗi khung 1080p giảm từ ~25 ms xuống ~3 ms; bớt một lần cấp phát 8 MB
+và một lần quét toàn khung mỗi khung hình.
+[CẦN NGƯỜI TEST] đo CPU tổng của tiến trình trên hai máy thật khi xem video/hình động.

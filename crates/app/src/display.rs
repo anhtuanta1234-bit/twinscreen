@@ -200,14 +200,34 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
     }
 }
 
+fn fit_bgra(src: Vec<u8>, sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src;
+    }
+    // Trường hợp phổ biến: bộ giải mã H.264 làm tròn chiều cao lên bội số 16
+    // (vd 1080 -> 1088). Khi chiều rộng bằng nhau, phần thừa chỉ là vài hàng
+    // đệm ở đáy: cắt thẳng bằng cách thu nhỏ Vec, KHÔNG chạy vòng lặp điểm ảnh.
+    if sw == dw && sh >= dh && (sh - dh) <= 32 {
+        let mut src = src;
+        src.truncate((dw as usize) * (dh as usize) * 4);
+        return src;
+    }
+    scale_pixels(&src, sw, sh, dw, dh)
+}
+
 fn scale_pixels(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     let mut out = vec![0u8; (dw * dh * 4) as usize];
+    // Bảng chỉ số nguồn theo cột, tránh nhân/chia mỗi điểm ảnh.
+    let xs: Vec<usize> = (0..dw)
+        .map(|x| ((u64::from(x) * u64::from(sw) / u64::from(dw)) as usize).min(sw as usize - 1))
+        .collect();
     for y in 0..dh {
-        let sy = (y * sh / dh).min(sh - 1);
-        for x in 0..dw {
-            let sx = (x * sw / dw).min(sw - 1);
-            let si = ((sy * sw + sx) * 4) as usize;
-            let di = ((y * dw + x) * 4) as usize;
+        let sy = ((u64::from(y) * u64::from(sh) / u64::from(dh)) as usize).min(sh as usize - 1);
+        let srow = sy * sw as usize;
+        let drow = y as usize * dw as usize;
+        for (x, &sx) in xs.iter().enumerate() {
+            let si = (srow + sx) * 4;
+            let di = (drow + x) * 4;
             out[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
     }
@@ -752,12 +772,17 @@ fn run_display_loop(
             let bgra = if w == client_w && h == client_h {
                 bgra
             } else {
-                scale_pixels(&bgra, w, h, client_w, client_h)
+                fit_bgra(bgra, w, h, client_w, client_h)
             };
             // Chỉ sao chép MỘT lần cho khung sạch; phần vẽ thêm (dải THOÁT,
             // con trỏ) nằm trên bản làm việc và trình chiếu thẳng từ đó.
+            // Bộ đệm hiển thị được dùng lại để khỏi cấp phát ~8 MB mỗi khung.
             clean_frame = Some(bgra);
-            let mut bgra = clean_frame.as_ref().map_or_else(Vec::new, Clone::clone);
+            let mut bgra = shown_frame.take().unwrap_or_default();
+            if let Some(clean) = clean_frame.as_ref() {
+                bgra.clear();
+                bgra.extend_from_slice(clean);
+            }
             if hover_top {
                 let x0 = ((client_w / 2).saturating_sub(140)) as usize;
                 let y0 = 8usize;

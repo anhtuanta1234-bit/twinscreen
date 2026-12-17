@@ -778,8 +778,18 @@ fn serve_http_loop(listener: TcpListener) {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600);
                 LISTEN_CANCEL.store(false, Ordering::Relaxed);
+                // Bộ giải mã độ trễ thấp (OpenH264) là mặc định; chọn "windows"
+                // để quay lại bộ giải mã Media Foundation của Windows.
+                let low_latency = query_param(&raw_path, "decoder").as_deref() != Some("windows");
                 std::thread::spawn(move || {
-                    let msg = match run_net_recv_capture(port, secs, &pin, 45, &LISTEN_CANCEL) {
+                    let msg = match run_net_recv_capture(
+                        port,
+                        secs,
+                        &pin,
+                        45,
+                        &LISTEN_CANCEL,
+                        low_latency,
+                    ) {
                         Ok(s) => format!("XONG: {s}"),
                         Err(e) => format!("XONG (lỗi): {e}"),
                     };

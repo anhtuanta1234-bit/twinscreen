@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use twinscreen_platform::{
-    CaptureBackend, DecodeBackend, DxgiCapture, EncodeBackend, FrameMeta, FramePayload,
-    MfH264Decoder, MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra, read_texture_nv12,
+    CaptureBackend, DxgiCapture, EncodeBackend, FrameMeta, FramePayload, H264Decoder,
+    MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra, read_texture_nv12,
     run_local_loop_baseline,
 };
 use twinscreen_proto::reassembly::Reassembler;
@@ -54,6 +54,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let res = if args.iter().any(|a| a == "--local-loop") {
         run_local_loop_mode()
+    } else if args.iter().any(|a| a == "--loopback-low") {
+        run_loopback_mode_capture_with(true).map(|s| {
+            println!("{s}");
+        })
     } else if args.iter().any(|a| a == "--loopback") {
         run_loopback_mode()
     } else if args.iter().any(|a| a == "--net-recv") {
@@ -500,12 +504,18 @@ pub(crate) fn run_local_loop_mode_capture() -> Result<String, String> {
 }
 
 pub(crate) fn run_loopback_mode_capture() -> Result<String, String> {
+    run_loopback_mode_capture_with(false)
+}
+
+/// `low_latency = true` dùng OpenH264 thay cho MFT của Windows để kiểm chứng
+/// đường giải mã độ trễ thấp trong bài kiểm tra vòng lặp cục bộ.
+pub(crate) fn run_loopback_mode_capture_with(low_latency: bool) -> Result<String, String> {
     let key = derive_session_key(b"twinscreen-loopback-test-secret").map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let mut capture = DxgiCapture::new().map_err(|e| e.to_string())?;
     let (w, h) = capture.size();
     let mut encoder = MfH264Encoder::new(w, h, 60, 8_000_000).map_err(|e| e.to_string())?;
-    let mut decoder = MfH264Decoder::new().map_err(|e| e.to_string())?;
+    let mut decoder = H264Decoder::new(low_latency).map_err(|e| e.to_string())?;
     let mut reasm = Reassembler::new(60);
     let mut captured: u32 = 0;
     let mut encoded: u32 = 0;
@@ -650,6 +660,7 @@ pub(crate) fn run_net_recv_capture(
     pin: &str,
     idle_seconds: u64,
     cancel: &std::sync::atomic::AtomicBool,
+    low_latency: bool,
 ) -> Result<String, String> {
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
@@ -664,7 +675,7 @@ pub(crate) fn run_net_recv_capture(
     let mut addr_sent = false;
     let mut displayed: u32 = 0;
     let mut reasm = Reassembler::new(60);
-    let mut decoder: Option<MfH264Decoder> = None;
+    let mut decoder: Option<H264Decoder> = None;
     let mut packets: u32 = 0;
     let mut reassembled: u32 = 0;
     let mut decoded: u32 = 0;
@@ -805,7 +816,7 @@ pub(crate) fn run_net_recv_capture(
                 if let Some(f) = reasm.push_packet(&dec_pkt) {
                     reassembled += 1;
                     if decoder.is_none() {
-                        decoder = MfH264Decoder::new().ok();
+                        decoder = H264Decoder::new(low_latency).ok();
                     }
                     if let Some(dec) = decoder.as_mut() {
                         let dp = twinscreen_platform::EncodedPacket {
@@ -889,6 +900,7 @@ fn run_net_recv_mode(args: &[String]) -> Result<(), String> {
         "twinscreen-loopback-test-secret",
         30,
         &recv_cancel,
+        args.iter().any(|a| a == "--low-latency"),
     )?;
     println!("{summary}");
     Ok(())
@@ -1684,5 +1696,22 @@ mod input_diag_tests {
         for line in tail.iter().rev() {
             eprintln!("INPUTLOG {line}");
         }
+    }
+
+    /// Kiểm tra vòng lặp đầy đủ (chụp DXGI -> H.264 -> UDP -> ráp mảnh -> giải mã)
+    /// với bộ giải mã Media Foundation. Cần máy có màn hình đang hoạt động.
+    #[test]
+    #[ignore = "can DXGI + man hinh that"]
+    fn loopback_mf() {
+        let s = super::run_loopback_mode_capture_with(false).expect("loopback MF");
+        println!("{s}");
+    }
+
+    /// Như trên nhưng dùng bộ giải mã độ trễ thấp OpenH264.
+    #[test]
+    #[ignore = "can DXGI + man hinh that"]
+    fn loopback_low_latency() {
+        let s = super::run_loopback_mode_capture_with(true).expect("loopback OpenH264");
+        println!("{s}");
     }
 }
