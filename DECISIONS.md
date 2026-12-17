@@ -319,3 +319,22 @@ cộng thêm 0–16 ms độ trễ trước mỗi khung dù `AcquireNextFrame` �
 **Hệ quả:** giao diện tiếng Việt hiển thị đúng trở lại. Độ trễ thêm do lập lịch gửi giảm
 0–16 ms; độ trễ codec phần mềm 18 frame vẫn là giới hạn của MFT software trên máy dev.
 [CẦN NGƯỜI TEST] đo lại cảm giác kéo thả trên hai máy thật.
+
+---
+
+## D025 — Chia mảnh gói hình con trỏ, đệm nhận 64 KB, không sập phiên vì gói lớn
+
+**Bối cảnh:** bản 0.2.29/0.2.30 gửi toàn bộ ảnh con trỏ thật (32×32×4 ≈ 4 KB, có thể tới 16 KB)
+trong một datagram UDP, còn máy nhận chỉ có đệm 1.264 byte. Windows trả
+`WSAEMSGSIZE (10040)` và phiên nhận dừng ngay với thông báo
+"recv UDP: A message sent on a datagram socket was larger than the internal message buffer...".
+
+**Quyết định:**
+1. Gói `TSC2` chia mảnh ≤1000 byte: `id(4) w(2) h(2) hx(2) hy(2) mảnh(2) tổng(2) + dữ liệu`;
+   máy nhận ghép lại theo `shape_id`, chỉ nhận ảnh ≤256×256.
+2. Đệm `recv_from` của máy nhận tăng lên 65.536 byte (tối đa datagram UDP) để tương thích
+   cả bản gửi cũ chưa chia mảnh.
+3. Lỗi `WSAEMSGSIZE (10040)` chỉ bỏ gói và nghe tiếp, không kết thúc phiên.
+
+**Hệ quả:** hết lỗi 10040 ở máy phụ. Hai máy nên cùng cập nhật v0.2.31; máy nhận 0.2.31 vẫn
+chịu được máy gửi cũ, nhưng máy nhận 0.2.30 thì không.

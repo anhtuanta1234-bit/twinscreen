@@ -667,7 +667,13 @@ pub(crate) fn run_net_recv_capture(
     let mut packets: u32 = 0;
     let mut reassembled: u32 = 0;
     let mut decoded: u32 = 0;
-    let mut buf = vec![0u8; UDP_MAX_TOTAL + 64];
+    // Đệm nhận tối đa của một datagram UDP (65507 byte). Gói hình bị giới hạn
+    // 1200 byte, nhưng gói hình con trỏ TSC2 có thể lớn hơn nếu một máy khác
+    // gửi chưa chia mảnh; đệm nhỏ từng gây lỗi WSAEMSGSIZE (10040).
+    let mut buf = vec![0u8; 65_536];
+    // Ghép các mảnh TSC2 theo shape_id (mỗi mảnh ≤ 1000 byte để vừa MTU).
+    let mut shape_frags: std::collections::HashMap<u32, Vec<Option<Vec<u8>>>> =
+        std::collections::HashMap::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut last_packet = std::time::Instant::now();
     let mut ended_reason = "hết thời gian nghe";
@@ -692,33 +698,61 @@ pub(crate) fn run_net_recv_capture(
                         .addr_tx
                         .send(std::net::SocketAddr::new(addr.ip(), 9998));
                 }
-                if n >= 16 && &buf[..4] == b"TSC2" {
-                    // Hình con trỏ thật từ máy chính: id, w, h, hotspot, BGRA.
+                if n >= 20 && &buf[..4] == b"TSC2" {
+                    // Hình con trỏ thật từ máy chính, chia mảnh:
+                    // id(4) w(2) h(2) hx(2) hy(2) mảnh(2) tổng(2) + dữ liệu.
                     let id = u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
                     let w = u16::from_le_bytes(buf[8..10].try_into().unwrap_or([0; 2])) as u32;
                     let h = u16::from_le_bytes(buf[10..12].try_into().unwrap_or([0; 2])) as u32;
                     let hx = u16::from_le_bytes(buf[12..14].try_into().unwrap_or([0; 2])) as i32;
                     let hy = u16::from_le_bytes(buf[14..16].try_into().unwrap_or([0; 2])) as i32;
+                    let idx = u16::from_le_bytes(buf[16..18].try_into().unwrap_or([0; 2])) as usize;
+                    let count =
+                        u16::from_le_bytes(buf[18..20].try_into().unwrap_or([0; 2])) as usize;
                     let need = (w * h * 4) as usize;
-                    if id != 0
-                        && w > 0
-                        && h > 0
-                        && n >= 16 + need
-                        && let Ok(mut m) = cursor_shapes.lock()
-                    {
-                        if m.len() >= 64 {
-                            m.clear();
+                    let ok_meta =
+                        id != 0 && w > 0 && h > 0 && w <= 256 && h <= 256 && need <= 256 * 256 * 4;
+                    if ok_meta && count > 0 && count <= 256 && idx < count {
+                        let completed = {
+                            let entry = shape_frags.entry(id).or_insert_with(|| vec![None; count]);
+                            if entry.len() != count {
+                                *entry = vec![None; count];
+                            }
+                            entry[idx] = Some(buf[20..n].to_vec());
+                            if entry.iter().all(Option::is_some) {
+                                let mut data = Vec::with_capacity(need);
+                                for part in entry.iter().flatten() {
+                                    data.extend_from_slice(part);
+                                }
+                                data.truncate(need);
+                                Some(data)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(data) = completed {
+                            if data.len() == need
+                                && let Ok(mut m) = cursor_shapes.lock()
+                            {
+                                if m.len() >= 64 {
+                                    m.clear();
+                                }
+                                m.insert(
+                                    id,
+                                    std::sync::Arc::new(display::CursorShape {
+                                        w,
+                                        h,
+                                        hx,
+                                        hy,
+                                        bgra: data,
+                                    }),
+                                );
+                            }
+                            shape_frags.remove(&id);
                         }
-                        m.insert(
-                            id,
-                            std::sync::Arc::new(display::CursorShape {
-                                w,
-                                h,
-                                hx,
-                                hy,
-                                bgra: buf[16..16 + need].to_vec(),
-                            }),
-                        );
+                        if shape_frags.len() > 64 {
+                            shape_frags.clear();
+                        }
                     }
                     continue;
                 }
@@ -818,6 +852,9 @@ pub(crate) fn run_net_recv_capture(
                 }
                 continue;
             }
+            // WSAEMSGSIZE (10040): datagram lớn hơn đệm — bỏ gói và nghe tiếp,
+            // không được làm sập cả phiên chỉ vì một gói lạ.
+            Err(ref e) if e.raw_os_error() == Some(10040) => continue,
             Err(e) => return Err(format!("recv UDP: {e}")),
         }
     }
@@ -1213,15 +1250,23 @@ fn spawn_cursor_sender(
             if let Some(img) = &shape_img
                 && (shape_sent_at.elapsed() >= Duration::from_millis(800))
             {
-                let mut sp = Vec::with_capacity(16 + img.bgra.len());
-                sp.extend_from_slice(b"TSC2");
-                sp.extend_from_slice(&shape_id.to_le_bytes());
-                sp.extend_from_slice(&img.w.to_le_bytes());
-                sp.extend_from_slice(&img.h.to_le_bytes());
-                sp.extend_from_slice(&img.hx.to_le_bytes());
-                sp.extend_from_slice(&img.hy.to_le_bytes());
-                sp.extend_from_slice(&img.bgra);
-                let _ = sock.send_to(&sp, &target);
+                // Chia mảnh ≤1000 byte: một datagram 4–16 KB sẽ vượt MTU, dễ mất
+                // và từng gây lỗi WSAEMSGSIZE ở máy nhận.
+                const CHUNK: usize = 1000;
+                let count = img.bgra.len().div_ceil(CHUNK).max(1);
+                for (idx, part) in img.bgra.chunks(CHUNK).enumerate() {
+                    let mut sp = Vec::with_capacity(20 + part.len());
+                    sp.extend_from_slice(b"TSC2");
+                    sp.extend_from_slice(&shape_id.to_le_bytes());
+                    sp.extend_from_slice(&img.w.to_le_bytes());
+                    sp.extend_from_slice(&img.h.to_le_bytes());
+                    sp.extend_from_slice(&img.hx.to_le_bytes());
+                    sp.extend_from_slice(&img.hy.to_le_bytes());
+                    sp.extend_from_slice(&(idx as u16).to_le_bytes());
+                    sp.extend_from_slice(&(count as u16).to_le_bytes());
+                    sp.extend_from_slice(part);
+                    let _ = sock.send_to(&sp, &target);
+                }
                 shape_sent_at = std::time::Instant::now();
             }
             let fx = (pt.x - ox) as f32 / ow;
