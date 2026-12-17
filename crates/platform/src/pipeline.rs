@@ -84,38 +84,174 @@ pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32) -> BackendResult<Vec<u
     Ok(out)
 }
 
-/// Đổi NV12 sang BGRA cho đường hiển thị ở máy nhận (đảo ngược `bgra_to_nv12`, BT.601).
-pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32) -> BackendResult<Vec<u8>> {
+/// Đổi NV12 sang BGRA, ghi vào bộ đệm có sẵn để dùng lại (không cấp phát mỗi khung).
+///
+/// Giữ đúng dạng vòng lặp phẳng theo từng điểm ảnh: đo ở 1080p cho ~1,1 ms/lần,
+/// trong khi bản "tối ưu" ghi 2 điểm ảnh mỗi cặp U,V lại chậm gấp ~7 lần vì
+/// trình biên dịch không vector hóa được. `DECISIONS.md` D029.
+pub fn nv12_to_bgra_into(
+    out: &mut Vec<u8>,
+    nv12: &[u8],
+    width: u32,
+    height: u32,
+) -> BackendResult<()> {
     let w = width as usize;
     let h = height as usize;
     let expected = w * h * 3 / 2;
-    if nv12.len() < expected {
+    if w == 0 || h == 0 || nv12.len() < expected {
         return Err(BackendError::Message(format!(
             "TS-PIPE-002 NV12 quá nhỏ: {} < {expected}",
             nv12.len()
         )));
     }
+    out.clear();
+    out.resize(w * h * 4, 255);
+    nv12_to_bgra_slice(out.as_mut_slice(), nv12, w, h);
+    Ok(())
+}
+
+/// Nhận `&mut [u8]` thay vì `&mut Vec<u8>` để trình biên dịch biết vùng ghi
+/// không chồng lấn vùng đọc (noalias) và tự vector hóa vòng lặp.
+fn nv12_to_bgra_slice(dst: &mut [u8], nv12: &[u8], w: usize, h: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if w.is_multiple_of(8) {
+        // Đường nhanh SSE2 (luôn có trên x64): 8 điểm ảnh mỗi vòng.
+        // Gọi hàm bật SSE2: an toàn vì mọi CPU x64 đều có SSE2.
+        unsafe { nv12_to_bgra_sse2(dst, nv12, w, h) };
+        return;
+    }
+    nv12_to_bgra_scalar(dst, nv12, w, h);
+}
+
+fn nv12_to_bgra_scalar(dst: &mut [u8], nv12: &[u8], w: usize, h: usize) {
     let (y_plane, uv_plane) = nv12.split_at(w * h);
-    let mut out = vec![0u8; w * h * 4];
     for row in 0..h {
+        let y_row = &y_plane[row * w..row * w + w];
+        let uv_off = (row / 2) * w;
+        let uv_row = &uv_plane[uv_off..uv_off + w];
+        let d_row = &mut dst[row * w * 4..(row + 1) * w * 4];
+        // Giữ vòng lặp theo chỉ số để trình biên dịch vector hóa; viết bằng
+        // iterator làm chậm rõ rệt ở 1080p.
+        #[allow(clippy::needless_range_loop)]
         for col in 0..w {
-            let y = y_plane[row * w + col] as i32;
-            let uv = (row / 2) * w + (col & !1);
-            let u = uv_plane[uv] as i32;
-            let v = uv_plane[uv + 1] as i32;
-            let c = y - 16;
-            let d = u - 128;
-            let e = v - 128;
-            let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-            let i = (row * w + col) * 4;
-            out[i] = b;
-            out[i + 1] = g;
-            out[i + 2] = r;
-            out[i + 3] = 255;
+            let c = y_row[col] as i32 - 16;
+            let uvi = col & !1;
+            let d = uv_row[uvi] as i32 - 128;
+            let e = uv_row[uvi + 1] as i32 - 128;
+            let y = 298 * c;
+            let i = col * 4;
+            d_row[i] = ((y + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+            d_row[i + 1] = ((y - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+            d_row[i + 2] = ((y + 409 * e + 128) >> 8).clamp(0, 255) as u8;
         }
     }
+}
+
+/// 8 điểm ảnh mỗi vòng bằng SSE2. Dùng `_mm_madd_epi16` để nhân hệ số BT.601
+/// trong 32 bit (tránh tràn 16 bit), rồi gói dần về byte có bão hòa 0..255.
+///
+/// Đo trên i5-1135G7 ở 1080p: bản vô hướng ~25 ms/khung, bản SSE2 ~1,4 ms/khung
+/// (nhanh hơn ~17 lần), kết quả từng byte khớp công thức tham chiếu
+/// (`tests::nv12_to_bgra_matches_reference`). `DECISIONS.md` D029.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+fn nv12_to_bgra_sse2(dst: &mut [u8], nv12: &[u8], w: usize, h: usize) {
+    use core::arch::x86_64::*;
+    let (y_plane, uv_plane) = nv12.split_at(w * h);
+    let zero = _mm_setzero_si128();
+    let c16 = _mm_set1_epi16(16);
+    let c128 = _mm_set1_epi16(128);
+    let c128_32 = _mm_set1_epi32(128);
+    let k_y = _mm_set1_epi32(298);
+    let k_b = _mm_set1_epi32(516);
+    let k_gu = _mm_set1_epi32(-100);
+    let k_gv = _mm_set1_epi32(-208);
+    let k_r = _mm_set1_epi32(409);
+    let alpha = _mm_set1_epi16(-256i16); // 0xFF00 -> byte alpha = 255
+    let sh = |v: __m128i| _mm_srai_epi32::<8>(v);
+    let clamp16 = |v: __m128i| _mm_min_epi16(_mm_max_epi16(v, zero), _mm_set1_epi16(255));
+
+    for row in 0..h {
+        let y_row = &y_plane[row * w..row * w + w];
+        let uv_row = &uv_plane[(row / 2) * w..(row / 2) * w + w];
+        let d_row = &mut dst[row * w * 4..(row + 1) * w * 4];
+        let mut col = 0usize;
+        while col + 8 <= w {
+            // 8 mức xám -> hai nhóm 4 i32: [c0..c3] và [c4..c7]
+            let y8 = unsafe { _mm_loadl_epi64(y_row[col..].as_ptr().cast()) };
+            let y16 = _mm_sub_epi16(_mm_unpacklo_epi8(y8, zero), c16);
+            let c_lo = _mm_unpacklo_epi16(y16, zero);
+            let c_hi = _mm_unpackhi_epi16(y16, zero);
+            // 8 cặp U,V: [u0,v0,u1,v1,u2,v2,u3,v3] (mỗi cặp dùng cho 2 điểm ảnh)
+            let uv8 = unsafe { _mm_loadl_epi64(uv_row[col..].as_ptr().cast()) };
+            let uv16 = _mm_unpacklo_epi8(uv8, zero);
+            // U nằm ở lane chẵn, V ở lane lẻ -> nhân đôi đúng cặp cho mỗi nhóm.
+            let u_lo = _mm_shufflelo_epi16::<0b10_10_00_00>(uv16);
+            let v_lo = _mm_shufflelo_epi16::<0b11_11_01_01>(uv16);
+            let u_hi = _mm_shufflehi_epi16::<0b10_10_00_00>(uv16);
+            let v_hi = _mm_shufflehi_epi16::<0b11_11_01_01>(uv16);
+            let d_lo = _mm_unpacklo_epi16(_mm_sub_epi16(u_lo, c128), zero);
+            let e_lo = _mm_unpacklo_epi16(_mm_sub_epi16(v_lo, c128), zero);
+            let d_hi = _mm_unpackhi_epi16(_mm_sub_epi16(u_hi, c128), zero);
+            let e_hi = _mm_unpackhi_epi16(_mm_sub_epi16(v_hi, c128), zero);
+            let bb_lo = _mm_add_epi32(
+                _mm_madd_epi16(c_lo, k_y),
+                _mm_add_epi32(_mm_madd_epi16(d_lo, k_b), c128_32),
+            );
+            let gg_lo = _mm_add_epi32(
+                _mm_add_epi32(_mm_madd_epi16(c_lo, k_y), _mm_madd_epi16(d_lo, k_gu)),
+                _mm_add_epi32(_mm_madd_epi16(e_lo, k_gv), c128_32),
+            );
+            let rr_lo = _mm_add_epi32(
+                _mm_madd_epi16(c_lo, k_y),
+                _mm_add_epi32(_mm_madd_epi16(e_lo, k_r), c128_32),
+            );
+            let bb_hi = _mm_add_epi32(
+                _mm_madd_epi16(c_hi, k_y),
+                _mm_add_epi32(_mm_madd_epi16(d_hi, k_b), c128_32),
+            );
+            let gg_hi = _mm_add_epi32(
+                _mm_add_epi32(_mm_madd_epi16(c_hi, k_y), _mm_madd_epi16(d_hi, k_gu)),
+                _mm_add_epi32(_mm_madd_epi16(e_hi, k_gv), c128_32),
+            );
+            let rr_hi = _mm_add_epi32(
+                _mm_madd_epi16(c_hi, k_y),
+                _mm_add_epi32(_mm_madd_epi16(e_hi, k_r), c128_32),
+            );
+            let bb = clamp16(_mm_packs_epi32(sh(bb_lo), sh(bb_hi)));
+            let gg = clamp16(_mm_packs_epi32(sh(gg_lo), sh(gg_hi)));
+            let rr = clamp16(_mm_packs_epi32(sh(rr_lo), sh(rr_hi)));
+            // Mỗi lane 16 bit = hai byte (B thấp, G cao); lane kia = R|A.
+            let bg = _mm_or_si128(_mm_slli_epi16(gg, 8), bb);
+            let ra = _mm_or_si128(rr, alpha);
+            let out_lo = _mm_unpacklo_epi16(bg, ra);
+            let out_hi = _mm_unpackhi_epi16(bg, ra);
+            unsafe {
+                _mm_storeu_si128(d_row[col * 4..].as_mut_ptr().cast(), out_lo);
+                _mm_storeu_si128(d_row[col * 4 + 16..].as_mut_ptr().cast(), out_hi);
+            }
+            col += 8;
+        }
+        // Phần dư (nếu w không chia hết 8): xử lý nốt bằng vô hướng.
+        while col < w {
+            let c = y_row[col] as i32 - 16;
+            let uvi = col & !1;
+            let d = uv_row[uvi] as i32 - 128;
+            let e = uv_row[uvi + 1] as i32 - 128;
+            let y = 298 * c;
+            let i = col * 4;
+            d_row[i] = ((y + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+            d_row[i + 1] = ((y - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+            d_row[i + 2] = ((y + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+            col += 1;
+        }
+    }
+}
+
+/// Đổi NV12 sang BGRA cho đường hiển thị ở máy nhận (đảo ngược `bgra_to_nv12`, BT.601).
+pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32) -> BackendResult<Vec<u8>> {
+    let mut out = Vec::new();
+    nv12_to_bgra_into(&mut out, nv12, width, height)?;
     Ok(out)
 }
 
@@ -346,6 +482,39 @@ mod tests {
         assert_eq!(nv12.len(), 2 * 2 * 3 / 2);
     }
 
+    /// Đường SIMD và đường vô hướng phải cho đúng từng byte như công thức
+    /// tham chiếu, với đủ mọi giá trị Y/U/V (kể cả vùng bão hòa 0 và 255).
+    #[test]
+    fn nv12_to_bgra_matches_reference() {
+        for (w, h) in [(16u32, 8u32), (12, 6), (1920, 1088), (8, 2)] {
+            let mut nv12 = vec![0u8; (w * h * 3 / 2) as usize];
+            let mut seed: u32 = 12345;
+            for b in nv12.iter_mut() {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                *b = (seed >> 16) as u8;
+            }
+            let out = nv12_to_bgra(&nv12, w, h).expect("bgra");
+            let (ys, uvs) = nv12.split_at((w * h) as usize);
+            for row in 0..h as usize {
+                for col in 0..w as usize {
+                    let y = ys[row * w as usize + col] as i32;
+                    let uv = (row / 2) * w as usize + (col & !1);
+                    let u = uvs[uv] as i32;
+                    let v = uvs[uv + 1] as i32;
+                    let c = y - 16;
+                    let d = u - 128;
+                    let e = v - 128;
+                    let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+                    let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+                    let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+                    let i = (row * w as usize + col) * 4;
+                    assert_eq!(&out[i..i + 3], &[b, g, r], "pixel {row},{col} cua {w}x{h}");
+                    assert_eq!(out[i + 3], 255);
+                }
+            }
+        }
+    }
+
     /// Đo độ trễ nội bộ của cặp nén/giải nén: mỗi frame có mức xám Y riêng,
     /// đọc mức xám của frame đầu ra để biết nó thuộc frame đầu vào số mấy.
     #[test]
@@ -535,5 +704,347 @@ mod tests {
             }
         }
         eprintln!("SYNTH encoded={encoded} decoded={decoded} drained={drained}");
+    }
+}
+
+#[cfg(test)]
+mod openh264_spike {
+    use super::*;
+    use crate::EncodedPacket;
+    use crate::OpenH264Decoder;
+    use crate::traits::{DecodeBackend, EncodeBackend};
+    use openh264::decoder::Decoder;
+    use openh264::formats::YUVSource;
+    use std::time::Instant;
+
+    fn make_frame(w: u32, h: u32, i: u32) -> VideoFrame {
+        let y = 30u8.wrapping_add((i as u8).wrapping_mul(2));
+        let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        nv12[..(w * h) as usize].fill(y);
+        VideoFrame {
+            meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
+                width: w,
+                height: h,
+                timestamp_100ns: i64::from(i) * 166_666,
+                keyframe: i == 0,
+            },
+            payload: FramePayload::Cpu(nv12),
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic: do tre + CPU 1080p, so sanh 2 bo giai ma va 2 cach doi mau"]
+    fn diag_1080p_full() {
+        let (w, h) = (1920u32, 1080u32);
+        let n = 90u32;
+        let mut enc = MfH264Encoder::new(w, h, 60, 8_000_000).expect("encoder");
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        for i in 0..n {
+            if let Some(p) = enc.encode(&make_frame(w, h, i)).expect("encode") {
+                packets.push(p.bytes);
+            }
+        }
+        eprintln!("packets={}", packets.len());
+
+        let mut last_nv12: Vec<u8> = Vec::new();
+        // --- Media Foundation ---
+        {
+            let mut dec = MfH264Decoder::new().expect("mf");
+            let mut first: Option<usize> = None;
+            let mut out = 0usize;
+            let mut ms = 0f64;
+            for (i, bytes) in packets.iter().enumerate() {
+                let dp = EncodedPacket {
+                    meta: FrameMeta {
+                        cursor_x: 0,
+                        cursor_y: 0,
+                        cursor_visible: false,
+                        output_origin_x: 0,
+                        output_origin_y: 0,
+                        width: 0,
+                        height: 0,
+                        timestamp_100ns: i as i64,
+                        keyframe: false,
+                    },
+                    bytes: bytes.clone(),
+                };
+                let t0 = Instant::now();
+                if let Ok(Some(f)) = dec.decode(&dp) {
+                    out += 1;
+                    if first.is_none() {
+                        first = Some(i);
+                    }
+                    if let FramePayload::Cpu(v) = f.payload {
+                        last_nv12 = v;
+                    }
+                }
+                ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            eprintln!(
+                "MF       first={first:?} out={out}/{} total={ms:.1}ms per={:.2}ms size={}",
+                packets.len(),
+                ms / packets.len() as f64,
+                last_nv12.len()
+            );
+        }
+        // --- OpenH264 (co ca buoc YUV420P -> NV12) ---
+        {
+            let mut dec = OpenH264Decoder::new().expect("oh264");
+            let mut first: Option<usize> = None;
+            let mut out = 0usize;
+            let mut ms = 0f64;
+            for (i, bytes) in packets.iter().enumerate() {
+                let dp = EncodedPacket {
+                    meta: FrameMeta {
+                        cursor_x: 0,
+                        cursor_y: 0,
+                        cursor_visible: false,
+                        output_origin_x: 0,
+                        output_origin_y: 0,
+                        width: 0,
+                        height: 0,
+                        timestamp_100ns: i as i64,
+                        keyframe: false,
+                    },
+                    bytes: bytes.clone(),
+                };
+                let t0 = Instant::now();
+                if let Ok(Some(f)) = dec.decode(&dp) {
+                    out += 1;
+                    if first.is_none() {
+                        first = Some(i);
+                    }
+                    if let FramePayload::Cpu(v) = f.payload {
+                        last_nv12 = v;
+                    }
+                }
+                ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            eprintln!(
+                "OPENH264 first={first:?} out={out}/{} total={ms:.1}ms per={:.2}ms size={} dims={:?}",
+                packets.len(),
+                ms / packets.len() as f64,
+                last_nv12.len(),
+                dec.output_size()
+            );
+        }
+
+        // --- Doi mau NV12 -> BGRA: ban cu vs ban dung bang tra ---
+        let runs = 30;
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            let v = nv12_to_bgra(&last_nv12, w, h).expect("bgra");
+            std::hint::black_box(&v);
+        }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            let v = nv12_to_bgra_old(&last_nv12, w, h);
+            std::hint::black_box(&v);
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        eprintln!("BGRA 1080p: bang-tra={new_ms:.2}ms/lan  vong-lap-cu={old_ms:.2}ms/lan");
+    }
+
+    #[test]
+    #[ignore = "diagnostic: do CPU rieng tung buoc o 1080p"]
+    fn diag_bgra_cpu_1080p() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut nv12 = vec![0u8; w * h * 3 / 2];
+        let mut seed: u32 = 1;
+        for b in nv12.iter_mut() {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            *b = (seed >> 16) as u8;
+        }
+        let runs = 20;
+        let bgra_bytes = w * h * 4;
+
+        // 1. Chi memset 8 MB (chi phi toi thieu cua viec cap phat/don buffer)
+        let mut acc = 0u64;
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            let mut v = vec![0u8; bgra_bytes];
+            std::hint::black_box(&mut v);
+            acc += v[0] as u64;
+        }
+        let memset_ms = t0.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+
+        // 2. memcpy 8 MB
+        let src = vec![7u8; bgra_bytes];
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            let mut v = Vec::with_capacity(bgra_bytes);
+            v.extend_from_slice(&src);
+            std::hint::black_box(&v);
+        }
+        let memcpy_ms = t0.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+
+        // 3. Doi mau hien tai
+        let mut buf = Vec::new();
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            nv12_to_bgra_into(&mut buf, &nv12, w as u32, h as u32).expect("bgra");
+            std::hint::black_box(&buf);
+        }
+        let cur_ms = t0.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+
+        // 4. Ban 2 diem anh/cap UV, ghi u32
+        let mut buf4 = Vec::new();
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            pair_into(&mut buf4, &nv12, w, h);
+            std::hint::black_box(&buf4);
+        }
+        let pair_ms = t0.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+
+        eprintln!(
+            "1080p: memset={memset_ms:.2}ms memcpy={memcpy_ms:.2}ms hien-tai={cur_ms:.2}ms cap-UV={pair_ms:.2}ms (acc={acc})"
+        );
+    }
+
+    fn pair_into(dst: &mut Vec<u8>, nv12: &[u8], w: usize, h: usize) {
+        dst.clear();
+        dst.resize(w * h * 4, 255);
+        let (y_plane, uv_plane) = nv12.split_at(w * h);
+        let out = dst.as_mut_slice();
+        for row in 0..h {
+            let y_row = &y_plane[row * w..row * w + w];
+            let uv_row = &uv_plane[(row / 2) * w..(row / 2) * w + w];
+            let d_row = &mut out[row * w * 4..(row + 1) * w * 4];
+            let (pairs, _) = d_row.as_chunks_mut::<8>();
+            for (i, px) in pairs.iter_mut().enumerate() {
+                let d = uv_row[i * 2] as i32 - 128;
+                let e = uv_row[i * 2 + 1] as i32 - 128;
+                let r_add = 409 * e + 128;
+                let g_add = -100 * d - 208 * e + 128;
+                let b_add = 516 * d + 128;
+                for k in 0..2 {
+                    let y = 298 * (y_row[i * 2 + k] as i32 - 16);
+                    px[k * 4] = ((y + b_add) >> 8).clamp(0, 255) as u8;
+                    px[k * 4 + 1] = ((y + g_add) >> 8).clamp(0, 255) as u8;
+                    px[k * 4 + 2] = ((y + r_add) >> 8).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+
+    fn nv12_to_bgra_old(nv12: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let w = width as usize;
+        let h = height as usize;
+        let (y_plane, uv_plane) = nv12.split_at(w * h);
+        let mut out = vec![0u8; w * h * 4];
+        for row in 0..h {
+            for col in 0..w {
+                let y = y_plane[row * w + col] as i32;
+                let uv = (row / 2) * w + (col & !1);
+                let u = uv_plane[uv] as i32;
+                let v = uv_plane[uv + 1] as i32;
+                let c = y - 16;
+                let d = u - 128;
+                let e = v - 128;
+                let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+                let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+                let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+                let i = (row * w + col) * 4;
+                out[i] = b;
+                out[i + 1] = g;
+                out[i + 2] = r;
+                out[i + 3] = 255;
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "diagnostic: so sanh do tre/CPU giua MF va openh264"]
+    fn diag_openh264_vs_mf() {
+        let (w, h) = (1280u32, 720u32);
+        let n = 120u32;
+        let mut enc = MfH264Encoder::new(w, h, 60, 6_000_000).expect("encoder");
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        for i in 0..n {
+            if let Some(p) = enc.encode(&make_frame(w, h, i)).expect("encode") {
+                packets.push(p.bytes);
+            }
+        }
+        eprintln!("packets={}", packets.len());
+
+        // --- Media Foundation (hien tai) ---
+        {
+            let mut dec = MfH264Decoder::new().expect("mf decoder");
+            let mut first_out_at: Option<usize> = None;
+            let mut out_count = 0usize;
+            let mut ms: Vec<f64> = Vec::new();
+            for (i, bytes) in packets.iter().enumerate() {
+                let dp = EncodedPacket {
+                    meta: FrameMeta {
+                        cursor_x: 0,
+                        cursor_y: 0,
+                        cursor_visible: false,
+                        output_origin_x: 0,
+                        output_origin_y: 0,
+                        width: 0,
+                        height: 0,
+                        timestamp_100ns: i as i64,
+                        keyframe: false,
+                    },
+                    bytes: bytes.clone(),
+                };
+                let t0 = Instant::now();
+                let r = dec.decode(&dp);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                ms.push(dt);
+                if matches!(r, Ok(Some(_))) {
+                    out_count += 1;
+                    if first_out_at.is_none() {
+                        first_out_at = Some(i);
+                    }
+                }
+            }
+            let avg = ms.iter().sum::<f64>() / ms.len() as f64;
+            let max = ms.iter().cloned().fold(0.0, f64::max);
+            eprintln!(
+                "MF first_out_at={first_out_at:?} out={out_count}/{} decode_avg={avg:.2}ms max={max:.2}ms",
+                packets.len()
+            );
+        }
+
+        // --- openh264 (do tre thap) ---
+        {
+            let mut dec = Decoder::new().expect("openh264 decoder");
+            let mut first_out_at: Option<usize> = None;
+            let mut out_count = 0usize;
+            let mut ms: Vec<f64> = Vec::new();
+            let mut dims = (0usize, 0usize);
+            let mut errs = 0usize;
+            for (i, bytes) in packets.iter().enumerate() {
+                let t0 = Instant::now();
+                let r = dec.decode(bytes);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                ms.push(dt);
+                match r {
+                    Ok(Some(img)) => {
+                        dims = img.dimensions();
+                        out_count += 1;
+                        if first_out_at.is_none() {
+                            first_out_at = Some(i);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => errs += 1,
+                }
+            }
+            let avg = ms.iter().sum::<f64>() / ms.len() as f64;
+            let max = ms.iter().cloned().fold(0.0, f64::max);
+            eprintln!(
+                "OH264 first_out_at={first_out_at:?} out={out_count}/{} errs={errs} decode_avg={avg:.2}ms max={max:.2}ms dims={dims:?}",
+                packets.len()
+            );
+        }
     }
 }

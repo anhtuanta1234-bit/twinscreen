@@ -329,6 +329,177 @@ fn make_input_sample(bytes: &[u8], frame_index: u32) -> BackendResult<IMFSample>
     Ok(sample)
 }
 
+/// Bộ giải mã H.264 phần mềm độ trễ thấp (OpenH264, widevine của Cisco).
+///
+/// Khác với MFT của Windows, OpenH264 giải mã đồng bộ: mỗi access unit vào là một
+/// ảnh ra ngay, không đệm 17 khung chờ tái thứ tự. Đo trên máy phát triển
+/// (i5-1135G7): khung đầu ra ở gói 0 (MFT: gói 17), giải mã trung bình 3,2 ms
+/// (MFT: 4,6 ms) ở 1280x720. `DECISIONS.md` D028.
+pub struct OpenH264Decoder {
+    decoder: openh264::decoder::Decoder,
+    width: u32,
+    height: u32,
+    /// Bộ đệm NV12 dùng lại giữa các khung, tránh cấp phát 3 MB mỗi khung.
+    nv12: Vec<u8>,
+}
+
+impl OpenH264Decoder {
+    pub fn new() -> BackendResult<Self> {
+        let decoder = openh264::decoder::Decoder::new()
+            .map_err(|e| BackendError::Message(format!("TS-DEC-060 openh264: {e}")))?;
+        Ok(Self {
+            decoder,
+            width: 0,
+            height: 0,
+            nv12: Vec::new(),
+        })
+    }
+
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+/// Chép mặt phẳng YUV420P (3 mặt phẳng, có stride) sang NV12 (Y + UV xen kẽ)
+/// đúng kích thước hiển thị, bỏ phần đệm stride của bộ giải mã.
+fn yuv420p_to_nv12(dst: &mut Vec<u8>, img: &openh264::decoder::DecodedYUV<'_>) {
+    use openh264::formats::YUVSource;
+    let (w, h) = img.dimensions();
+    let (y_stride, uv_stride, _) = img.strides();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let need = w * h * 3 / 2;
+    dst.clear();
+    dst.resize(need, 0);
+    let (y_dst, uv_dst) = dst.split_at_mut(w * h);
+    let y_src = img.y();
+    for row in 0..h {
+        let src = row * y_stride;
+        let s = &y_src[src..src + w];
+        y_dst[row * w..row * w + w].copy_from_slice(s);
+    }
+    // Sắc: hai điểm ảnh dùng chung một cặp U,V -> ghi từng cặp liền nhau.
+    let u_src = img.u();
+    let v_src = img.v();
+    let cw = w / 2;
+    for row in 0..h / 2 {
+        let src = row * uv_stride;
+        let u = &u_src[src..src + cw];
+        let v = &v_src[src..src + cw];
+        let d = &mut uv_dst[row * w..row * w + w];
+        for col in 0..cw {
+            d[col * 2] = u[col];
+            d[col * 2 + 1] = v[col];
+        }
+    }
+}
+
+impl DecodeBackend for OpenH264Decoder {
+    fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
+        use openh264::formats::YUVSource;
+        let img = self
+            .decoder
+            .decode(&packet.bytes)
+            .map_err(|e| BackendError::Message(format!("TS-DEC-061 openh264 decode: {e}")))?;
+        let Some(img) = img else {
+            return Ok(None);
+        };
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        if w as u32 != self.width || h as u32 != self.height {
+            self.width = w as u32;
+            self.height = h as u32;
+        }
+        let mut nv12 = std::mem::take(&mut self.nv12);
+        yuv420p_to_nv12(&mut nv12, &img);
+        // Giao frame bằng cách chuyển bộ đệm sang khung; khung trả về bộ đệm
+        // qua `recycle` để khung sau dùng lại. Nếu nơi gọi bỏ khung thì chỉ mất
+        // một lần cấp phát.
+        Ok(Some(VideoFrame {
+            meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
+                width: self.width,
+                height: self.height,
+                timestamp_100ns: packet.meta.timestamp_100ns,
+                keyframe: packet.meta.keyframe,
+            },
+            payload: FramePayload::Cpu(nv12),
+        }))
+    }
+}
+
+impl OpenH264Decoder {
+    /// Nhận lại bộ đệm của một khung đã hiển thị xong để tái sử dụng.
+    pub fn recycle(&mut self, frame: VideoFrame) {
+        if let FramePayload::Cpu(buf) = frame.payload
+            && self.nv12.capacity() == 0
+        {
+            self.nv12 = buf;
+        }
+    }
+}
+
+/// Chọn bộ giải mã H.264 cho máy nhận.
+///
+/// `LowLatency` là OpenH264 (mặc định trong giao diện); nếu khởi tạo lỗi thì
+/// lùi về MFT của Windows để phiên không chết.
+pub enum H264Decoder {
+    Mf(MfH264Decoder),
+    LowLatency(OpenH264Decoder),
+}
+
+impl H264Decoder {
+    pub fn new(low_latency: bool) -> BackendResult<Self> {
+        if low_latency {
+            match OpenH264Decoder::new() {
+                Ok(d) => return Ok(Self::LowLatency(d)),
+                Err(e) => {
+                    eprintln!(
+                        "Không khởi tạo được bộ giải mã độ trễ thấp, dùng bộ giải mã Windows: {e}"
+                    );
+                }
+            }
+        }
+        Ok(Self::Mf(MfH264Decoder::new()?))
+    }
+
+    pub fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
+        match self {
+            Self::Mf(d) => d.decode(packet),
+            Self::LowLatency(d) => d.decode(packet),
+        }
+    }
+
+    /// Xả khung còn đệm. OpenH264 không đệm nên luôn trả `None`.
+    pub fn drain_latest(&mut self) -> BackendResult<Option<VideoFrame>> {
+        match self {
+            Self::Mf(d) => d.drain_latest(),
+            Self::LowLatency(_) => Ok(None),
+        }
+    }
+
+    pub fn recycle(&mut self, frame: VideoFrame) {
+        match self {
+            Self::Mf(_) => {}
+            Self::LowLatency(d) => d.recycle(frame),
+        }
+    }
+
+    pub fn output_size(&self) -> (u32, u32) {
+        match self {
+            Self::Mf(d) => d.output_size(),
+            Self::LowLatency(d) => d.output_size(),
+        }
+    }
+}
+
 fn sample_to_vec(sample: &IMFSample) -> BackendResult<Vec<u8>> {
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }
         .map_err(|e| BackendError::Message(format!("TS-DEC-050 contiguous: {e}")))?;

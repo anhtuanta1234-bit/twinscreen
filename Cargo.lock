@@ -155,6 +155,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -198,6 +204,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -1351,6 +1359,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+]
+
+[[package]]
 name = "kuchikiki"
 version = "0.8.8-speedreader"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1454,6 +1472,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "nasm-rs"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "706bf8a5e8c8ddb99128c3291d31bd21f4bcde17f0f4c20ec678d85c74faa149"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -1625,6 +1652,27 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "openh264"
+version = "0.9.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a30840cd2b2cd6ae39af2544f66adf55357f68e0e4938a096fe0e9f8f412b59"
+dependencies = [
+ "openh264-sys2",
+ "wide",
+]
+
+[[package]]
+name = "openh264-sys2"
+version = "0.9.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8de206369120cab1be98e587adad1389e2ec00b63c62cdb3c13238000c1290a"
+dependencies = [
+ "cc",
+ "nasm-rs",
+ "walkdir",
+]
 
 [[package]]
 name = "option-ext"
@@ -2722,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-app"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "serde_json",
  "sha2 0.11.3",
@@ -2736,26 +2784,27 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-discovery"
-version = "0.2.33"
+version = "0.2.34"
 
 [[package]]
 name = "twinscreen-netcore"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "twinscreen-platform"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
+ "openh264",
  "thiserror 2.0.21",
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "twinscreen-proto"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "proptest",
  "reed-solomon-erasure",
@@ -2764,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-secure"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "aes-gcm",
  "hkdf 0.13.0",
@@ -2776,7 +2825,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-ui"
-version = "0.2.33"
+version = "0.2.34"
 
 [[package]]
 name = "typenum"
@@ -2964,6 +3013,15 @@ dependencies = [
  "thiserror 2.0.21",
  "windows 0.61.3",
  "windows-core 0.61.2",
+]
+
+[[package]]
+name = "wide"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]
