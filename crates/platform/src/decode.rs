@@ -28,6 +28,26 @@ pub struct MfH264Decoder {
     pending: std::collections::VecDeque<Vec<u8>>,
 }
 
+/// Đặt `CODECAPI_AVLowLatencyMode = TRUE` qua `ICodecAPI` nếu MFT hỗ trợ.
+///
+/// Bộ giải mã H.264 phần mềm của Windows dùng cờ này để bỏ đệm tái thứ tự
+/// nhiều khung; nếu MFT không hỗ trợ thì bỏ qua (không phải lỗi chí mạng).
+fn set_decoder_low_latency(transform: &IMFTransform) {
+    use windows::Win32::Media::MediaFoundation::{CODECAPI_AVLowLatencyMode, ICodecAPI};
+    use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
+
+    let Ok(codec) = transform.cast::<ICodecAPI>() else {
+        return;
+    };
+    let mut value = VARIANT::default();
+    unsafe {
+        let inner = &mut *value.Anonymous.Anonymous;
+        inner.vt = VT_BOOL;
+        inner.Anonymous.boolVal = windows::Win32::Foundation::VARIANT_BOOL(-1);
+    }
+    let _ = unsafe { codec.SetValue(&CODECAPI_AVLowLatencyMode, &value) };
+}
+
 impl MfH264Decoder {
     pub fn new() -> BackendResult<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
@@ -43,6 +63,10 @@ impl MfH264Decoder {
         {
             let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
+        // Bộ giải mã H.264 của Windows đọc cờ trễ thấp qua ICodecAPI
+        // (CODECAPI_AVLowLatencyMode) chứ không chỉ qua IMFAttributes: đặt cả hai
+        // trước SetInputType để giảm số khung đệm chờ tái thứ tự.
+        set_decoder_low_latency(&transform);
         let in_type = make_h264_input()?;
         unsafe { transform.SetInputType(0, &in_type, 0) }
             .map_err(|e| BackendError::Message(format!("TS-DEC-010 SetInputType: {e}")))?;

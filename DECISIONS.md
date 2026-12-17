@@ -296,6 +296,26 @@ frame_id(4) || frag_index(2) || reserved(2)` (little-endian).
 
 **Hệ quả:** hình dạng con trỏ (mũi tên/I-beam/tay) theo máy chính khi `TSC2` tới; nếu mất gói hình thì tạm dùng mũi tên dự phòng. Độ trễ codec 18 frame trên máy chỉ có MFT software vẫn còn; cần GPU/decoder async hoặc đường capture/render khác để tiến gần HDMI hơn. [CẦN NGƯỜI TEST] hai laptop thật.
 
+---
 
+## D024 — Sửa hỏng mã hoá giao diện, bỏ nhịp chờ 60fps, GOP dài hơn
 
+**Bối cảnh:** bản 0.2.29 hiển thị chữ kiểu "Thiáº¿t bá»‹" vì `crates/app/ui/index.html` bị
+`Get-Content`/`Set-Content` của PowerShell 5.1 đọc UTF-8 không BOM thành ANSI rồi ghi lại
+UTF-8 (đúng cảnh báo trong AGENTS.md). Ngoài ra vòng gửi hình chờ theo nhịp 60fps cố định,
+cộng thêm 0–16 ms độ trễ trước mỗi khung dù `AcquireNextFrame` đã chờ khung kế tiếp.
 
+**Quyết định:**
+1. Khôi phục `index.html` từ commit 9124406 (bản chưa hỏng), chỉ đổi nhãn phiên bản bằng Python
+   UTF-8; không dùng `Get-Content`/`Set-Content` cho tệp có tiếng Việt nữa. Kiểm tra lại exe:
+   có chuỗi `Thiết bị này` UTF-8, không có `Thiáº¿t`.
+2. Bỏ hẳn `next_tick`/`frame_interval`: gửi ngay khi capture trả khung, vì capture đã tự chờ
+   tối đa 16 ms. Không tăng tải vì bộ nén đồng bộ chặn vòng lặp.
+3. GOP 90 → 300 khung (5 giây @60fps) để bộ nén phần mềm ít khựng do keyframe lớn.
+4. Thử thêm `CODECAPI_AVLowLatencyMode` qua `ICodecAPI` trên decoder trước `SetInputType`
+   (bổ sung cho `MF_LOW_LATENCY` trên activate/transform). Đo lại `diag_codec_delay`:
+   vẫn `lags=18`, `DECDELAY first_out_at=Some(18)`; giữ lại vì đúng chuẩn và không gây hại.
+
+**Hệ quả:** giao diện tiếng Việt hiển thị đúng trở lại. Độ trễ thêm do lập lịch gửi giảm
+0–16 ms; độ trễ codec phần mềm 18 frame vẫn là giới hạn của MFT software trên máy dev.
+[CẦN NGƯỜI TEST] đo lại cảm giác kéo thả trên hai máy thật.

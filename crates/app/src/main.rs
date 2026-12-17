@@ -1307,7 +1307,8 @@ pub(crate) fn run_net_send_capture(
     let scale = (max_long_edge as f32 / cap_w.max(cap_h) as f32).min(1.0);
     let w = (((cap_w as f32 * scale) as u32) & !1).max(2);
     let h = (((cap_h as f32 * scale) as u32) & !1).max(2);
-    let mut encoder = MfH264Encoder::new(w, h, 60, bitrate_bps).map_err(|e| e.to_string())?;
+    let mut encoder =
+        MfH264Encoder::new(w, h, fps.max(1), bitrate_bps).map_err(|e| e.to_string())?;
     let mut sent_frames: u32 = 0;
     let mut sent_packets: u32 = 0;
     let max_payload = UDP_MAX_TOTAL - 27 - 16;
@@ -1337,21 +1338,13 @@ pub(crate) fn run_net_send_capture(
     let mut last_nv12: Option<Vec<u8>> = None;
     let mut last_sent_at = std::time::Instant::now();
     let mut idle_since = std::time::Instant::now();
-    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
-    let mut next_tick = std::time::Instant::now();
     while sent_frames < max_frames
         && !cancel.load(std::sync::atomic::Ordering::Relaxed)
         && (seconds == 0 || std::time::Instant::now() < deadline)
     {
-        let now = std::time::Instant::now();
-        if next_tick > now {
-            std::thread::sleep(next_tick - now);
-        }
-        next_tick = if next_tick + frame_interval > now {
-            next_tick + frame_interval
-        } else {
-            now + frame_interval
-        };
+        // Không chờ nhịp cố định: AcquireNextFrame đã chờ tới khung kế tiếp của
+        // màn hình (tối đa 16 ms), nên gửi ngay khi có khung. Chờ thêm một nhịp
+        // 60fps chỉ cộng thêm 0–16 ms độ trễ mà không tăng chất lượng hình.
         let frame_opt = match capture.next_frame() {
             Ok(f) => f,
             Err(e) => {
@@ -1439,7 +1432,9 @@ pub(crate) fn run_net_send_capture(
                 width: w,
                 height: h,
                 timestamp_100ns: 0,
-                keyframe: sent_frames.is_multiple_of(90),
+                // GOP dài hơn (5 giây @60fps) để bộ nén phần mềm ít bị khựng vì
+                // keyframe lớn; máy nhận vẫn phục hồi khi mất gói nhờ gói sau.
+                keyframe: sent_frames.is_multiple_of(300),
             },
             payload: FramePayload::Cpu(nv12),
         };
