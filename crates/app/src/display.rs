@@ -15,17 +15,18 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GWL_STYLE, GetClientRect, GetCursorPos, GetSystemMetrics, HCURSOR, HMENU, HWND_TOP,
+    GWL_STYLE, GetClientRect, GetCursorPos, GetSystemMetrics, HCURSOR, HMENU, HTCLIENT, HWND_TOP,
     HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
     SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL,
+    WM_QUIT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
@@ -64,15 +65,6 @@ fn queue_input(kind: u8, a: i32, b: i32) {
     }
 }
 
-fn point_frac(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
-    let x = (lparam.0 & 0xffff) as i16 as i32;
-    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-    let mut rect = windows::Win32::Foundation::RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut rect) };
-    let w = (rect.right - rect.left).max(1) as f32;
-    let h = (rect.bottom - rect.top).max(1) as f32;
-    (x as f32 / w, y as f32 / h)
-}
 static PREV_DISPLAY_HWND: AtomicUsize = AtomicUsize::new(0);
 
 /// Khi máy nhận đang điều khiển máy gửi, con trỏ được vẽ ngay theo chuột thật
@@ -125,35 +117,23 @@ unsafe extern "system" fn display_wndproc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
-            // Ẩn con trỏ native của máy phụ: con trỏ hiển thị là hình thật của
-            // máy chính vẽ trong khung hình (tránh hai con trỏ chồng nhau).
-            let _ = unsafe { SetCursor(HCURSOR::default()) };
+            // Chỉ ẩn con trỏ native khi chuột đang ở trong vùng hình (HTCLIENT):
+            // con trỏ hiển thị là hình thật của máy chính vẽ trong khung hình.
+            // Ra khỏi vùng hình (thanh tiêu đề, mép cửa sổ, màn hình riêng của máy
+            // nhận) thì trả lại mũi tên native, tránh cảm giác "chuột bị mất".
+            let hit = (lparam.0 & 0xffff) as u32;
+            if hit == HTCLIENT {
+                let _ = unsafe { SetCursor(HCURSOR::default()) };
+            } else {
+                let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+                let _ = unsafe { SetCursor(arrow) };
+            }
             LRESULT(1)
         }
         WM_COMMAND => {
             if (wparam.0 >> 16) == 0 && (wparam.0 & 0xffff) == 9001 {
                 let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-            let (fx, fy) = point_frac(hwnd, lparam);
-            let kind = match msg {
-                WM_LBUTTONDOWN => 1,
-                WM_RBUTTONDOWN => 3,
-                _ => 5,
-            };
-            queue_input(kind, fx.to_bits() as i32, fy.to_bits() as i32);
-            LRESULT(0)
-        }
-        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-            let (fx, fy) = point_frac(hwnd, lparam);
-            let kind = match msg {
-                WM_LBUTTONUP => 2,
-                WM_RBUTTONUP => 4,
-                _ => 6,
-            };
-            queue_input(kind, fx.to_bits() as i32, fy.to_bits() as i32);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -548,6 +528,7 @@ fn run_display_loop(
     let mut last_echo_px: (i32, i32) = (i32::MIN, i32::MIN);
     let mut echo_logged = false;
     let mut input_ready = false;
+    let mut prev_buttons = [false; 3];
     let mut client_w: u32 = 0;
     let mut client_h: u32 = 0;
     // Khung sạch (chưa vẽ con trỏ) và khung đang hiển thị: con trỏ được vẽ lại
@@ -649,6 +630,42 @@ fn run_display_loop(
                 last_sent_cursor = (cursor_pt.x, cursor_pt.y);
             }
         }
+        // Nút chuột: đọc trạng thái vật lý thay vì chỉ dựa vào WM_LBUTTONDOWN.
+        // Cửa sổ toàn màn hình có thể chưa được kích hoạt nên Windows không gửi
+        // thông điệp chuột tới; đọc trực tiếp vẫn bấm được, rồi kích hoạt cửa sổ
+        // để nhận bàn phím và lăn chuột.
+        if input_ready && client_w > 0 && client_h > 0 {
+            let fx = (cursor_pt.x.max(0) as f32 / client_w as f32).clamp(0.0, 1.0);
+            let fy = (cursor_pt.y.max(0) as f32 / client_h as f32).clamp(0.0, 1.0);
+            let buttons = [
+                (VK_LBUTTON.0 as i32, 1u8, 2u8),
+                (VK_RBUTTON.0 as i32, 3u8, 4u8),
+                (VK_MBUTTON.0 as i32, 5u8, 6u8),
+            ];
+            for (i, (vk, down, up)) in buttons.iter().enumerate() {
+                let now = unsafe { GetAsyncKeyState(*vk) } < 0;
+                if now == prev_buttons[i] {
+                    continue;
+                }
+                prev_buttons[i] = now;
+                if now && hover_top {
+                    // Vùng THOÁT: đóng cửa sổ, không gửi cú bấm sang máy gửi.
+                    let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    continue;
+                }
+                if now {
+                    let _ = unsafe { SetForegroundWindow(hwnd) };
+                }
+                if let Some(s) = &input_sock {
+                    let mut pkt = Vec::with_capacity(13);
+                    pkt.extend_from_slice(b"TSIN");
+                    pkt.push(if now { *down } else { *up });
+                    pkt.extend_from_slice(&fx.to_bits().to_le_bytes());
+                    pkt.extend_from_slice(&fy.to_bits().to_le_bytes());
+                    let _ = s.send(&pkt);
+                }
+            }
+        }
         // Local echo: vẽ con trỏ ngay tại chuột thật của máy nhận. Trước đây con
         // trỏ chỉ nhích khi gói `TSC1` từ máy gửi tới, mà gói đó nằm sau ~18
         // khung giải mã (~300 ms) nên kéo thả cảm giác rất trễ. Máy gửi vẫn nhận
@@ -663,10 +680,12 @@ fn run_display_loop(
             let fx = (cursor_pt.x as f32 / client_w as f32).clamp(0.0, 1.0);
             let fy = (cursor_pt.y as f32 / client_h as f32).clamp(0.0, 1.0);
             if let Ok(mut st) = cursor_state.lock() {
-                // Giữ nguyên trạng thái ẩn/hiện và hình con trỏ do máy gửi báo;
-                // chỉ thay vị trí bằng chuột thật của máy nhận.
-                let (vis, sid) = st.map_or((true, 0), |(_, _, v, s)| (v, s));
-                *st = Some((fx, fy, vis, sid));
+                // Luôn hiện con trỏ khi người dùng đang điều khiển từ máy nhận:
+                // trạng thái ẩn/hiện của máy gửi đôi khi chập chờn (Windows báo
+                // CURSOR_SHOWING sai) làm con trỏ nhấp nháy hoặc biến mất.
+                // Vẫn giữ hình con trỏ thật do máy gửi gửi sang.
+                let sid = st.map_or(0, |(_, _, _, s)| s);
+                *st = Some((fx, fy, true, sid));
             }
             LOCAL_ECHO.store(true, Ordering::Relaxed);
             last_echo_px = (cursor_pt.x, cursor_pt.y);

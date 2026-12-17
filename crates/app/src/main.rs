@@ -26,10 +26,11 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
-    HMENU, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW,
-    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    GetSystemMetrics, HMENU, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -769,17 +770,19 @@ pub(crate) fn run_net_recv_capture(
                     };
                     if let Ok(mut st) = cursor_state.lock() {
                         // Đang local echo: giữ vị trí chuột thật của máy nhận,
-                        // chỉ cập nhật trạng thái hiện/ẩn và hình con trỏ.
-                        let (nx, ny) =
+                        // chỉ cập nhật hình con trỏ. Trạng thái CURSOR_SHOWING của
+                        // máy gửi hay chập chờn nên luôn hiện con trỏ khi đang điều khiển.
+                        let (nx, ny, nvis) =
                             if display::LOCAL_ECHO.load(std::sync::atomic::Ordering::Relaxed) {
-                                match *st {
+                                let (x, y) = match *st {
                                     Some((x, y, _, _)) => (x, y),
                                     None => (fx, fy),
-                                }
+                                };
+                                (x, y, true)
                             } else {
-                                (fx, fy)
+                                (fx, fy, vis)
                             };
-                        *st = Some((nx, ny, vis, shape));
+                        *st = Some((nx, ny, nvis, shape));
                     }
                     continue;
                 }
@@ -951,9 +954,9 @@ fn spawn_input_listener(
 fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, i32, f32, f32)>) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
-        VIRTUAL_KEY,
+        MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, mouse_event,
     };
 
     let (ox, oy, ow, oh) = match origin_state.lock() {
@@ -962,6 +965,8 @@ fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, 
     };
 
     let mut input = INPUT::default();
+    let mut events: [INPUT; 2] = [INPUT::default(), INPUT::default()];
+    let mut n_events = 1usize;
     match kind {
         0..=6 => {
             let fx = f32::from_bits(a as u32);
@@ -969,7 +974,7 @@ fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, 
             // Điểm đến tuyệt đối trên desktop ảo của máy gửi.
             let tx = (ox as f32 + fx * ow).round() as i32;
             let ty = (oy as f32 + fy * oh).round() as i32;
-            // Di chuyển bằng SetCursorPos: SendInput tuyệt đối bị một số môi trường bỏ qua.
+            // Di chuyển bằng SetCursorPos (nhanh, chạy được ở mọi môi trường).
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(tx, ty) };
             if kind == 0 {
                 return;
@@ -982,8 +987,28 @@ fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, 
                 5 => MOUSEEVENTF_MIDDLEDOWN,
                 _ => MOUSEEVENTF_MIDDLEUP,
             };
-            input.r#type = INPUT_MOUSE;
-            input.Anonymous.mi = MOUSEINPUT {
+            // Kèm một sự kiện MOVE tuyệt đối ngay trước cú bấm để click chắc chắn
+            // rơi đúng chỗ kể cả khi SetCursorPos bị chặn. Bắt buộc phải có cả
+            // MOUSEEVENTF_MOVE, thiếu cờ này Windows bỏ qua toạ độ.
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+            let nx = i32::try_from((i64::from(tx - vx) * 65535) / i64::from((vw - 1).max(1)))
+                .unwrap_or(0);
+            let ny = i32::try_from((i64::from(ty - vy) * 65535) / i64::from((vh - 1).max(1)))
+                .unwrap_or(0);
+            events[0].r#type = INPUT_MOUSE;
+            events[0].Anonymous.mi = MOUSEINPUT {
+                dx: nx.clamp(0, 65535),
+                dy: ny.clamp(0, 65535),
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            events[1].r#type = INPUT_MOUSE;
+            events[1].Anonymous.mi = MOUSEINPUT {
                 dx: 0,
                 dy: 0,
                 mouseData: 0,
@@ -991,6 +1016,7 @@ fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, 
                 time: 0,
                 dwExtraInfo: 0,
             };
+            n_events = 2;
         }
         7 => {
             input.r#type = INPUT_MOUSE;
@@ -1022,23 +1048,37 @@ fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, 
             };
         }
     }
-    let sent = unsafe {
-        SendInput(
-            std::slice::from_ref(&input),
-            std::mem::size_of::<INPUT>() as i32,
-        )
-    };
+    if n_events == 1 {
+        events[0] = input;
+    }
+    let sent = unsafe { SendInput(&events[..n_events], std::mem::size_of::<INPUT>() as i32) };
     // Chỉ ghi log khi thất bại: ghi thành công cho từng sự kiện cũng nằm trên
     // đường nóng của chuột/phím.
     if sent == 0 {
+        // Dự phòng: mouse_event cũ nhưng một số môi trường chỉ chấp nhận nó.
+        if (0..=7).contains(&kind) {
+            let flags = match kind {
+                0 => MOUSE_EVENT_FLAGS(0),
+                1 => MOUSEEVENTF_LEFTDOWN,
+                2 => MOUSEEVENTF_LEFTUP,
+                3 => MOUSEEVENTF_RIGHTDOWN,
+                4 => MOUSEEVENTF_RIGHTUP,
+                5 => MOUSEEVENTF_MIDDLEDOWN,
+                6 => MOUSEEVENTF_MIDDLEUP,
+                _ => MOUSEEVENTF_WHEEL,
+            };
+            let data = if kind == 7 { a } else { 0 };
+            unsafe { mouse_event(flags, 0, 0, data, 0) };
+        }
         use std::io::Write;
+        let err = unsafe { windows::Win32::Foundation::GetLastError() };
         let path = std::env::temp_dir().join("TwinScreen-input.log");
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
             .open(path)
         {
-            let _ = writeln!(f, "SendInput THAT BAI kind={kind}");
+            let _ = writeln!(f, "SendInput THAT BAI kind={kind} err={err:?}");
         }
     }
 }

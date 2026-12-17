@@ -366,3 +366,35 @@ nhích chuột chỉ tải vài KB thay vì 8 MB; gói chuột rời máy nhanh 
 và độ trễ codec (18 khung, MFT phần mềm) không đổi.
 [CẦN NGƯỜI TEST] đo lại cảm giác trên hai máy thật, đặc biệt khi mạng yếu (local echo vẫn mượt,
 hình có thể trễ hơn).
+
+---
+
+## D027 — Bấm chuột ở máy nhận hoạt động, con trỏ không còn biến mất/nhấp nháy
+
+**Bối cảnh:** 0.2.32 vẽ con trỏ tức thì nhưng người dùng báo (1) không bấm được, (2) con trỏ
+toàn bị mất và nhấp nháy.
+
+**Nguyên nhân:**
+1. Nút chuột chỉ được gửi khi cửa sổ hiển thị nhận `WM_LBUTTONDOWN`. Cửa sổ toàn màn hình
+   thường không được kích hoạt nên Windows không gửi thông điệp chuột tới, vì vậy cú bấm
+   không bao giờ tới máy gửi.
+2. Trạng thái hiện/ẩn của con trỏ lấy từ `CURSOR_SHOWING` của máy gửi hay chập chờn; khi
+   `vis=false` thì máy nhận không vẽ con trỏ nào, cộng với con trỏ native đã bị ẩn toàn cục
+   nên thành "mất chuột". Ra khỏi vùng hình (thanh tiêu đề, mép cửa sổ, màn hình riêng) cũng
+   không có con trỏ native để dùng.
+
+**Quyết định:**
+1. Đọc trạng thái nút chuột vật lý bằng `GetAsyncKeyState(VK_LBUTTON/RBUTTON/MBUTTON)` trong
+   vòng lặp hiển thị 1 ms thay vì dựa vào thông điệp cửa sổ; bấm ở đâu cũng gửi `TSIN` kèm
+   toạ độ hiện tại. Khi bấm còn gọi `SetForegroundWindow` để bàn phím và lăn chuột hoạt động.
+2. Máy gửi khi nhận cú bấm sẽ gửi `SendInput` gồm **một sự kiện MOVE tuyệt đối** rồi mới tới
+   sự kiện nút (thiếu cờ MOVE, Windows bỏ qua toạ độ), kèm dự phòng `mouse_event` nếu
+   `SendInput` trả 0.
+3. Khi đang local echo, luôn đặt `vis=true` ở cả luồng nhận (`TSC1`) lẫn luồng vẽ, để trạng
+   thái `CURSOR_SHOWING` chập chờn của máy gửi không làm con trỏ biến mất.
+4. `WM_SETCURSOR` chỉ ẩn con trỏ native khi con trỏ đang ở trong vùng hình (`HTCLIENT`); ra
+   ngoài vùng hình thì trả lại mũi tên native.
+
+**Hệ quả:** bấm/phải/bấm giữa/lăn chuột hoạt động ở máy nhận; con trỏ luôn hiện khi đang điều
+khiển và không còn nhấp nháy do trạng thái ẩn/hiện; ra khỏi cửa sổ vẫn thấy chuột.
+[CẦN NGƯỜI TEST] bấm chuột ở nhiều cửa sổ khác nhau trên hai máy thật.
