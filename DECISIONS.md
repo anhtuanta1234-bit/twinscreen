@@ -338,3 +338,31 @@ trong một datagram UDP, còn máy nhận chỉ có đệm 1.264 byte. Windows 
 
 **Hệ quả:** hết lỗi 10040 ở máy phụ. Hai máy nên cùng cập nhật v0.2.31; máy nhận 0.2.31 vẫn
 chịu được máy gửi cũ, nhưng máy nhận 0.2.30 thì không.
+
+---
+
+## D026 — Con trỏ phản hồi tức thì ở máy nhận, chỉ tải vùng nhỏ lên GPU, đồng hồ 1 ms
+
+**Bối cảnh:** độ trễ cảm nhận khi kéo thả gồm ba phần: (1) con trỏ vẽ ở máy nhận chỉ nhích khi
+gói `TSC1` của máy gửi tới, mà gói đó nằm sau ~18 khung giải mã (~300 ms); (2) mỗi lần vẽ lại con
+trỏ, máy nhận tải lại toàn bộ ảnh 1920×1080 (~8 MB) lên GPU; (3) `thread::sleep(2ms)` thực tế ngủ
+~15,5 ms vì đồng hồ hệ thống 15,6 ms, nên gói chuột và lần vẽ con trỏ trễ thêm 0–15 ms.
+
+**Quyết định:**
+1. **Local echo:** máy nhận vẽ con trỏ ngay tại vị trí chuột thật của chính nó rồi mới gửi `TSIN`.
+   Khi local echo bật, `TSC1` chỉ cập nhật hình con trỏ và trạng thái hiện/ẩn, không ghi đè vị trí
+   (tránh con trỏ nhảy lùi về vị trí cũ). Rời khỏi cửa sổ thì tắt local echo.
+2. **Cập nhật vùng:** renderer giữ một texture nội bộ; khung mới tải toàn bộ vào texture rồi
+   `CopyResource` sang backbuffer (GPU). Khi chỉ con trỏ/dải THOÁT đổi, chỉ `UpdateSubresource`
+   đúng hình chữ nhật bao vùng bẩn (hợp của rect cũ và rect mới). Vùng bẩn lớn hơn nửa khung thì
+   quay lại tải toàn khung. Đã kiểm chứng bằng ảnh chụp màn hình: con trỏ vẽ đúng chỗ qua cả hai
+   đường (vùng và toàn khung).
+3. **Đồng hồ 1 ms:** gọi `timeBeginPeriod(1)` khi mở cửa sổ hiển thị và `timeEndPeriod(1)` khi
+   đóng; vòng lặp ngủ 1 ms. Đo trên máy phát triển: `Thread.Sleep(2)` ngủ trung bình 15,48 ms
+   (min 5,07, max 16,68) trước khi đổi.
+
+**Hệ quả:** con trỏ ở máy nhận bám chuột thật gần như tức thì thay vì trễ theo bộ giải mã; mỗi lần
+nhích chuột chỉ tải vài KB thay vì 8 MB; gói chuột rời máy nhanh hơn tới ~14 ms. Chất lượng hình
+và độ trễ codec (18 khung, MFT phần mềm) không đổi.
+[CẦN NGƯỜI TEST] đo lại cảm giác trên hai máy thật, đặc biệt khi mạng yếu (local echo vẫn mượt,
+hình có thể trễ hơn).

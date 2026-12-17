@@ -13,6 +13,7 @@ use std::time::Duration;
 use twinscreen_platform::{D3D11Renderer, nv12_to_bgra};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -73,6 +74,11 @@ fn point_frac(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
     (x as f32 / w, y as f32 / h)
 }
 static PREV_DISPLAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
+/// Khi máy nhận đang điều khiển máy gửi, con trỏ được vẽ ngay theo chuột thật
+/// của máy nhận (local echo). Lúc đó main.rs bỏ qua vị trí trong gói `TSC1`
+/// đến muộn (~300 ms do bộ giải mã) để con trỏ không nhảy lùi.
+pub static LOCAL_ECHO: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -340,6 +346,20 @@ fn restore_rect(dst: &mut [u8], src: &[u8], width: u32, x0: i32, y0: i32, rw: i3
     }
 }
 
+/// Gộp thêm một hình chữ nhật vào vùng bẩn (hợp của các rect).
+fn union_rect(dirty: &mut Option<(i32, i32, i32, i32)>, r: (i32, i32, i32, i32)) {
+    *dirty = Some(match *dirty {
+        None => r,
+        Some((dx, dy, dw, dh)) => {
+            let x0 = dx.min(r.0);
+            let y0 = dy.min(r.1);
+            let x1 = (dx + dw).max(r.0 + r.2);
+            let y1 = (dy + dh).max(r.1 + r.3);
+            (x0, y0, x1 - x0, y1 - y0)
+        }
+    });
+}
+
 /// Vẽ hình con trỏ thật (alpha-blend theo điểm nóng), phóng theo tỉ lệ
 /// cửa sổ/hình gốc bằng lấy mẫu điểm gần nhất. Trả về rect đã vẽ (để khôi phục).
 fn draw_cursor_image(
@@ -525,6 +545,9 @@ fn run_display_loop(
     let mut quit = false;
     let input_sock: Option<std::net::UdpSocket> = std::net::UdpSocket::bind("0.0.0.0:0").ok();
     let mut last_sent_cursor: (i32, i32) = (i32::MIN, i32::MIN);
+    let mut last_echo_px: (i32, i32) = (i32::MIN, i32::MIN);
+    let mut echo_logged = false;
+    let mut input_ready = false;
     let mut client_w: u32 = 0;
     let mut client_h: u32 = 0;
     // Khung sạch (chưa vẽ con trỏ) và khung đang hiển thị: con trỏ được vẽ lại
@@ -535,6 +558,10 @@ fn run_display_loop(
     let mut prev_cursor_rect: Option<(i32, i32, i32, i32)> = None;
     let mut prev_shape_id: u32 = 0;
     let mut prev_hover = false;
+    // Máy này có độ phân giải đồng hồ hệ thống 15,6 ms: `sleep(2ms)` thực tế ngủ
+    // ~15 ms, khiến gói chuột và lần vẽ con trỏ trễ thêm 0–15 ms. Xin đồng hồ 1 ms
+    // trong lúc cửa sổ mở để chuột phản hồi như cắm dây.
+    let _ = unsafe { timeBeginPeriod(1) };
     loop {
         // Bơm thông điệp cửa sổ.
         let mut msg = MSG::default();
@@ -586,6 +613,9 @@ fn run_display_loop(
             && let Some(s) = &input_sock
         {
             let _ = s.connect(addr);
+            // Đã biết máy gửi thì bật local echo: con trỏ vẽ tại máy nhận đi
+            // theo chuột thật ngay, không chờ hình giải mã xong.
+            input_ready = true;
         }
         if let Some(s) = &input_sock {
             if let Ok(mut q) = INPUT_QUEUE.lock() {
@@ -618,6 +648,39 @@ fn run_display_loop(
                 let _ = s.send(&pkt);
                 last_sent_cursor = (cursor_pt.x, cursor_pt.y);
             }
+        }
+        // Local echo: vẽ con trỏ ngay tại chuột thật của máy nhận. Trước đây con
+        // trỏ chỉ nhích khi gói `TSC1` từ máy gửi tới, mà gói đó nằm sau ~18
+        // khung giải mã (~300 ms) nên kéo thả cảm giác rất trễ. Máy gửi vẫn nhận
+        // cùng toạ độ qua `TSIN` nên hai bên khớp nhau.
+        if input_ready
+            && client_w > 0
+            && client_h > 0
+            && cursor_pt.x >= 0
+            && cursor_pt.y >= 0
+            && (cursor_pt.x, cursor_pt.y) != last_echo_px
+        {
+            let fx = (cursor_pt.x as f32 / client_w as f32).clamp(0.0, 1.0);
+            let fy = (cursor_pt.y as f32 / client_h as f32).clamp(0.0, 1.0);
+            if let Ok(mut st) = cursor_state.lock() {
+                // Giữ nguyên trạng thái ẩn/hiện và hình con trỏ do máy gửi báo;
+                // chỉ thay vị trí bằng chuột thật của máy nhận.
+                let (vis, sid) = st.map_or((true, 0), |(_, _, v, s)| (v, s));
+                *st = Some((fx, fy, vis, sid));
+            }
+            LOCAL_ECHO.store(true, Ordering::Relaxed);
+            last_echo_px = (cursor_pt.x, cursor_pt.y);
+            if !echo_logged {
+                echo_logged = true;
+                dlog(&format!(
+                    "local echo bat dau tai ({},{}) client={client_w}x{client_h}",
+                    cursor_pt.x, cursor_pt.y
+                ));
+            }
+        } else if cursor_pt.x < 0 || cursor_pt.y < 0 {
+            // Chuột ra ngoài cửa sổ: trả quyền điều khiển con trỏ cho máy gửi.
+            LOCAL_ECHO.store(false, Ordering::Relaxed);
+            last_echo_px = (i32::MIN, i32::MIN);
         }
         // Lấy frame mới nhất (xả hết hàng đợi, chỉ giữ khung hình cuối cùng).
         loop {
@@ -787,7 +850,8 @@ fn run_display_loop(
         // Không có hình mới: vẫn vẽ lại con trỏ + dải THOÁT theo vị trí hiện tại để
         // chuột máy chính chạy tức thì ở máy phụ, không chờ nhịp hình.
         if !rendered_new && let (Some(clean), Some(shown)) = (&clean_frame, &mut shown_frame) {
-            let (cur_pos, cur_shape) = match cursor_state.lock().map(|g| *g) {
+            let st_read = cursor_state.lock().map(|g| *g);
+            let (cur_pos, cur_shape) = match st_read {
                 Ok(Some((cfx, cfy, cvis, sid)))
                     if cvis && (0.0..=1.0).contains(&cfx) && (0.0..=1.0).contains(&cfy) =>
                 {
@@ -802,14 +866,20 @@ fn run_display_loop(
                 _ => (None, 0),
             };
             if cur_pos != prev_cursor_px || cur_shape != prev_shape_id || hover_top != prev_hover {
+                // Gom vùng bẩn = con trỏ cũ + dải nút (nếu vừa ẩn/hiện) + con trỏ mới,
+                // để lần trình chiếu sau chỉ tải lên GPU đúng phần thay đổi.
+                let mut dirty: Option<(i32, i32, i32, i32)> = None;
                 if let Some((rx, ry, rw, rh)) = prev_cursor_rect {
                     restore_rect(shown, clean, client_w, rx, ry, rw, rh);
+                    union_rect(&mut dirty, (rx, ry, rw, rh));
                 } else if let Some((px, py)) = prev_cursor_px {
                     restore_rect(shown, clean, client_w, px - 3, py - 3, 30, 46);
+                    union_rect(&mut dirty, (px - 3, py - 3, 30, 46));
                 }
                 if prev_hover && !hover_top {
                     let sx0 = (client_w / 2).saturating_sub(140) as i32;
                     restore_rect(shown, clean, client_w, sx0, 6, 284, 42);
+                    union_rect(&mut dirty, (sx0 - 2, 4, 288, 46));
                 }
                 prev_cursor_rect = None;
                 if let Some((cpx, cpy)) = cur_pos {
@@ -822,18 +892,34 @@ fn run_display_loop(
                             (cpx - 3, cpy - 3, 30, 46)
                         },
                     );
+                    if let Some(r) = prev_cursor_rect {
+                        union_rect(&mut dirty, r);
+                    }
                 }
                 prev_cursor_px = cur_pos;
                 prev_shape_id = cur_shape;
                 prev_hover = hover_top;
-                // Trình chiếu thẳng từ bộ đệm đang hiển thị, không sao chép khung hình.
-                if let Err(e) = renderer.render_bgra(shown, client_w, client_h) {
+                // Trình chiếu từ bộ đệm đang hiển thị: nếu chỉ vùng nhỏ đổi thì
+                // tải đúng vùng đó lên GPU; vùng quá lớn thì tải cả khung.
+                let res = match dirty {
+                    Some((dx, dy, dw, dh))
+                        if dw > 0
+                            && dh > 0
+                            && (dw as i64) * (dh as i64) * 4
+                                < (client_w as i64) * (client_h as i64) * 4 / 2 =>
+                    {
+                        renderer.render_region_bgra(shown, client_w, client_h, (dx, dy, dw, dh))
+                    }
+                    _ => renderer.render_bgra(shown, client_w, client_h),
+                };
+                if let Err(e) = res {
                     dlog(&format!("render con tro loi: {e}"));
                 }
             }
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(1));
     }
+    let _ = unsafe { timeEndPeriod(1) };
 }
 
 #[cfg(test)]

@@ -768,7 +768,18 @@ pub(crate) fn run_net_recv_capture(
                         0
                     };
                     if let Ok(mut st) = cursor_state.lock() {
-                        *st = Some((fx, fy, vis, shape));
+                        // Đang local echo: giữ vị trí chuột thật của máy nhận,
+                        // chỉ cập nhật trạng thái hiện/ẩn và hình con trỏ.
+                        let (nx, ny) =
+                            if display::LOCAL_ECHO.load(std::sync::atomic::Ordering::Relaxed) {
+                                match *st {
+                                    Some((x, y, _, _)) => (x, y),
+                                    None => (fx, fy),
+                                }
+                            } else {
+                                (fx, fy)
+                            };
+                        *st = Some((nx, ny, vis, shape));
                     }
                     continue;
                 }
