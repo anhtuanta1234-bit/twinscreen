@@ -133,6 +133,30 @@ fn json_ok(text: &str) -> String {
     format!("{{\"ok\":true,\"text\":{}}}", json_string(text))
 }
 
+/// Trạng thái phiên để giao diện đổi nút: "idle", "connecting", "connected",
+/// "stopped", "error". `text` vẫn là câu tiếng Việt cho dòng trạng thái.
+fn json_status(state: &str, text: &str) -> String {
+    format!(
+        "{{\"ok\":true,\"state\":{},\"text\":{}}}",
+        json_string(state),
+        json_string(text)
+    )
+}
+
+fn state_of(text: &str, connected: bool) -> &'static str {
+    if text.starts_with("ĐANG") {
+        if connected { "connected" } else { "connecting" }
+    } else if text.starts_with("XONG") {
+        if text.contains("lỗi") {
+            "error"
+        } else {
+            "stopped"
+        }
+    } else {
+        "idle"
+    }
+}
+
 fn json_err(text: &str) -> String {
     format!("{{\"ok\":false,\"text\":{}}}", json_string(text))
 }
@@ -752,11 +776,14 @@ fn serve_http_loop(listener: TcpListener) {
             }
             "/api/send-status" => {
                 let st = SEND_STATE.lock().map(|s| s.clone()).unwrap_or_default();
-                let body = json_ok(if st.is_empty() {
-                    "Chưa gửi kết nối nào."
+                let connected = crate::SEND_CONNECTED.load(Ordering::Relaxed);
+                let text = if st.is_empty() {
+                    "Chưa gửi kết nối nào.".to_string()
                 } else {
-                    &st
-                });
+                    st
+                };
+                let state = state_of(&text, connected);
+                let body = json_status(state, &text);
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/send-stop" => {
@@ -786,7 +813,7 @@ fn serve_http_loop(listener: TcpListener) {
                         port,
                         secs,
                         &pin,
-                        45,
+                        12,
                         &LISTEN_CANCEL,
                         low_latency,
                     ) {
@@ -798,17 +825,20 @@ fn serve_http_loop(listener: TcpListener) {
                     }
                 });
                 let body = json_ok(&format!(
-                    "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Đóng cửa sổ hình để dừng."
+                    "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Bấm Dừng kết nối hoặc nhấn Esc ở cửa sổ hình để dừng."
                 ));
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/listen-status" => {
                 let st = LISTEN_STATE.lock().map(|s| s.clone()).unwrap_or_default();
-                let body = json_ok(if st.is_empty() {
-                    "Chưa nghe kết nối nào."
+                let connected = crate::DISPLAY_CONNECTED.load(Ordering::Relaxed);
+                let text = if st.is_empty() {
+                    "Chưa nghe kết nối nào.".to_string()
                 } else {
-                    &st
-                });
+                    st
+                };
+                let state = state_of(&text, connected);
+                let body = json_status(state, &text);
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             _ => (

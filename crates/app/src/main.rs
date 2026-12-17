@@ -46,6 +46,13 @@ const WM_APP_RESULT: u32 = WM_APP + 1;
 static RESULT_TEXT: OnceLock<Mutex<String>> = OnceLock::new();
 static LOG_HWND: OnceLock<isize> = OnceLock::new();
 
+/// Đã gửi được khung hình đầu tiên (máy gửi) / đã hiện được khung đầu tiên ở máy
+/// nhận. Giao diện đọc hai cờ này để đổi nút sang "Kết nối thành công".
+pub static SEND_CONNECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub static DISPLAY_CONNECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn result_store() -> &'static Mutex<String> {
     RESULT_TEXT.get_or_init(|| Mutex::new(String::new()))
 }
@@ -671,6 +678,7 @@ pub(crate) fn run_net_recv_capture(
     let cursor_state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
     let cursor_shapes: display::CursorShapes =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    DISPLAY_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     let display = display::spawn_display(cursor_state.clone(), cursor_shapes.clone());
     let mut addr_sent = false;
     let mut displayed: u32 = 0;
@@ -691,6 +699,7 @@ pub(crate) fn run_net_recv_capture(
     let mut ended_reason = "hết thời gian nghe";
     while std::time::Instant::now() < deadline {
         if display.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            ended_reason = "đã đóng cửa sổ hình";
             break;
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -700,6 +709,9 @@ pub(crate) fn run_net_recv_capture(
         if last_packet.elapsed() > Duration::from_secs(idle_seconds) {
             ended_reason = "không thấy gói nào lâu, tự dừng nghe";
             break;
+        }
+        if displayed > 0 && !DISPLAY_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
+            DISPLAY_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         match sock.recv_from(&mut buf) {
             Ok((n, addr)) => {
@@ -780,20 +792,12 @@ pub(crate) fn run_net_recv_capture(
                         0
                     };
                     if let Ok(mut st) = cursor_state.lock() {
-                        // Đang local echo: giữ vị trí chuột thật của máy nhận,
-                        // chỉ cập nhật hình con trỏ. Trạng thái CURSOR_SHOWING của
-                        // máy gửi hay chập chờn nên luôn hiện con trỏ khi đang điều khiển.
-                        let (nx, ny, nvis) =
-                            if display::LOCAL_ECHO.load(std::sync::atomic::Ordering::Relaxed) {
-                                let (x, y) = match *st {
-                                    Some((x, y, _, _)) => (x, y),
-                                    None => (fx, fy),
-                                };
-                                (x, y, true)
-                            } else {
-                                (fx, fy, vis)
-                            };
-                        *st = Some((nx, ny, nvis, shape));
+                        // Luôn bám đúng vị trí máy chính gửi sang. Trước đây khi
+                        // "local echo" bật thì vị trí này bị bỏ qua vĩnh viễn, nên
+                        // chỉ cần chạm nhẹ bàn di chuột của máy nhận là con trỏ
+                        // đứng yên một chỗ rồi nhảy loạn. Cửa sổ hiển thị tự quyết
+                        // định khi nào nhường quyền cho chuột của máy nhận.
+                        *st = Some((fx, fy, vis, shape));
                     }
                     continue;
                 }
@@ -1374,6 +1378,7 @@ pub(crate) fn run_net_send_capture(
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
+    SEND_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     // Bật màn hình ảo ở máy gửi để Win+P Extend trỏ vào đó, rồi chụp đầu ra cuối (màn hình ảo).
     let driver_note = if driver::count_attached_displays() >= 2 {
         match driver::apply_extend_topology() {
@@ -1385,7 +1390,9 @@ pub(crate) fn run_net_send_capture(
     } else {
         match driver::set_virtual_display_count(1) {
             Ok(()) => {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                // Màn hình ảo mới bật cần một nhịp để Windows nhận; chờ ngắn rồi
+                // để vòng lặp bên dưới thử mở đầu ra liên tục (không chặn lâu).
+                std::thread::sleep(std::time::Duration::from_millis(700));
                 match driver::apply_extend_topology() {
                     Ok(()) => "đã bật 1 màn hình ảo + tự chuyển Extend".to_string(),
                     Err(e) => format!(
@@ -1396,15 +1403,16 @@ pub(crate) fn run_net_send_capture(
             Err(e) => format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
         }
     };
-    // Topology màn hình vừa đổi (bật màn hình ảo/Extend) cần vài giây để ổn định: thử lại tối đa 5 giây.
+    // Topology màn hình vừa đổi (bật màn hình ảo/Extend) cần vài giây để ổn định:
+    // thử lại 20 lần, mỗi lần 150 ms (tối đa 3 giây) để kết nối xong sớm nhất có thể.
     let mut capture_opt = None;
-    for _ in 0..10 {
+    for _ in 0..20 {
         match DxgiCapture::new_virtual_output() {
             Ok(c) => {
                 capture_opt = Some(c);
                 break;
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            Err(_) => std::thread::sleep(Duration::from_millis(150)),
         }
     }
     let mut capture = match capture_opt {
@@ -1586,6 +1594,9 @@ pub(crate) fn run_net_send_capture(
         }
         frame_id = frame_id.wrapping_add(1);
         sent_frames += 1;
+        if sent_frames == 1 {
+            SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Ok(mut st) = origin_state.lock() {
             *st = (org_x, org_y, cap_w as f32, cap_h as f32);
         }

@@ -250,6 +250,8 @@ impl DxgiCapture {
 
 #[cfg(test)]
 mod diag_tests {
+    use super::*;
+
     #[test]
     #[ignore = "diagnostic enumerates DXGI adapters/outputs"]
     fn diag_enumerate_displays() {
@@ -377,5 +379,169 @@ mod diag_tests {
                 }
             }
         }
+    }
+
+    /// Đo thật: khung DDA của màn hình ảo có chứa sẵn hình con trỏ chuột hay không.
+    /// Nếu có (driver IddCx vẽ con trỏ phần cứng vào khung), máy nhận không được vẽ
+    /// thêm con trỏ nữa, nếu không sẽ thấy hai con trỏ lệch nhau và nhấp nháy.
+    #[test]
+    #[ignore = "diagnostic can chay tren may co man hinh ao MttVDD"]
+    fn diag_cursor_baked_into_frame() {
+        use std::time::Duration;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        };
+
+        let mut cap = match DxgiCapture::new_virtual_output() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("BO QUA: khong mo duoc man hinh ao: {e}");
+                return;
+            }
+        };
+        let (cw, ch) = cap.size();
+        let (ox, oy) = (cap.origin_x, cap.origin_y);
+        eprintln!("virtual output {cw}x{ch} origin=({ox},{oy})");
+
+        std::thread::sleep(Duration::from_millis(120));
+
+        struct LastFrame {
+            w: u32,
+            h: u32,
+            pitch: usize,
+            px: Vec<u8>,
+            vis: bool,
+            cx: i32,
+            cy: i32,
+        }
+        let mut last: Option<LastFrame> = None;
+        for _ in 0..40 {
+            let f = match cap.next_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    std::thread::sleep(Duration::from_millis(16));
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("capture loi: {e}");
+                    return;
+                }
+            };
+            let tex = match &f.payload {
+                crate::traits::FramePayload::GpuTexture(t) => t.clone(),
+                _ => continue,
+            };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut desc) };
+            let sdesc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: Default::default(),
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: Default::default(),
+            };
+            let mut staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
+            unsafe {
+                cap.device()
+                    .CreateTexture2D(&sdesc, None, Some(&mut staging))
+            }
+            .expect("staging texture");
+            let staging = staging.expect("staging");
+            unsafe { cap.context().CopyResource(&staging, &tex) };
+            let mut mapped = std::mem::MaybeUninit::<
+                windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE,
+            >::uninit();
+            unsafe {
+                cap.context()
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(mapped.as_mut_ptr()))
+            }
+            .expect("map");
+            let mapped = unsafe { mapped.assume_init() };
+            let pitch = mapped.RowPitch as usize;
+            let mut pixels = vec![0u8; pitch * desc.Height as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    mapped.pData as *const u8,
+                    pixels.as_mut_ptr(),
+                    pixels.len(),
+                )
+            };
+            unsafe { cap.context().Unmap(&staging, 0) };
+            last = Some(LastFrame {
+                w: desc.Width,
+                h: desc.Height,
+                pitch,
+                px: pixels,
+                vis: f.meta.cursor_visible,
+                cx: f.meta.cursor_x,
+                cy: f.meta.cursor_y,
+            });
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        let Some(LastFrame {
+            w,
+            h,
+            pitch,
+            px,
+            vis,
+            cx,
+            cy,
+        }) = last
+        else {
+            eprintln!("KHONG CO KHUNG");
+            return;
+        };
+        // pitch là RowPitch thật của texture (có thể lớn hơn w*4).
+        let mut sum: u64 = 0;
+        for y in 0..h as usize {
+            let row = y * pitch;
+            for x in 0..w as usize {
+                let p = row + x * 4;
+                sum += px[p] as u64 + px[p + 1] as u64 + px[p + 2] as u64;
+            }
+        }
+        let mean = sum / (w as u64 * h as u64 * 3).max(1);
+        // Vị trí con trỏ do DDA báo có thể bằng 0 khi khung chỉ là cập nhật hình.
+        let (px_cur, py_cur) = if cx >= 0 && cy >= 0 {
+            (cx, cy)
+        } else {
+            (960, 540)
+        };
+        eprintln!(
+            "do sang trung binh={mean} cursor_visible={vis} cursor=({cx},{cy}) dung vung tai ({px_cur},{py_cur})"
+        );
+
+        // Lưu vùng 200x200 quanh con trỏ ra BMP để xem bằng mắt.
+        let x0 = (px_cur as usize).saturating_sub(60);
+        let y0 = (py_cur as usize).saturating_sub(60);
+        let bw = 200usize.min(w as usize - x0);
+        let bh = 200usize.min(h as usize - y0);
+        let mut bmp = Vec::with_capacity(54 + bw * bh * 4);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&((54 + bw * bh * 4) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(bw as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(bh as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 24]);
+        for yy in y0..(y0 + bh) {
+            let start = yy * pitch + x0 * 4;
+            bmp.extend_from_slice(&px[start..start + bw * 4]);
+        }
+        let path = std::env::temp_dir().join("TwinScreen-cursor-crop.bmp");
+        std::fs::write(&path, &bmp).expect("ghi bmp");
+        eprintln!("da ghi {}", path.display());
     }
 }

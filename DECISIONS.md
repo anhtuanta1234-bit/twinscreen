@@ -508,3 +508,79 @@ trên máy cài MinGW — máy người dùng không có nên Windows từ chố
 libstdc++/libwinpthread tĩnh — đổi lại đúng cam kết "một file .exe".
 [CẦN NGƯỜI TEST] mở app trên máy **không cài MinGW/Visual Studio** để xác nhận không còn
 `0xC000007B`.
+
+---
+
+## D031 — Con trỏ ở máy nhận dùng con trỏ THẬT của Windows, không vẽ vào khung hình
+
+**Bối cảnh:** người dùng báo con trỏ ở máy phụ nháy, nhảy lung tung, bấm không ăn. Đo thật trên
+máy phát triển bằng `capture::diag_tests::diag_cursor_baked_into_frame`: khung DDA của màn hình ảo
+`\\.\DISPLAY16` **không** chứa con trỏ (`cursor_visible=false`, ảnh crop quanh vị trí con trỏ chỉ
+có nội dung Chrome). Vậy con trỏ nhìn thấy ở máy nhận là do app tự vẽ.
+
+**Nguyên nhân tìm được trong mã cũ:**
+1. `LOCAL_ECHO` được bật khi con trỏ máy nhận nhích >0 px và **chỉ tắt khi `x<0 || y<0`** — điều
+   kiện không bao giờ xảy ra trong cửa sổ toàn màn hình. Sau một lần chạm touchpad, mọi gói vị trí
+   `TSC1` từ máy chính bị bỏ qua **vĩnh viễn**: con trỏ đứng yên, thỉnh thoảng nhảy, bấm lệch chỗ.
+2. Vẽ con trỏ vào khung hình nghĩa là mỗi lần nhích chuột lại phải `Present(0)` cả khung 1080p
+   (tới ~1000 lần/giây) → tearing, nháy, và con trỏ luôn trễ hơn tay người dùng.
+3. Khi gói `TSC2` (hình con trỏ) bị mất, app vẽ mũi tên dự phòng khác hình/khác cỡ với con trỏ
+   thật của máy chính.
+
+**Quyết định:**
+- Không vẽ con trỏ vào khung hình nữa. Khung hình chỉ còn nội dung màn hình.
+- Dựng `HCURSOR` từ đúng ảnh BGRA trong `TSC2` bằng `CreateDIBSection` + `CreateBitmap` (mặt nạ) +
+  `CreateIconIndirect`; cache theo `(shape_id, tỉ lệ)`, tối đa 48 hình.
+- `WM_SETCURSOR` trả `LRESULT(1)` sau khi `SetCursor` hình đang dùng, nên Windows không tự đổi sang
+  mũi tên/thanh chữ. Mỗi vòng lặp cũng `SetCursor` lại (đề phòng không có `WM_SETCURSOR`).
+- Vị trí do `SetCursorPos` đặt theo `TSC1` (`góc cửa sổ + tỉ lệ * kích thước client`), nên DWM ghép
+  con trỏ ở lớp riêng: không nháy, không cần tải lại khung hình khi rê chuột.
+- Máy chính ẩn con trỏ (`CURSOR_SHOWING` tắt) thì máy nhận cũng `SetCursor(NULL)`, và khôi phục
+  đúng hình cũ khi con trỏ hiện lại.
+- Chống "giành chuột" bằng trễ 300 ms: chỉ coi là người dùng máy nhận tự rê khi con trỏ **vừa đổi
+  vị trí** so với lần đọc trước **và** không nằm đúng chỗ vừa `SetCursorPos` (lệch >2 px). Khi đó
+  tạm nhường quyền, gửi `TSIN` về máy chính; hết 300 ms không rê nữa thì tự bám lại máy chính.
+  Bỏ hẳn `LOCAL_ECHO` khỏi `main.rs`: `TSC1` luôn được ghi vào `cursor_state`.
+- Mọi toạ độ chuột (vị trí gửi đi, vị trí bấm) trừ gốc `ClientToScreen`, đúng cả khi cửa sổ nằm ở
+  màn hình phụ có toạ độ gốc khác 0.
+
+**Hệ quả:** con trỏ ở máy nhận là con trỏ hệ thống thật, đúng hình, đúng điểm nóng, không nháy;
+rê chuột không còn kéo theo một lần vẽ khung hình.
+[CẦN NGƯỜI TEST] hai máy thật: rê nhanh/chậm, bấm nhiều cửa sổ, kéo thả, touchpad máy nhận rồi
+quay lại chuột máy chính, con trỏ ẩn khi gõ phím/xem video.
+
+---
+
+## D032 — Bỏ nút THOÁT (chỉ Esc), hết nháy lúc mở cửa sổ, nút Kết nối có trạng thái rõ
+
+**Bối cảnh:** cửa sổ hình nháy lúc mở và nháy ở dải trên khi rê chuột lên mép; người dùng muốn bỏ
+chữ THOÁT và chỉ dùng `Esc`; nút Kết nối đổi trạng thái không rõ (bấm xong quay lại "Kết nối",
+máy nhận không báo thành công), kết nối chậm.
+
+**Nguyên nhân nháy:**
+1. `client_w/client_h` khởi tạo 0 nên vòng lặp đầu **luôn** thấy kích thước "đổi" và tạo lại
+   `D3D11Renderer` → một khung đen.
+2. Nút THOÁT native bị `ShowWindow(SW_SHOW)` + `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW)`
+   **mỗi 1 ms** khi con trỏ rê lên mép trên → nháy đúng vùng đó; dải cam còn bị vẽ đè vào khung.
+3. Class cửa sổ có `CS_HREDRAW | CS_VREDRAW` nên mỗi thay đổi kích thước buộc vẽ lại toàn bộ.
+4. `set_fullscreen` gọi `SetWindowPos(SWP_FRAMECHANGED)` và `ShowWindow` nhiều lần lúc mở.
+
+**Quyết định:**
+- Xoá hẳn nút THOÁT, dải cam, `hover_top`, `WM_COMMAND`, `InitCommonControlsEx`. Thoát chỉ bằng
+  `Esc` (bắt cả `WM_KEYDOWN` và polling `GetAsyncKeyState`, vì cửa sổ có thể chưa được kích hoạt).
+- Tạo cửa sổ **một lần** đúng kích thước màn hình, `WS_POPUP | WS_VISIBLE`, `WS_EX_TOPMOST` đặt
+  một lần lúc tạo (không `SetWindowPos` mỗi khung). Bỏ `CS_HREDRAW | CS_VREDRAW`.
+- Đọc `GetClientRect` **trước** khi tạo renderer để vòng lặp không phải tạo lại.
+- Rút ngắn chờ lúc kết nối: sau `SETDISPLAYCOUNT` chờ 1500 ms → 700 ms; thử mở đầu ra 10×500 ms →
+  20×150 ms (tối đa 3 giây); thời gian tự dừng khi không thấy gói ở chế độ giao diện 45 s → 12 s.
+- Trạng thái nút: thêm `SEND_CONNECTED` (đã gửi được khung đầu) và `DISPLAY_CONNECTED` (đã hiện
+  được khung đầu). `/api/send-status` và `/api/listen-status` trả thêm trường `state`:
+  `idle | connecting | connected | stopped | error`. Giao diện hiện "Đang kết nối…" khi bấm, đổi
+  thành "Kết nối thành công" + nút "Dừng kết nối" khi `connected` và **giữ nguyên**; máy nhận cũng
+  hiện "Kết nối thành công". Bỏ khối `finally` từng reset nút; hỏi trạng thái 350 ms/lần thay vì
+  2000/2500 ms.
+
+**Hệ quả:** cửa sổ mở một lần, không còn khung đen/tạo lại renderer; không còn vùng nháy ở mép
+trên; trạng thái kết nối phản ánh đúng và không tự quay về "Kết nối".
+[CẦN NGƯỜI TEST] mở cửa sổ nhiều lần xem còn nháy; Esc đóng đúng; nút đổi trạng thái ở cả hai
+máy; thời gian từ bấm Kết nối tới khi thấy hình.
