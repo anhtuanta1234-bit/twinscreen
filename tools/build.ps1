@@ -27,6 +27,10 @@ Invoke-Step 'cargo test' { cargo test --workspace }
 
 if ($Release) {
     Invoke-Step 'cargo build --release' { cargo build --workspace --release }
+    Invoke-Step 'kiểm tra .exe một file' {
+        & "$PSScriptRoot\check-exe.ps1" -Path "target\release\TwinScreen.exe"
+        if (-not $?) { exit 1 }
+    }
 }
 
 Write-Host "`nTẤT CẢ XANH" -ForegroundColor Green

@@ -470,3 +470,41 @@ giải mã.
 **Hệ quả:** CPU đổi màu mỗi khung 1080p giảm từ ~25 ms xuống ~3 ms; bớt một lần cấp phát 8 MB
 và một lần quét toàn khung mỗi khung hình.
 [CẦN NGƯỜI TEST] đo CPU tổng của tiến trình trên hai máy thật khi xem video/hình động.
+
+---
+
+## D030 — `.exe` không còn phụ thuộc `libstdc++-6.dll` (sửa lỗi khởi động 0xC000007B)
+
+**Bối cảnh:** bản 0.2.34 mở ra thì Windows báo lỗi khởi động `0xC000007B`. Nguyên nhân: bộ giải
+mã OpenH264 trong crate `openh264-sys2` được biên dịch bằng C++ qua `cc`, và `cc` mặc định khai
+báo **link động** `libstdc++`. Kết quả là `TwinScreen.exe` nhập `libstdc++-6.dll`, một DLL chỉ có
+trên máy cài MinGW — máy người dùng không có nên Windows từ chối nạp.
+
+**Đã thử và loại:**
+- `cargo:rustc-link-arg=-static-libstdc++`: không tác dụng, vì `cc` vẫn phát `-lstdc++` tường
+  minh; `-l` tường minh vẫn chọn `libstdc++.dll.a`.
+- `CXXSTDLIB_STATIC=true`: `cc` phát `-l static:-bundle=stdc++` **bốn lần** (crate này gọi
+  `compile()` cho 4 thư viện con) và rustc báo "overriding linking modifiers from command line is
+  not supported".
+- `cargo:rustc-link-lib=static=stdc++` trong build script của app: thư viện được đặt trước các
+  object OpenH264 nên ld bỏ qua, ký hiệu `operator new` vẫn thiếu.
+
+**Quyết định:**
+1. `.cargo/config.toml`: đặt `CXXSTDLIB = ""` để `cc` **không** khai báo stdlib động nữa.
+2. `crates/app/build.rs` và `crates/platform/build.rs`: trên target `windows-gnu`, tự thêm vào cuối
+   dòng lệnh link một nhóm `--start-group` gồm `-Bstatic -lstdc++ -lgcc -lgcc_eh -lwinpthread
+   -Bdynamic -lmingwex -lmsvcrt -lkernel32`. Đặt ở cuối để thư viện C++ đứng sau object OpenH264;
+   gom nhóm để các ký hiệu CRT (`realloc`, `sprintf`, `__emutls_get_address`, `pthread_mutex_*`,
+   `__imp_GetProcessAffinityMask`...) được giải quyết. Cần ở **cả hai** crate vì
+   `cargo:rustc-link-arg` chỉ áp dụng cho target của chính crate đó — binary test của `platform`
+   cũng link OpenH264.
+3. Thêm `tools/check-exe.ps1`: đọc bảng import của PE, thất bại nếu còn DLL bắt đầu bằng `lib`
+   hoặc `msys`. `tools/build.ps1 -Release` gọi bước này sau khi build, để lỗi không tái diễn mà
+   không ai biết.
+
+**Hệ quả:** `.exe` chỉ nhập DLL của Windows (`KERNEL32`, `USER32`, `d3d11`, `mfplat`, các
+`api-ms-win-crt-*`...). Đã chạy thử: tiến trình sống, tạo cửa sổ, và loopback vẫn giải mã
+**120/120** khung bằng OpenH264 (MFT Windows: 102/120). Kích thước `.exe` tăng nhẹ do nhúng
+libstdc++/libwinpthread tĩnh — đổi lại đúng cam kết "một file .exe".
+[CẦN NGƯỜI TEST] mở app trên máy **không cài MinGW/Visual Studio** để xác nhận không còn
+`0xC000007B`.

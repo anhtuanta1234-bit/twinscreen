@@ -74,7 +74,10 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-exe.ps1
 ```
+
+Bước cuối kiểm tra `.exe` không phụ thuộc DLL ngoài Windows (bài học 0xC000007B ở D030).
 
 Lưu ý máy này: script `.ps1` có tiếng Việt **phải lưu UTF-8 kèm BOM**, nếu không PowerShell 5.1 đọc
 theo bảng mã ANSI và chữ bị lỗi. Máy cũng chặn chạy script nên phải gọi bằng

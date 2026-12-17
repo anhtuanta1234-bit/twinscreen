@@ -1,0 +1,8 @@
+[env]
+# Bộ giải mã OpenH264 viết bằng C++ (crate `openh264-sys2`). Trên target
+# `x86_64-pc-windows-gnu`, `cc` mặc định khai báo link động `libstdc++`, khiến
+# `TwinScreen.exe` đòi `libstdc++-6.dll` và báo `0xC000007B` trên máy không cài
+# MinGW. Tắt khai báo đó (để trống) rồi tự link tĩnh trong `crates/app/build.rs`.
+# Cần tắt vì `CXXSTDLIB_STATIC` làm `cc` phát cùng một `-l` có modifier 4 lần và
+# rustc từ chối. Xem DECISIONS.md D030.
+CXXSTDLIB = ""
