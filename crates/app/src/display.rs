@@ -10,27 +10,40 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Duration;
 
-use twinscreen_platform::{
-    D3D11Renderer, FrameMeta, FramePayload, RenderBackend, VideoFrame, nv12_to_bgra,
-};
+use twinscreen_platform::{D3D11Renderer, nv12_to_bgra};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GWL_STYLE, GetClientRect, GetCursorPos, GetSystemMetrics, HMENU, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    GWL_STYLE, GetClientRect, GetCursorPos, GetSystemMetrics, HCURSOR, HMENU, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
-pub type CursorState = std::sync::Arc<std::sync::Mutex<Option<(f32, f32, bool)>>>;
+/// (fx, fy, visible, shape_id) — shape_id trỏ tới hình con trỏ thật ở `CursorShapes`.
+pub type CursorState = std::sync::Arc<std::sync::Mutex<Option<(f32, f32, bool, u32)>>>;
+
+/// Hình con trỏ thật của máy chính (BGRA kèm điểm nóng), nhận qua gói TSC2.
+#[derive(Clone, Debug)]
+pub struct CursorShape {
+    pub w: u32,
+    pub h: u32,
+    pub hx: i32,
+    pub hy: i32,
+    pub bgra: Vec<u8>,
+}
+
+pub type CursorShapes =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<CursorShape>>>>;
 
 pub struct DisplayHandle {
     pub tx: SyncSender<(Vec<u8>, u32, u32)>,
@@ -105,6 +118,12 @@ unsafe extern "system" fn display_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            // Ẩn con trỏ native của máy phụ: con trỏ hiển thị là hình thật của
+            // máy chính vẽ trong khung hình (tránh hai con trỏ chồng nhau).
+            let _ = unsafe { SetCursor(HCURSOR::default()) };
+            LRESULT(1)
+        }
         WM_COMMAND => {
             if (wparam.0 >> 16) == 0 && (wparam.0 & 0xffff) == 9001 {
                 let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -171,7 +190,7 @@ unsafe extern "system" fn display_wndproc(
 }
 
 /// Bật luồng cửa sổ hiển thị. Gửi frame BGRA qua `handle.tx`.
-pub fn spawn_display(cursor_state: CursorState) -> DisplayHandle {
+pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> DisplayHandle {
     let prev = PREV_DISPLAY_HWND.swap(0, Ordering::Relaxed);
     if prev != 0 {
         let prev_hwnd = HWND(prev as *mut core::ffi::c_void);
@@ -185,7 +204,7 @@ pub fn spawn_display(cursor_state: CursorState) -> DisplayHandle {
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
     thread::spawn(move || {
-        run_display_loop(rx, addr_rx, cursor_state, closed_thread);
+        run_display_loop(rx, addr_rx, cursor_state, cursor_shapes, closed_thread);
     });
 
     DisplayHandle {
@@ -321,10 +340,76 @@ fn restore_rect(dst: &mut [u8], src: &[u8], width: u32, x0: i32, y0: i32, rw: i3
     }
 }
 
+/// Vẽ hình con trỏ thật (alpha-blend theo điểm nóng), phóng theo tỉ lệ
+/// cửa sổ/hình gốc bằng lấy mẫu điểm gần nhất. Trả về rect đã vẽ (để khôi phục).
+fn draw_cursor_image(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    shape: &CursorShape,
+    cx: i32,
+    cy: i32,
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    let dw = ((shape.w as f32 * scale).round() as i32).max(1);
+    let dh = ((shape.h as f32 * scale).round() as i32).max(1);
+    let hx = (shape.hx as f32 * scale).round() as i32;
+    let hy = (shape.hy as f32 * scale).round() as i32;
+    let x0 = cx - hx;
+    let y0 = cy - hy;
+    for dy in 0..dh {
+        let sy = ((dy as f32 / scale.max(f32::EPSILON)) as i32).clamp(0, shape.h as i32 - 1);
+        let y = y0 + dy;
+        if y < 0 || y >= height as i32 {
+            continue;
+        }
+        for dx in 0..dw {
+            let sx = ((dx as f32 / scale.max(f32::EPSILON)) as i32).clamp(0, shape.w as i32 - 1);
+            let x = x0 + dx;
+            if x < 0 || x >= width as i32 {
+                continue;
+            }
+            let sp = ((sy as u32 * shape.w + sx as u32) * 4) as usize;
+            if sp + 3 >= shape.bgra.len() {
+                continue;
+            }
+            let a = shape.bgra[sp + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let dp = ((y as u32 * width + x as u32) * 4) as usize;
+            if dp + 3 >= bgra.len() {
+                continue;
+            }
+            if a == 255 {
+                bgra[dp] = shape.bgra[sp];
+                bgra[dp + 1] = shape.bgra[sp + 1];
+                bgra[dp + 2] = shape.bgra[sp + 2];
+            } else {
+                for c in 0..3 {
+                    let s = shape.bgra[sp + c] as u32;
+                    let d = bgra[dp + c] as u32;
+                    bgra[dp + c] = ((s * a + d * (255 - a)) / 255) as u8;
+                }
+            }
+            bgra[dp + 3] = 255;
+        }
+    }
+    (x0 - 2, y0 - 2, dw + 4, dh + 4)
+}
+
+fn lookup_shape(shapes: &CursorShapes, id: u32) -> Option<Arc<CursorShape>> {
+    if id == 0 {
+        return None;
+    }
+    shapes.lock().ok().and_then(|m| m.get(&id).cloned())
+}
+
 fn run_display_loop(
     rx: Receiver<(Vec<u8>, u32, u32)>,
     addr_rx: std::sync::mpsc::Receiver<std::net::SocketAddr>,
     cursor_state: CursorState,
+    cursor_shapes: CursorShapes,
     closed: Arc<AtomicBool>,
 ) {
     std::panic::set_hook(Box::new(|info| {
@@ -440,7 +525,6 @@ fn run_display_loop(
     let mut quit = false;
     let input_sock: Option<std::net::UdpSocket> = std::net::UdpSocket::bind("0.0.0.0:0").ok();
     let mut last_sent_cursor: (i32, i32) = (i32::MIN, i32::MIN);
-    let mut last_cursor_sent_at = std::time::Instant::now();
     let mut client_w: u32 = 0;
     let mut client_h: u32 = 0;
     // Khung sạch (chưa vẽ con trỏ) và khung đang hiển thị: con trỏ được vẽ lại
@@ -448,6 +532,8 @@ fn run_display_loop(
     let mut clean_frame: Option<Vec<u8>> = None;
     let mut shown_frame: Option<Vec<u8>> = None;
     let mut prev_cursor_px: Option<(i32, i32)> = None;
+    let mut prev_cursor_rect: Option<(i32, i32, i32, i32)> = None;
+    let mut prev_shape_id: u32 = 0;
     let mut prev_hover = false;
     loop {
         // Bơm thông điệp cửa sổ.
@@ -512,14 +598,15 @@ fn run_display_loop(
                     let _ = s.send(&pkt);
                 }
             }
+            // Gửi ngay khi chuột đổi ≥1px, không chờ nhịp 16ms: gói nhỏ, chỉ
+            // chứa vị trí mới nhất nên kéo thả không bị tích lũy độ trễ.
             if cursor_pt.x >= 0
                 && cursor_pt.y >= 0
                 && client_w > 0
                 && client_h > 0
                 && (cursor_pt.x - last_sent_cursor.0).abs()
                     + (cursor_pt.y - last_sent_cursor.1).abs()
-                    >= 2
-                && last_cursor_sent_at.elapsed() >= Duration::from_millis(16)
+                    >= 1
             {
                 let fx = cursor_pt.x as f32 / client_w as f32;
                 let fy = cursor_pt.y as f32 / client_h as f32;
@@ -530,7 +617,6 @@ fn run_display_loop(
                 pkt.extend_from_slice(&fy.to_bits().to_le_bytes());
                 let _ = s.send(&pkt);
                 last_sent_cursor = (cursor_pt.x, cursor_pt.y);
-                last_cursor_sent_at = std::time::Instant::now();
             }
         }
         // Lấy frame mới nhất (xả hết hàng đợi, chỉ giữ khung hình cuối cùng).
@@ -555,6 +641,8 @@ fn run_display_loop(
             clean_frame = None;
             shown_frame = None;
             prev_cursor_px = None;
+            prev_cursor_rect = None;
+            prev_shape_id = 0;
             // Tạo lại bộ hiển thị đúng kích thước cửa sổ mới (an toàn hơn ResizeBuffers).
             let recreated = {
                 drop(renderer);
@@ -579,12 +667,15 @@ fn run_display_loop(
             && let Ok(bgra) = nv12_to_bgra(&nv12, w, h)
         {
             rendered_new = true;
-            let mut bgra = if w == client_w && h == client_h {
+            let bgra = if w == client_w && h == client_h {
                 bgra
             } else {
                 scale_pixels(&bgra, w, h, client_w, client_h)
             };
-            clean_frame = Some(bgra.clone());
+            // Chỉ sao chép MỘT lần cho khung sạch; phần vẽ thêm (dải THOÁT,
+            // con trỏ) nằm trên bản làm việc và trình chiếu thẳng từ đó.
+            clean_frame = Some(bgra);
+            let mut bgra = clean_frame.as_ref().map_or_else(Vec::new, Clone::clone);
             if hover_top {
                 let x0 = ((client_w / 2).saturating_sub(140)) as usize;
                 let y0 = 8usize;
@@ -651,35 +742,35 @@ fn run_display_loop(
                     }
                 }
             }
-            match cursor_state.lock().map(|g| *g) {
-                Ok(Some((cfx, cfy, cvis))) if cvis => {
-                    prev_cursor_px = Some((
+            let (cur_px, cur_shape) = match cursor_state.lock().map(|g| *g) {
+                Ok(Some((cfx, cfy, cvis, sid))) if cvis => (
+                    Some((
                         (cfx * client_w as f32) as i32,
                         (cfy * client_h as f32) as i32,
-                    ));
-                }
-                _ => prev_cursor_px = None,
-            }
-            if let Some((cpx, cpy)) = prev_cursor_px {
-                draw_cursor_arrow(&mut bgra, client_w, client_h, cpx, cpy);
-            }
-            shown_frame = Some(bgra.clone());
-            prev_hover = hover_top;
-            let frame = VideoFrame {
-                meta: FrameMeta {
-                    cursor_x: 0,
-                    cursor_y: 0,
-                    cursor_visible: false,
-                    output_origin_x: 0,
-                    output_origin_y: 0,
-                    width: client_w,
-                    height: client_h,
-                    timestamp_100ns: 0,
-                    keyframe: false,
-                },
-                payload: FramePayload::Cpu(bgra),
+                    )),
+                    sid,
+                ),
+                _ => (None, 0),
             };
-            match renderer.render(&frame) {
+            prev_cursor_px = cur_px;
+            prev_shape_id = cur_shape;
+            if let Some((cpx, cpy)) = cur_px {
+                prev_cursor_rect = Some(
+                    if let Some(shape) = lookup_shape(&cursor_shapes, cur_shape) {
+                        let scale = client_w as f32 / frame_w.max(1) as f32;
+                        draw_cursor_image(&mut bgra, client_w, client_h, &shape, cpx, cpy, scale)
+                    } else {
+                        draw_cursor_arrow(&mut bgra, client_w, client_h, cpx, cpy);
+                        (cpx - 3, cpy - 3, 30, 46)
+                    },
+                );
+            } else {
+                prev_cursor_rect = None;
+            }
+            shown_frame = Some(bgra);
+            prev_hover = hover_top;
+            let shown_slice: &[u8] = shown_frame.as_deref().unwrap_or(&[]);
+            match renderer.render_bgra(shown_slice, client_w, client_h) {
                 Ok(()) => {
                     static BEAT: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
@@ -696,57 +787,96 @@ fn run_display_loop(
         // Không có hình mới: vẫn vẽ lại con trỏ + dải THOÁT theo vị trí hiện tại để
         // chuột máy chính chạy tức thì ở máy phụ, không chờ nhịp hình.
         if !rendered_new && let (Some(clean), Some(shown)) = (&clean_frame, &mut shown_frame) {
-            let cur_pos = match cursor_state.lock().map(|g| *g) {
-                Ok(Some((cfx, cfy, cvis)))
+            let (cur_pos, cur_shape) = match cursor_state.lock().map(|g| *g) {
+                Ok(Some((cfx, cfy, cvis, sid)))
                     if cvis && (0.0..=1.0).contains(&cfx) && (0.0..=1.0).contains(&cfy) =>
                 {
-                    Some((
-                        (cfx * client_w as f32) as i32,
-                        (cfy * client_h as f32) as i32,
-                    ))
+                    (
+                        Some((
+                            (cfx * client_w as f32) as i32,
+                            (cfy * client_h as f32) as i32,
+                        )),
+                        sid,
+                    )
                 }
-                _ => None,
+                _ => (None, 0),
             };
-            if cur_pos != prev_cursor_px || hover_top != prev_hover {
-                if let Some((px, py)) = prev_cursor_px {
+            if cur_pos != prev_cursor_px || cur_shape != prev_shape_id || hover_top != prev_hover {
+                if let Some((rx, ry, rw, rh)) = prev_cursor_rect {
+                    restore_rect(shown, clean, client_w, rx, ry, rw, rh);
+                } else if let Some((px, py)) = prev_cursor_px {
                     restore_rect(shown, clean, client_w, px - 3, py - 3, 30, 46);
                 }
                 if prev_hover && !hover_top {
                     let sx0 = (client_w / 2).saturating_sub(140) as i32;
                     restore_rect(shown, clean, client_w, sx0, 6, 284, 42);
                 }
+                prev_cursor_rect = None;
                 if let Some((cpx, cpy)) = cur_pos {
-                    draw_cursor_arrow(shown, client_w, client_h, cpx, cpy);
+                    prev_cursor_rect = Some(
+                        if let Some(shape) = lookup_shape(&cursor_shapes, cur_shape) {
+                            let scale = client_w as f32 / frame_w.max(1) as f32;
+                            draw_cursor_image(shown, client_w, client_h, &shape, cpx, cpy, scale)
+                        } else {
+                            draw_cursor_arrow(shown, client_w, client_h, cpx, cpy);
+                            (cpx - 3, cpy - 3, 30, 46)
+                        },
+                    );
                 }
                 prev_cursor_px = cur_pos;
+                prev_shape_id = cur_shape;
                 prev_hover = hover_top;
-                let out = shown.clone();
-                let frame = VideoFrame {
-                    meta: FrameMeta {
-                        cursor_x: 0,
-                        cursor_y: 0,
-                        cursor_visible: false,
-                        output_origin_x: 0,
-                        output_origin_y: 0,
-                        width: client_w,
-                        height: client_h,
-                        timestamp_100ns: 0,
-                        keyframe: false,
-                    },
-                    payload: FramePayload::Cpu(out),
-                };
-                if let Err(e) = renderer.render(&frame) {
+                // Trình chiếu thẳng từ bộ đệm đang hiển thị, không sao chép khung hình.
+                if let Err(e) = renderer.render_bgra(shown, client_w, client_h) {
                     dlog(&format!("render con tro loi: {e}"));
                 }
             }
         }
-        thread::sleep(Duration::from_millis(4));
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_cursor_image_blends_at_hotspot() {
+        // Hình 2x2: đỏ đặc, xanh bán trong suốt, 2 ô còn lại trong suốt.
+        let shape = CursorShape {
+            w: 2,
+            h: 2,
+            hx: 0,
+            hy: 0,
+            bgra: vec![
+                0, 0, 255, 255, // B,G,R,A đỏ đặc
+                255, 0, 0, 128, // xanh lam nửa trong suốt
+                0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        };
+        let (w, h) = (8u32, 8u32);
+        let mut bgra = vec![64u8; (w * h * 4) as usize];
+        for p in (3..bgra.len()).step_by(4) {
+            bgra[p] = 255;
+        }
+        let rect = draw_cursor_image(&mut bgra, w, h, &shape, 3, 3, 1.0);
+        assert_eq!(rect, (1, 1, 6, 6));
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let p = ((y * w + x) * 4) as usize;
+            [bgra[p], bgra[p + 1], bgra[p + 2], bgra[p + 3]]
+        };
+        assert_eq!(at(3, 3), [0, 0, 255, 255], "pixel đỏ đặc tại hotspot");
+        let half = at(4, 3);
+        assert!(
+            half[0] > 64 && half[2] < 255,
+            "pixel nửa trong suốt phải pha trộn: {half:?}"
+        );
+        assert_eq!(
+            at(3, 4),
+            [64, 64, 64, 255],
+            "vùng trong suốt không được đổi"
+        );
+    }
 
     #[test]
     fn diag_cursor_arrow_shape() {

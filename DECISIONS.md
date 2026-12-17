@@ -284,7 +284,17 @@ frame_id(4) || frag_index(2) || reserved(2)` (little-endian).
 
 **Đã thử và đo lại (không giảm được):** đổi Main → Baseline (SPS đọc được profile 66, POC type 2, 1 reference frame), đặt `MF_MT_ALL_SAMPLES_INDEPENDENT` trên output, gọi `CODECAPI_AVEncVideoForceKeyFrame` với `VT_EMPTY` lẫn `VT_UI4`, đặt `MF_LOW_LATENCY` trên activate decoder, gắn `MFSampleExtension_Discontinuity` cho khung đầu, và `MFT_MESSAGE_COMMAND_DRAIN` sau mỗi gói kèm `START_OF_STREAM`/discontinuity theo tài liệu MF. DRAIN chỉ trả đúng 1 khung rồi không tiếp tục được; các cách còn lại vẫn cho `lags=18`.
 
-**Quyết định:** giữ đường H.264 MF đồng bộ hiện tại cho bản 0.2.28, không báo đã đạt HDMI-like, không tự ý đổi sang API chưa biên dịch được. Tiếp tục dùng kênh con trỏ riêng, input ngược riêng, swap-chain tearing để giảm trễ cảm nhận; ghi số đo thật vào báo cáo và đánh dấu **[CẦN NGƯỜI TEST]** việc đo trên hai laptop có decoder DXVA/async. Chỉ thay đường giải mã khi có MFT async/GPU được xác nhận bằng compile và đo lại.
+**Quyết định:** giữ đường H.264 MF đồng bộ hiện tại cho bản 0.2.28/0.2.29, không báo đã đạt HDMI-like, không tự ý đổi sang API chưa biên dịch được. Tiếp tục dùng kênh con trỏ riêng, input ngược riêng, swap-chain tearing để giảm trễ cảm nhận; ghi số đo thật vào báo cáo và đánh dấu **[CẦN NGƯỜI TEST]** việc đo trên hai laptop có decoder DXVA/async. Chỉ thay đường giải mã khi có MFT async/GPU được xác nhận bằng compile và đo lại.
+
+---
+
+## D023 — Con trỏ thật của máy chính + giảm đường nóng input
+
+**Bối cảnh:** người dùng yêu cầu con trỏ trên màn hình phụ giống máy chính (không phải mũi tên tự vẽ), kéo/click mượt hơn và giảm delay. Đường cũ vẽ đa giác mũi tên cố định, sao chép khung hình 1080p cho mỗi lần chuột nhúc nhích, và ghi log file cho từng gói chuột.
+
+**Quyết định:** máy gửi trích hình con trỏ hệ thống thật bằng `GetCursorInfo` + `GetIconInfo`/`GetDIBits` và gửi gói `TSC2` (id, kích thước, hotspot, BGRA). Máy nhận vẽ ảnh con trỏ alpha-blend tại hotspot, ẩn con trỏ native (`WM_SETCURSOR`) để tránh hai con trỏ. Bỏ clone frame 1080p trên đường con trỏ (`render_bgra` trực tiếp), bỏ ghi log file cho gói di chuyển/click thành công, giảm nhịp vòng con trỏ 4ms/2ms và gửi vị trí khi đổi ≥1px. Bộ giải mã vẫn là MF software; không hứa “0% delay”.
+
+**Hệ quả:** hình dạng con trỏ (mũi tên/I-beam/tay) theo máy chính khi `TSC2` tới; nếu mất gói hình thì tạm dùng mũi tên dự phòng. Độ trễ codec 18 frame trên máy chỉ có MFT software vẫn còn; cần GPU/decoder async hoặc đường capture/render khác để tiến gần HDMI hơn. [CẦN NGƯỜI TEST] hai laptop thật.
 
 
 

@@ -124,6 +124,20 @@ impl D3D11Renderer {
     }
 }
 
+impl D3D11Renderer {
+    /// Present thẳng một buffer BGRA có sẵn mà không sao chép thêm: dùng cho
+    /// đường vẽ lại con trỏ (gọi tới vài trăm lần/giây ở máy nhận).
+    pub fn render_bgra(&mut self, data: &[u8], width: u32, height: u32) -> BackendResult<()> {
+        if width != self.width || height != self.height {
+            return Err(BackendError::Message(format!(
+                "TS-REN-030 render_bgra sai cỡ: {width}x{height} != {}x{}",
+                self.width, self.height
+            )));
+        }
+        self.present_bgra(data)
+    }
+}
+
 impl RenderBackend for D3D11Renderer {
     fn render(&mut self, frame: &VideoFrame) -> BackendResult<()> {
         match &frame.payload {

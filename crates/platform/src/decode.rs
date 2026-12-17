@@ -295,10 +295,13 @@ fn make_input_sample(bytes: &[u8], frame_index: u32) -> BackendResult<IMFSample>
         .map_err(|e| BackendError::Message(format!("TS-DEC-034 sample: {e}")))?;
     unsafe { sample.AddBuffer(&buffer) }
         .map_err(|e| BackendError::Message(format!("TS-DEC-035 add: {e}")))?;
-    // 60fps nominal timestamp for decoder ordering.
-    let _ = frame_index;
-    unsafe { sample.SetSampleTime(0) }
+    // Timestamp tăng dần theo nhịp 60fps: trước đây mọi sample đều có time=0,
+    // khiến decoder MF đệm chờ như thể các mốc thời gian trùng nhau.
+    let ts = i64::from(frame_index) * 166_666;
+    unsafe { sample.SetSampleTime(ts) }
         .map_err(|e| BackendError::Message(format!("TS-DEC-036 time: {e}")))?;
+    unsafe { sample.SetSampleDuration(166_666) }
+        .map_err(|e| BackendError::Message(format!("TS-DEC-039 duration: {e}")))?;
     Ok(sample)
 }
 

@@ -656,9 +656,10 @@ pub(crate) fn run_net_recv_capture(
     set_recv_buffer(&sock);
     sock.set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
-    let cursor_state: std::sync::Arc<std::sync::Mutex<Option<(f32, f32, bool)>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let display = display::spawn_display(cursor_state.clone());
+    let cursor_state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let cursor_shapes: display::CursorShapes =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let display = display::spawn_display(cursor_state.clone(), cursor_shapes.clone());
     let mut addr_sent = false;
     let mut displayed: u32 = 0;
     let mut reasm = Reassembler::new(60);
@@ -691,14 +692,49 @@ pub(crate) fn run_net_recv_capture(
                         .addr_tx
                         .send(std::net::SocketAddr::new(addr.ip(), 9998));
                 }
+                if n >= 16 && &buf[..4] == b"TSC2" {
+                    // Hình con trỏ thật từ máy chính: id, w, h, hotspot, BGRA.
+                    let id = u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
+                    let w = u16::from_le_bytes(buf[8..10].try_into().unwrap_or([0; 2])) as u32;
+                    let h = u16::from_le_bytes(buf[10..12].try_into().unwrap_or([0; 2])) as u32;
+                    let hx = u16::from_le_bytes(buf[12..14].try_into().unwrap_or([0; 2])) as i32;
+                    let hy = u16::from_le_bytes(buf[14..16].try_into().unwrap_or([0; 2])) as i32;
+                    let need = (w * h * 4) as usize;
+                    if id != 0
+                        && w > 0
+                        && h > 0
+                        && n >= 16 + need
+                        && let Ok(mut m) = cursor_shapes.lock()
+                    {
+                        if m.len() >= 64 {
+                            m.clear();
+                        }
+                        m.insert(
+                            id,
+                            std::sync::Arc::new(display::CursorShape {
+                                w,
+                                h,
+                                hx,
+                                hy,
+                                bgra: buf[16..16 + need].to_vec(),
+                            }),
+                        );
+                    }
+                    continue;
+                }
                 if n >= 13 && &buf[..4] == b"TSC1" {
                     let fx =
                         f32::from_bits(u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4])));
                     let fy =
                         f32::from_bits(u32::from_le_bytes(buf[8..12].try_into().unwrap_or([0; 4])));
                     let vis = buf[12] != 0;
+                    let shape = if n >= 17 {
+                        u32::from_le_bytes(buf[13..17].try_into().unwrap_or([0; 4]))
+                    } else {
+                        0
+                    };
                     if let Ok(mut st) = cursor_state.lock() {
-                        *st = Some((fx, fy, vis));
+                        *st = Some((fx, fy, vis, shape));
                     }
                     continue;
                 }
@@ -845,7 +881,9 @@ fn spawn_input_listener(
             let kind = buf[4];
             let a = i32::from_le_bytes(buf[5..9].try_into().unwrap_or([0; 4]));
             let b = i32::from_le_bytes(buf[9..13].try_into().unwrap_or([0; 4]));
-            {
+            // Không ghi file cho từng gói di chuyển (kind=0): mở/ghi/đóng file
+            // ngay trên đường nóng làm tăng độ trễ và giật thao tác chuột.
+            if kind != 0 {
                 use std::io::Write;
                 let path = std::env::temp_dir().join("TwinScreen-input.log");
                 if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -942,19 +980,187 @@ fn inject_input(kind: u8, a: i32, b: i32, origin_state: &std::sync::Mutex<(i32, 
             std::mem::size_of::<INPUT>() as i32,
         )
     };
-    use std::io::Write;
-    let path = std::env::temp_dir().join("TwinScreen-input.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)
-    {
-        if sent == 0 {
+    // Chỉ ghi log khi thất bại: ghi thành công cho từng sự kiện cũng nằm trên
+    // đường nóng của chuột/phím.
+    if sent == 0 {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("TwinScreen-input.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+        {
             let _ = writeln!(f, "SendInput THAT BAI kind={kind}");
-        } else {
-            let _ = writeln!(f, "SendInput OK kind={kind} sent={sent}");
         }
     }
+}
+
+/// Ảnh con trỏ thật của máy chính (BGRA + điểm nóng), trích bằng GDI.
+struct CursorImage {
+    w: u16,
+    h: u16,
+    hx: u16,
+    hy: u16,
+    bgra: Vec<u8>,
+}
+
+/// Trích hình con trỏ hiện tại từ một `HCURSOR`: sao chép icon, đọc bitmap màu
+/// 32bpp (kèm alpha của con trỏ màu); với con trỏ đơn sắc thì dựng từ mặt nạ AND/XOR.
+fn extract_cursor_image(
+    hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+) -> Option<CursorImage> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDIBits, GetObjectW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CopyIcon, DestroyIcon, GetIconInfo, ICONINFO};
+
+    if hcursor.0.is_null() {
+        return None;
+    }
+    let icon = unsafe { CopyIcon(hcursor) }.ok()?;
+    let mut info = ICONINFO::default();
+    if unsafe { GetIconInfo(icon, &mut info) }.is_err() {
+        let _ = unsafe { DestroyIcon(icon) };
+        return None;
+    }
+    let hx = info.xHotspot.min(u16::MAX as u32) as u16;
+    let hy = info.yHotspot.min(u16::MAX as u32) as u16;
+
+    // Đọc mặt nạ AND/XOR 1bpp để suy alpha khi bitmap màu thiếu kênh alpha.
+    let read_mask = |hbmp: windows::Win32::Graphics::Gdi::HBITMAP, w: u32, h: u32| -> Vec<u8> {
+        let mut bm = BITMAP::default();
+        if unsafe {
+            GetObjectW(
+                hbmp,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            )
+        } == 0
+        {
+            return Vec::new();
+        }
+        let mw = bm.bmWidth.max(0) as u32;
+        let mh = bm.bmHeight.max(0) as u32;
+        if mw == 0 || mh == 0 {
+            return Vec::new();
+        }
+        let stride = (mw.div_ceil(32) * 4) as usize;
+        let mut bits = vec![0u8; stride * mh as usize];
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return Vec::new();
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: mw as i32,
+                biHeight: mh as i32,
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = unsafe {
+            GetDIBits(
+                dc,
+                hbmp,
+                0,
+                mh,
+                Some(bits.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        let _ = unsafe { DeleteDC(dc) };
+        let _ = w;
+        let _ = h;
+        bits
+    };
+
+    let mut result: Option<CursorImage> = None;
+    if !info.hbmColor.is_invalid() {
+        let mut bm = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                info.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            )
+        };
+        if got != 0 {
+            let w = bm.bmWidth.unsigned_abs();
+            let h = bm.bmHeight.unsigned_abs();
+            if w > 0 && h > 0 && w <= 256 && h <= 256 {
+                let dc = unsafe { CreateCompatibleDC(None) };
+                if !dc.is_invalid() {
+                    let mut bgra = vec![0u8; (w * h * 4) as usize];
+                    let mut bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w as i32,
+                            biHeight: -(h as i32),
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let lines = unsafe {
+                        GetDIBits(
+                            dc,
+                            info.hbmColor,
+                            0,
+                            h,
+                            Some(bgra.as_mut_ptr().cast()),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        )
+                    };
+                    let _ = unsafe { DeleteDC(dc) };
+                    if lines != 0 {
+                        // Nhiều con trỏ màu để alpha = 0 cho vùng minh bạch: lấy
+                        // alpha đó; nếu alpha toàn 0 thì suy từ mặt nạ AND.
+                        let any_alpha = bgra.iter().skip(3).step_by(4).any(|&a| a != 0);
+                        if !any_alpha && !info.hbmMask.is_invalid() {
+                            let mask = read_mask(info.hbmMask, w, h);
+                            let stride = (w.div_ceil(32) * 4) as usize;
+                            for y in 0..h as usize {
+                                for x in 0..w as usize {
+                                    let p = (y * w as usize + x) * 4;
+                                    let byte = if y * stride + x / 8 < mask.len() {
+                                        mask[y * stride + x / 8]
+                                    } else {
+                                        0
+                                    };
+                                    let transparent = (byte >> (7 - (x % 8))) & 1 != 0;
+                                    bgra[p + 3] = if transparent { 0 } else { 255 };
+                                }
+                            }
+                        }
+                        result = Some(CursorImage {
+                            w: w as u16,
+                            h: h as u16,
+                            hx,
+                            hy,
+                            bgra,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !info.hbmMask.is_invalid() {
+        let _ = unsafe { DeleteObject(info.hbmMask) };
+    }
+    if !info.hbmColor.is_invalid() {
+        let _ = unsafe { DeleteObject(info.hbmColor) };
+    }
+    let _ = unsafe { DestroyIcon(icon) };
+    result
 }
 
 fn spawn_cursor_sender(
@@ -964,12 +1170,17 @@ fn spawn_cursor_sender(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let mut last: Option<(f32, f32, bool)> = None;
+        use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+        let mut last: Option<(f32, f32, bool, u32)> = None;
+        let mut last_hcursor: usize = 0;
+        let mut shape_id: u32 = 0;
+        let mut shape_img: Option<CursorImage> = None;
+        let mut shape_sent_at = std::time::Instant::now() - Duration::from_secs(2);
         loop {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(4));
             let mut pt = windows::Win32::Foundation::POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
                 continue;
@@ -981,23 +1192,60 @@ fn spawn_cursor_sender(
             if ow <= 0.0 || oh <= 0.0 {
                 continue;
             }
+            // Hình con trỏ thật của máy chính: đổi handle hoặc gửi lại định kỳ
+            // (phòng mất gói UDP) thì gửi kèm TSC2 trước gói vị trí TSC1.
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            let showing = unsafe { GetCursorInfo(&mut ci) }.is_ok()
+                && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+                && !ci.hCursor.0.is_null();
+            let hval = if showing { ci.hCursor.0 as usize } else { 0 };
+            if showing
+                && hval != last_hcursor
+                && let Some(img) = extract_cursor_image(ci.hCursor)
+            {
+                shape_id = shape_id.wrapping_add(1).max(1);
+                shape_img = Some(img);
+                last_hcursor = hval;
+            }
+            if let Some(img) = &shape_img
+                && (shape_sent_at.elapsed() >= Duration::from_millis(800))
+            {
+                let mut sp = Vec::with_capacity(16 + img.bgra.len());
+                sp.extend_from_slice(b"TSC2");
+                sp.extend_from_slice(&shape_id.to_le_bytes());
+                sp.extend_from_slice(&img.w.to_le_bytes());
+                sp.extend_from_slice(&img.h.to_le_bytes());
+                sp.extend_from_slice(&img.hx.to_le_bytes());
+                sp.extend_from_slice(&img.hy.to_le_bytes());
+                sp.extend_from_slice(&img.bgra);
+                let _ = sock.send_to(&sp, &target);
+                shape_sent_at = std::time::Instant::now();
+            }
             let fx = (pt.x - ox) as f32 / ow;
             let fy = (pt.y - oy) as f32 / oh;
-            let vis = (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
+            let vis = showing && (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
+            let cur = (fx, fy, vis, shape_id);
             let changed = match &last {
-                Some((lx, ly, lv)) => {
-                    (*lx - fx).abs() > 0.0015 || (*ly - fy).abs() > 0.0015 || *lv != vis
+                Some((lx, ly, lv, ls)) => {
+                    (*lx - fx).abs() > 0.0005
+                        || (*ly - fy).abs() > 0.0005
+                        || *lv != vis
+                        || *ls != shape_id
                 }
                 None => true,
             };
             if changed {
-                let mut cp = Vec::with_capacity(13);
+                let mut cp = Vec::with_capacity(17);
                 cp.extend_from_slice(b"TSC1");
                 cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
                 cp.extend_from_slice(&fy.clamp(0.0, 1.0).to_bits().to_le_bytes());
                 cp.push(if vis { 1 } else { 0 });
+                cp.extend_from_slice(&shape_id.to_le_bytes());
                 let _ = sock.send_to(&cp, &target);
-                last = Some((fx, fy, vis));
+                last = Some(cur);
             }
         }
     });
@@ -1175,7 +1423,11 @@ pub(crate) fn run_net_send_capture(
                 }
             }
         };
-        last_nv12 = Some(nv12.clone());
+        // Chỉ giữ bản sao khung tĩnh tối đa mỗi 2 giây (để phát lại khi màn hình
+        // đứng yên): tránh sao chép ~3MB cho từng khung hình 60fps.
+        if last_nv12.is_none() || last_sent_at.elapsed() >= Duration::from_secs(2) {
+            last_nv12 = Some(nv12.clone());
+        }
         last_sent_at = std::time::Instant::now();
         let nv12_frame = VideoFrame {
             meta: FrameMeta {
@@ -1292,6 +1544,39 @@ mod input_diag_tests {
             windows::Win32::UI::WindowsAndMessaging::SetCursorPos(original.0, original.1)
         };
         assert!(moved, "SetCursorPos không đưa chuột tới vị trí mong đợi");
+    }
+
+    #[test]
+    #[ignore = "diagnostic extracts the real system cursor image via GDI"]
+    fn diag_extract_cursor_image() {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW};
+        // Tiến trình test có thể không có con trỏ đang hiển thị (handle null):
+        // trích từ con trỏ hệ thống vẫn kiểm chứng toàn bộ đường GDI.
+        let h_arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("LoadCursorW IDC_ARROW");
+        let img = extract_cursor_image(h_arrow).expect("trich xuat con tro that bai");
+        let visible = img
+            .bgra
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .filter(|&&a| a > 0)
+            .count();
+        eprintln!(
+            "CURSOR_IMG w={} h={} hx={} hy={} opaque_px={} bytes={}",
+            img.w,
+            img.h,
+            img.hx,
+            img.hy,
+            visible,
+            img.bgra.len()
+        );
+        assert!(img.w > 0 && img.h > 0);
+        assert_eq!(img.bgra.len(), img.w as usize * img.h as usize * 4);
+        assert!(
+            visible > 0,
+            "con tro trich duoc nhung khong co diem nao hien thi"
+        );
+        assert!(img.hx < img.w && img.hy < img.h, "hotspot ngoai hinh");
     }
 
     #[test]
