@@ -16,10 +16,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use twinscreen_platform::{D3D11Renderer, nv12_to_bgra};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateBitmap, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteObject, GetDC, ReleaseDC,
+    DIB_RGB_COLORS, DeleteObject, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, ReleaseDC,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,12 +30,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetSystemMetrics, HCURSOR, ICONINFO, IsWindowVisible, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOWNOACTIVATE, SetCursor, SetCursorPos, ShowWindow, TranslateMessage,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_QUIT,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
-    WindowFromPoint,
+    GetCursorPos, GetSystemMetrics, HCURSOR, HWND_TOPMOST, ICONINFO, IsWindowVisible, LoadCursorW,
+    MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetCursorPos, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_QUIT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -165,12 +167,14 @@ fn spawn_cursor_thread(
                 wait_cursor(&wake_rx, 1);
                 continue;
             }
-            let tx = ox + (fx.clamp(0.0, 1.0) * cw as f32) as i32;
-            let ty = oy + (fy.clamp(0.0, 1.0) * ch as f32) as i32;
+            let (tx, ty) = clamp_cursor_target(ox, oy, cw, ch, fx, fy);
+            // Tay người dùng máy nhận vừa rê chuột thật (lệch khỏi đích đã áp
+            // quá ngưỡng) → nhường quyền 300 ms. Ngưỡng 3 điểm ảnh để sai số
+            // làm tròn của SetCursorPos/DPI không bao giờ bị hiểu nhầm là người
+            // dùng đang cầm chuột (trước đây ngưỡng 2 làm con trỏ giật cục).
             if let Some((lx, ly)) = last_applied
-                && (pt.x - lx).abs() + (pt.y - ly).abs() > 2
+                && manhattan(pt.x, pt.y, lx, ly) > 3
             {
-                // Tay người dùng vừa rê chuột thật: nhường quyền 300 ms.
                 set_local_control_for(Duration::from_millis(300));
             }
             if local_control_active() {
@@ -186,6 +190,24 @@ fn spawn_cursor_thread(
         }
         let _ = unsafe { timeEndPeriod(1) };
     })
+}
+
+/// Chênh lệch Manhattan giữa hai điểm (điểm ảnh) — dùng cho ngưỡng phát hiện
+/// người dùng máy nhận tự rê chuột.
+fn manhattan(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
+    (ax - bx).abs() + (ay - by).abs()
+}
+
+/// Đổi toạ độ chuẩn hoá (0..1) trong khung hình sang điểm ảnh của cửa sổ hình,
+/// kẹp vào trong màn hình. Trước đây `fx = 1.0` cho ra `ox + cw` (nằm ngoài mép
+/// phải/dưới); Windows tự kẹp lại lệch 1–2 điểm ảnh và có thể kích hoạt nhầm
+/// chế độ "người dùng máy nhận đang tự rê chuột".
+fn clamp_cursor_target(ox: i32, oy: i32, cw: u32, ch: u32, fx: f32, fy: f32) -> (i32, i32) {
+    let max_x = ox + cw.saturating_sub(1) as i32;
+    let max_y = oy + ch.saturating_sub(1) as i32;
+    let tx = ox + (fx.clamp(0.0, 1.0) * cw as f32).round() as i32;
+    let ty = oy + (fy.clamp(0.0, 1.0) * ch as f32).round() as i32;
+    (tx.clamp(ox, max_x), ty.clamp(oy, max_y))
 }
 
 /// Chờ tối đa `ms` mili giây nhưng thức ngay khi luồng nhận gói con trỏ báo có
@@ -205,6 +227,37 @@ fn queue_input(kind: u8, a: i32, b: i32) {
 
 static PREV_DISPLAY_HWND: AtomicUsize = AtomicUsize::new(0);
 
+/// Cửa sổ hình luôn phải phủ kín đúng màn hình chứa nó (kể cả khi đổi độ phân
+/// giải/tỉ lệ hiển thị). Trước đây cửa sổ lấy kích thước màn hình chính lúc tạo
+/// và không bao giờ cập nhật, nên khi màn hình đổi cỡ thì cửa sổ bị hụt/ẩn một
+/// phần ở mép dưới rồi Windows tự kéo lại — đúng lỗi "bị ẩn nhẹ xuống dưới màn
+/// hình sau đó lại nổi lên" khi kéo cửa sổ sang máy phụ.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn fit_window_to_monitor(hwnd: HWND) {
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (x, y, w, h) = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        let rc = mi.rcMonitor;
+        (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    } else {
+        (
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        )
+    };
+    if w > 0 && h > 0 {
+        // SWP_NOACTIVATE: không cướp tiêu điểm. HWND_TOPMOST: giữ trên taskbar
+        // như màn hình thật, kể cả sau khi topology màn hình vừa đổi.
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        dlog(&format!("fit window {x},{y} {w}x{h}"));
+    }
+}
+
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe extern "system" fn display_wndproc(
     hwnd: HWND,
@@ -214,6 +267,10 @@ unsafe extern "system" fn display_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_DISPLAYCHANGE => {
+            fit_window_to_monitor(hwnd);
+            LRESULT(0)
+        }
         WM_SETCURSOR => {
             // Luôn dùng hình con trỏ thật của máy chính, không để Windows tự đổi
             // sang mũi tên/thanh chữ khi con trỏ đi qua các vùng khác nhau.
@@ -522,7 +579,10 @@ fn run_display_loop(
             WS_EX_TOPMOST,
             class_name,
             PCWSTR(title.as_ptr()),
-            WS_POPUP | WS_VISIBLE,
+            // Tạo ẩn rồi mới hiện: tắt hiệu ứng chuyển cảnh của DWM trước khi
+            // hiện để cửa sổ không trượt lên từ dưới màn hình ("nổi lên") mỗi
+            // lần hiện lại.
+            WS_POPUP,
             0,
             0,
             scr_w,
@@ -538,11 +598,18 @@ fn run_display_loop(
     };
     PREV_DISPLAY_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
     unsafe {
-        // Hiện cửa sổ KHÔNG kích hoạt: trước đây `SW_SHOW` + `SetForegroundWindow`
-        // cướp tiêu điểm của cửa sổ đang dùng (giao diện TwinScreen, trình duyệt),
-        // làm cửa sổ đó nhảy ra sau rồi lại nhảy lên. Màn hình mở rộng phải im
-        // lặng như một màn hình thật; chỉ khi người dùng bấm vào đây mới nhận
-        // tiêu điểm (Windows tự làm).
+        // Tắt hiệu ứng hiện/ẩn của Windows riêng cho cửa sổ này: màn hình mở
+        // rộng phải xuất hiện tức thì như cắm HDMI, không trượt từ đáy lên.
+        let disabled = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        // Đặt đúng hình chữ nhật màn hình chứa cửa sổ rồi mới hiện, không kích
+        // hoạt; màn hình mở rộng phải im lặng như một màn hình thật.
+        fit_window_to_monitor(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     dlog(&format!("window created frame={frame_w}x{frame_h}"));
@@ -887,6 +954,22 @@ fn run_display_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Toạ độ con trỏ phải luôn nằm TRONG cửa sổ hình (kể cả khi máy chính gửi
+    /// đúng mép 0.0 / 1.0), không được lọt ra ngoài mép phải/dưới.
+    #[test]
+    fn cursor_target_is_clamped_inside_view() {
+        let (ox, oy, cw, ch) = (1920, 0, 1920, 1080);
+        assert_eq!(clamp_cursor_target(ox, oy, cw, ch, 0.0, 0.0), (1920, 0));
+        assert_eq!(clamp_cursor_target(ox, oy, cw, ch, 1.0, 1.0), (3839, 1079));
+        let (x, y) = clamp_cursor_target(ox, oy, cw, ch, 0.5, 0.5);
+        assert!((1920..3839).contains(&x) && (0..1079).contains(&y));
+        assert_eq!(clamp_cursor_target(0, 0, 1, 1, 1.0, 1.0), (0, 0));
+        // Ngưỡng phát hiện chuột thật: lệch 3 điểm ảnh (làm tròn DPI/SetCursorPos)
+        // không được coi là người dùng cầm chuột, lệch 4 mới đúng là rê thật.
+        assert!(manhattan(100, 100, 102, 101) <= 3);
+        assert!(manhattan(100, 100, 103, 101) > 3);
+    }
 
     /// Hệ số phóng con trỏ chỉ được nằm trong 1,0–3,0 và mặc định phải lớn hơn
     /// 1,0 (người dùng phản ánh con trỏ ở máy phụ còn bé).

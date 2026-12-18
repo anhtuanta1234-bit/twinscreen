@@ -956,3 +956,55 @@ dụng GPU/RAM của máy phụ, bớt độ trễ.
 `display_renders_synthetic_frames` mở cửa sổ thật, vẽ khung NV12 64x64 scale lên 1920x1080 bằng GPU,
 `rendered=true`, log không có dòng quay về CPU. Cảm giác mượt và độ trễ trên hai laptop WiFi vẫn là
 **[CẦN NGƯỜI TEST]**.
+
+## D047 — Con trỏ mượt hơn, cửa sổ hình không tụt/nổi lại
+
+**Yêu cầu:** "độ trễ chuột vẫn còn, thao tác chuột chưa được mượt, đôi lúc còn lag"; "kéo cửa sổ
+sang bên máy phụ thì còn bị ẩn nhẹ xuống dưới màn hình sau đó lại nổi lên".
+
+**Nguyên nhân tìm thấy trong mã:**
+1. Máy chính trích hình con trỏ bằng GDI (`CopyIcon`/`GetIconInfo`/`GetDIBits`) **ngay trong vòng
+   lấy mẫu vị trí 1 ms**. Mỗi lần con trỏ đổi hình (mũi tên ↔ I-beam ↔ mũi tên kéo cửa sổ) vòng
+   đó đứng vài ms; cứ 800 ms vòng đó còn gửi lại tới 17 mảnh `TSC2` × 2 đích, tạo nhịp giật đều.
+2. `GetCursorInfo` chập chờn mất cờ `CURSOR_SHOWING` trong vài ms (đã ghi ở D027). Trước đây mỗi
+   lần như vậy là phát `vis=false` → máy nhận ẩn rồi hiện lại con trỏ, đồng thời vòng con trỏ
+   đứng yên cho tới gói kế tiếp.
+3. Gói vị trí `TSC1` chỉ gửi khi vị trí đổi, không gửi lại: mất đúng gói cuối trên WiFi là con
+   trỏ máy nhận nằm ở vị trí cũ cho tới lần nhích sau.
+4. Mục tiêu `fx = 1.0` cho ra `ox + cw` (1 điểm ảnh ngoài mép); Windows tự kẹp lại, còn mã cũ
+   lưu đích chưa kẹp và dùng ngưỡng "người dùng máy nhận đang tự rê" chỉ 2 px — dễ kích hoạt nhầm,
+   khiến máy nhận gửi `TSIN` ngược về và giành chuột với máy chính.
+5. Cửa sổ hình tạo với `WS_VISIBLE` + `ShowWindow` không tắt hiệu ứng chuyển cảnh DWM (cửa sổ
+   trượt lên từ đáy), kích thước lấy một lần theo màn hình chính luc tạo và không cập nhật khi
+   topology/độ phân giải đổi (`WM_DISPLAYCHANGE`).
+6. `Present(0, ALLOW_TEARING)` hiện khung giữa lúc màn hình đang quét: khi kéo cửa sổ, phần trên
+   và phần dưới của cửa sổ hiện ở hai vị trí khác nhau (rách hình) trong một nhịp — trông như cửa
+   sổ bị chìm xuống rồi nổi lên.
+
+**Quyết định:**
+1. Máy chính: chuyển việc trích + chia mảnh + gửi `TSC2` sang luồng riêng (`spawn_cursor_shape_worker`);
+   vòng lấy mẫu chỉ `CopyIcon` (rẻ) rồi gửi `(shape_id, handle)`. Luồng hình gửi lại mỗi 250 ms
+   phòng mất mảnh. Máy nhận vẫn giữ hình cũ tới khi đủ mảnh mới (không nháy).
+2. Máy chính: chỉ báo ẩn khi `CURSOR_SHOWING` vắng mặt liên tục ≥ 60 ms; hiện lại thì báo ngay.
+3. Máy chính: gửi `TSC1` khi vị trí đổi quá 0,0001 (≈ 0,2 điểm ảnh ở 1920) — mọi bước 1 điểm ảnh
+   đều tới máy nhận; gửi thêm một bản dự phòng tới cổng con trỏ riêng khi đổi; và gửi lại vị trí
+   hiện tại mỗi 40 ms khi đứng yên (63 byte/lần, không đáng kể).
+4. Máy nhận: `clamp_cursor_target` làm tròn và kẹp đích trong `[ox, ox+cw-1] × [oy, oy+ch-1]`;
+   ngưỡng nhận quyền chuột của người dùng máy nhận nâng 2 → 3 px (sai số DPI/SetCursorPos ≤ 2 px
+   không còn bị hiểu nhầm).
+5. Cửa sổ hình: tạo ẩn (`WS_POPUP`), tắt chuyển cảnh DWM riêng cửa sổ này
+   (`DWMWA_TRANSITIONS_FORCEDISABLED`), đặt cửa sổ phủ đúng hình chữ nhật màn hình chứa nó
+   (`fit_window_to_monitor`) rồi mới hiện không kích hoạt; xử lý `WM_DISPLAYCHANGE` để phủ lại
+   khi màn hình đổi độ phân giải/tỉ lệ.
+6. Hiển thị: `Present(1, 0)` (đồng bộ nhịp quét) trước, chỉ khi driver từ chối mới quay lại
+   `Present(0, DXGI_PRESENT_ALLOW_TEARING)`. Vẫn giữ `SetMaximumFrameLatency(1)` và GPU NV12 của
+   D046.
+
+**Kiểm chứng trên máy phát triển (i5-1135G7, Iris Xe):**
+- Đo thật bằng Python `ctypes` gọi `SetCursorPos` 2000 lần: trung bình **14,7 µs/lần**, vị trí cuối
+  đúng đích — lời gọi không chặn, nên không thêm hàng đợi; nút thắt nằm ở các mục 1–4 trên.
+- `cargo test --workspace` xanh; test mới `cursor_target_is_clamped_inside_view` kiểm kẹp mép và
+  ngưỡng 3 px. Test cửa sổ thật `display_renders_synthetic_frames` (ignored, chạy tay) qua, log
+  có `fit window 0,0 1920x1080`, vẽ khung NV12 64×64 bằng GPU, `rendered=true`.
+- Cảm giác mượt/độ trễ con trỏ, việc kéo cửa sổ sang máy phụ trên hai laptop WiFi thật:
+  **[CẦN NGƯỜI TEST]**.

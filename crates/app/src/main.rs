@@ -1661,6 +1661,73 @@ fn extract_cursor_image(
     result
 }
 
+/// Gửi ảnh con trỏ `TSC2` chia mảnh (mỗi mảnh ≤ 1000 byte để vừa MTU) tới các
+/// đích. Tách khỏi vòng lấy mẫu vị trí để gói vị trí không bao giờ phải chờ
+/// việc trích ảnh GDI hay gửi hàng chục mảnh.
+fn send_cursor_shape(sock: &UdpSocket, targets: &[String], shape_id: u32, img: &CursorImage) {
+    const CHUNK: usize = 1000;
+    let count = img.bgra.len().div_ceil(CHUNK).max(1);
+    for (idx, part) in img.bgra.chunks(CHUNK).enumerate() {
+        let mut sp = Vec::with_capacity(20 + part.len());
+        sp.extend_from_slice(b"TSC2");
+        sp.extend_from_slice(&shape_id.to_le_bytes());
+        sp.extend_from_slice(&img.w.to_le_bytes());
+        sp.extend_from_slice(&img.h.to_le_bytes());
+        sp.extend_from_slice(&img.hx.to_le_bytes());
+        sp.extend_from_slice(&img.hy.to_le_bytes());
+        sp.extend_from_slice(&(idx as u16).to_le_bytes());
+        sp.extend_from_slice(&(count as u16).to_le_bytes());
+        sp.extend_from_slice(part);
+        for t in targets {
+            let _ = sock.send_to(&sp, t);
+        }
+    }
+}
+
+/// Luồng trích + gửi hình con trỏ. Trước đây việc này chạy ngay trong vòng lấy
+/// mẫu vị trí: mỗi lần con trỏ đổi hình (mũi tên ↔ I-beam ↔ mũi tên kéo cửa
+/// sổ) GDI mất vài ms làm vị trí đứng hình một nhịp; cứ 800 ms lại gửi lại
+/// hàng chục mảnh TSC2 cũng chặn đúng vòng đó. Giờ luồng này lo hết, vòng kia
+/// chỉ gửi đúng một gói 21 byte. Gửi lại mỗi 250 ms phòng mất mảnh UDP.
+fn spawn_cursor_shape_worker(
+    sock: UdpSocket,
+    targets: Vec<String>,
+) -> std::sync::mpsc::Sender<(u32, usize)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, usize)>();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HCURSOR, HICON};
+        let mut latest: Option<(u32, CursorImage)> = None;
+        loop {
+            let job = if latest.is_some() {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(j) => Some(j),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(j) => Some(j),
+                    Err(_) => break,
+                }
+            };
+            if let Some((id, raw)) = job {
+                let hicon = HICON(raw as *mut core::ffi::c_void);
+                // `extract_cursor_image` tự CopyIcon nên bản sao ta gửi sang
+                // đây giải phóng được ngay sau khi trích xong.
+                let extracted = extract_cursor_image(HCURSOR(hicon.0));
+                let _ = unsafe { DestroyIcon(hicon) };
+                if let Some(img) = extracted {
+                    send_cursor_shape(&sock, &targets, id, &img);
+                    latest = Some((id, img));
+                }
+            } else if let Some((id, img)) = &latest {
+                send_cursor_shape(&sock, &targets, *id, img);
+            }
+        }
+    });
+    tx
+}
+
 fn spawn_cursor_sender(
     sock: UdpSocket,
     target: String,
@@ -1669,18 +1736,25 @@ fn spawn_cursor_sender(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CURSOR_SHOWING, CURSORINFO, CopyIcon, DestroyIcon, GetCursorInfo, HICON,
+        };
         // Đồng hồ 1 ms: trước đây `sleep(4 ms)` thật sự ngủ ~15,6 ms nên con trỏ
         // bên máy phụ trễ thấy rõ khi rê nhanh. Giờ lấy mẫu mỗi 1 ms.
         let _timer = TimerGuard::new();
         // Gói con trỏ đi CỔNG RIÊNG (`port+1`) để không xếp hàng sau hàng trăm
         // gói hình trong đệm UDP; vẫn gửi kèm cổng hình để bản cũ/máy chặn cổng
         // mới vẫn có con trỏ (chỉ chậm hơn).
-        let targets: Vec<&str> = if cursor_target == target {
-            vec![target.as_str()]
+        let targets: Vec<String> = if cursor_target == target {
+            vec![target.clone()]
         } else {
-            vec![cursor_target.as_str(), target.as_str()]
+            vec![cursor_target.clone(), target.clone()]
         };
+        // Trích/gửi hình con trỏ ở luồng riêng để không chặn việc lấy mẫu vị trí.
+        let shape_tx = sock
+            .try_clone()
+            .ok()
+            .map(|s| spawn_cursor_shape_worker(s, targets.clone()));
         // Hệ số phóng con trỏ của máy chính (DPI/96): gửi kèm để máy phụ vẽ con
         // trỏ to đúng như đang thấy ở máy chính, kể cả khi hai máy khác tỉ lệ DPI.
         let cursor_scale = {
@@ -1690,8 +1764,13 @@ fn spawn_cursor_sender(
         let mut last: Option<(f32, f32, bool, u32)> = None;
         let mut last_hcursor: usize = 0;
         let mut shape_id: u32 = 0;
-        let mut shape_img: Option<CursorImage> = None;
-        let mut shape_sent_at = std::time::Instant::now() - Duration::from_secs(2);
+        let mut last_send_at = std::time::Instant::now() - Duration::from_millis(80);
+        // `GetCursorInfo` có lúc chập chờn mất cờ CURSOR_SHOWING vài ms (khi cửa
+        // sổ đổi trạng thái, lúc kéo cửa sổ...). Trước đây mỗi lần chập chờn là
+        // máy nhận ẩn rồi hiện lại con trỏ, vừa nháy vừa đứng hình. Chỉ báo ẩn
+        // khi đã ẩn liên tục ≥ 60 ms; báo hiện lại thì ngay lập tức.
+        let mut hidden_since: Option<std::time::Instant> = None;
+        let mut visible_stable = false;
         loop {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
@@ -1708,62 +1787,63 @@ fn spawn_cursor_sender(
             if ow <= 0.0 || oh <= 0.0 {
                 continue;
             }
-            // Hình con trỏ thật của máy chính: đổi handle hoặc gửi lại định kỳ
-            // (phòng mất gói UDP) thì gửi kèm TSC2 trước gói vị trí TSC1.
             let mut ci = CURSORINFO {
                 cbSize: std::mem::size_of::<CURSORINFO>() as u32,
                 ..Default::default()
             };
-            let showing = unsafe { GetCursorInfo(&mut ci) }.is_ok()
+            let raw_showing = unsafe { GetCursorInfo(&mut ci) }.is_ok()
                 && (ci.flags.0 & CURSOR_SHOWING.0) != 0
                 && !ci.hCursor.0.is_null();
-            let hval = if showing { ci.hCursor.0 as usize } else { 0 };
-            if showing
+            if raw_showing {
+                hidden_since = None;
+                visible_stable = true;
+            } else {
+                let since = *hidden_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= Duration::from_millis(60) {
+                    visible_stable = false;
+                }
+            }
+            // Hình con trỏ thật của máy chính: đổi handle thì sao chép ngay (rẻ)
+            // và đẩy sang luồng trích ảnh; gói vị trí TSC1 mang shape_id mới,
+            // máy nhận giữ hình cũ tới khi ảnh mới tới đủ mảnh (không nháy).
+            let hval = if raw_showing {
+                ci.hCursor.0 as usize
+            } else {
+                0
+            };
+            if raw_showing
                 && hval != last_hcursor
-                && let Some(img) = extract_cursor_image(ci.hCursor)
+                && let Ok(hicon) = unsafe { CopyIcon(HICON(ci.hCursor.0)) }
             {
                 shape_id = shape_id.wrapping_add(1).max(1);
-                shape_img = Some(img);
                 last_hcursor = hval;
-            }
-            if let Some(img) = &shape_img
-                && (shape_sent_at.elapsed() >= Duration::from_millis(800))
-            {
-                // Chia mảnh ≤1000 byte: một datagram 4–16 KB sẽ vượt MTU, dễ mất
-                // và từng gây lỗi WSAEMSGSIZE ở máy nhận.
-                const CHUNK: usize = 1000;
-                let count = img.bgra.len().div_ceil(CHUNK).max(1);
-                for (idx, part) in img.bgra.chunks(CHUNK).enumerate() {
-                    let mut sp = Vec::with_capacity(20 + part.len());
-                    sp.extend_from_slice(b"TSC2");
-                    sp.extend_from_slice(&shape_id.to_le_bytes());
-                    sp.extend_from_slice(&img.w.to_le_bytes());
-                    sp.extend_from_slice(&img.h.to_le_bytes());
-                    sp.extend_from_slice(&img.hx.to_le_bytes());
-                    sp.extend_from_slice(&img.hy.to_le_bytes());
-                    sp.extend_from_slice(&(idx as u16).to_le_bytes());
-                    sp.extend_from_slice(&(count as u16).to_le_bytes());
-                    sp.extend_from_slice(part);
-                    for t in &targets {
-                        let _ = sock.send_to(&sp, t);
-                    }
+                let sent = shape_tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.send((shape_id, hicon.0 as usize)).is_ok());
+                if !sent {
+                    let _ = unsafe { DestroyIcon(hicon) };
                 }
-                shape_sent_at = std::time::Instant::now();
             }
             let fx = (pt.x - ox) as f32 / ow;
             let fy = (pt.y - oy) as f32 / oh;
-            let vis = showing && (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
+            let in_bounds = (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
+            let vis = visible_stable && in_bounds;
             let cur = (fx, fy, vis, shape_id);
             let changed = match &last {
                 Some((lx, ly, lv, ls)) => {
-                    (*lx - fx).abs() > 0.0005
-                        || (*ly - fy).abs() > 0.0005
+                    (*lx - fx).abs() > 0.0001
+                        || (*ly - fy).abs() > 0.0001
                         || *lv != vis
                         || *ls != shape_id
                 }
                 None => true,
             };
-            if changed {
+            // Gửi cả khi vị trí không đổi (mỗi 40 ms): gói UDP 21 byte có thể mất
+            // trên WiFi, không gửi lại thì con trỏ máy nhận đứng ở vị trí cũ
+            // đến lần nhích kế tiếp. Khi đổi thì gửi thêm một bản dự phòng tới
+            // cổng con trỏ riêng — tổng 63 byte/lần, không đáng kể.
+            let keepalive = last_send_at.elapsed() >= Duration::from_millis(40);
+            if changed || keepalive {
                 let mut cp = Vec::with_capacity(21);
                 cp.extend_from_slice(b"TSC1");
                 cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
@@ -1774,7 +1854,11 @@ fn spawn_cursor_sender(
                 for t in &targets {
                     let _ = sock.send_to(&cp, t);
                 }
+                if changed {
+                    let _ = sock.send_to(&cp, &cursor_target);
+                }
                 last = Some(cur);
+                last_send_at = std::time::Instant::now();
             }
         }
     });

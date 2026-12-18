@@ -457,14 +457,21 @@ impl D3D11Renderer {
             .map_err(|e| BackendError::Message(format!("TS-REN-010 GetBuffer: {e}")))?;
         // CopyResource chạy trên GPU, rẻ hơn nhiều so với tải CPU toàn khung.
         unsafe { self.context.CopyResource(&backbuffer, &self.frame_tex) };
-        // Present(0) + cờ tearing: hiện ngay, không chờ đồng bộ dọc và không phải
-        // xếp hàng ở DWM, nên hình tới màn hình sớm hơn ~1 khung. Swap chain đã
-        // được tạo với `ALLOW_TEARING` ở trên. Nếu driver từ chối cờ này (một số
-        // driver màn hình ảo) thì Present lại không cờ để không mất hình.
-        if let Err(e) = unsafe { self.swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.ok() {
-            unsafe { self.swapchain.Present(0, Default::default()) }
-                .ok()
-                .map_err(|e2| BackendError::Message(format!("TS-REN-012 Present: {e} / {e2}")))?;
+        // Đồng bộ theo nhịp quét màn hình (SyncInterval = 1) để hình chuyển động
+        // đều 60 nhịp/giây, không rách hình. Trước đây dùng Present(0, ALLOW_TEARING):
+        // khung hiện ngay giữa lúc màn hình đang quét nên khi kéo cửa sổ, nửa trên
+        // và nửa dưới của cửa sổ lệch nhau một nhịp — trông như cửa sổ bị chìm
+        // xuống dưới rồi lại nổi lên. Vẫn giữ SetMaximumFrameLatency(1) để chỉ
+        // chờ tối đa một nhịp; driver không nhận SyncInterval 1 thì mới quay lại
+        // Present(0, tearing) để không mất hình.
+        let first = unsafe { self.swapchain.Present(1, Default::default()) };
+        if first.is_err() {
+            let retry = unsafe { self.swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
+            if retry.is_err() {
+                return Err(BackendError::Message(format!(
+                    "TS-REN-012 Present: {first:?} / {retry:?}"
+                )));
+            }
         }
         Ok(())
     }
