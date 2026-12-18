@@ -267,7 +267,9 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
         let _ = unsafe { PostMessageW(prev_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
         thread::sleep(Duration::from_millis(120));
     }
-    let (tx, rx) = sync_channel::<(Vec<u8>, u32, u32)>(4);
+    // Hàng đợi chỉ giữ 2 khung: đủ để không đói khi vòng vẽ bận một nhịp, nhưng
+    // không cộng thêm 33–50 ms đệm như mức 4 khung trước đây.
+    let (tx, rx) = sync_channel::<(Vec<u8>, u32, u32)>(2);
     let closed = Arc::new(AtomicBool::new(false));
     let rendered = Arc::new(AtomicBool::new(false));
     let closed_thread = Arc::clone(&closed);
@@ -582,6 +584,8 @@ fn run_display_loop(
     // HCURSOR của hình đang dùng, để khôi phục sau khi máy chính ẩn con trỏ.
     let mut shown_cursor: usize = 0;
     let mut cursor_cache: HashMap<(u32, u32), NativeCursor> = HashMap::new();
+    // Chỉ báo một lần khi phải quay về đường CPU, tránh ghi log mỗi khung.
+    let mut gpu_warned = false;
     let arrow = unsafe {
         LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW).unwrap_or_default()
     };
@@ -643,7 +647,10 @@ fn run_display_loop(
             };
             dlog(&format!("client changed to {cw}x{ch}, recreating renderer"));
             match recreated {
-                Ok(r) => renderer = r,
+                Ok(r) => {
+                    renderer = r;
+                    gpu_warned = false;
+                }
                 Err(e) => {
                     dlog(&format!("recreate renderer loi: {e}"));
                     break;
@@ -810,7 +817,6 @@ fn run_display_loop(
         }
         if let Some((nv12, w, h)) = pending.take()
             && client_w > 0
-            && let Ok(bgra) = nv12_to_bgra(&nv12, w, h)
         {
             // Máy chính đổi độ phân giải (hoặc đổi màn hình đang chia sẻ): nhận
             // kích thước mới thay vì bỏ mọi khung như trước (hình đứng im mãi).
@@ -819,25 +825,45 @@ fn run_display_loop(
                 frame_w = w;
                 frame_h = h;
             }
-            // Chỉ cắt/giãn khi cần; không chép lại toàn khung (8 MB) thêm lần nữa.
-            let bgra = if w == client_w && h == client_h {
-                bgra
-            } else {
-                fit_bgra(bgra, w, h, client_w, client_h)
-            };
-            match renderer.render_bgra(&bgra, client_w, client_h) {
-                Ok(()) => {
-                    rendered.store(true, Ordering::Relaxed);
-                    static BEAT: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    let n = BEAT.fetch_add(1, Ordering::Relaxed);
-                    if n.is_multiple_of(120) {
-                        dlog(&format!("alive rendered={n} client={client_w}x{client_h}"));
+            // Đường chính: GPU máy nhận đổi màu NV12 -> BGRA và scale thẳng sang
+            // cỡ cửa sổ. Bỏ hẳn 8,3 MB cấp phát + 4,9 ms vòng lặp CPU mỗi khung.
+            let mut shown = false;
+            match renderer.render_nv12(&nv12, w, h) {
+                Ok(true) => shown = true,
+                Ok(false) => {
+                    if !gpu_warned {
+                        dlog("GPU NV12 khong dung duoc, quay ve duong CPU");
+                        gpu_warned = true;
                     }
                 }
-                Err(e) => dlog(&format!(
-                    "render loi: {e} frame={w}x{h} client={client_w}x{client_h}"
-                )),
+                Err(e) => {
+                    if !gpu_warned {
+                        dlog(&format!("GPU NV12 loi ({e}), quay ve duong CPU"));
+                        gpu_warned = true;
+                    }
+                }
+            }
+            if !shown && let Ok(bgra) = nv12_to_bgra(&nv12, w, h) {
+                // Chỉ cắt/giãn khi cần; không chép lại toàn khung (8 MB) thêm lần nữa.
+                let bgra = if w == client_w && h == client_h {
+                    bgra
+                } else {
+                    fit_bgra(bgra, w, h, client_w, client_h)
+                };
+                match renderer.render_bgra(&bgra, client_w, client_h) {
+                    Ok(()) => shown = true,
+                    Err(e) => dlog(&format!(
+                        "render loi: {e} frame={w}x{h} client={client_w}x{client_h}"
+                    )),
+                }
+            }
+            if shown {
+                rendered.store(true, Ordering::Relaxed);
+                static BEAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = BEAT.fetch_add(1, Ordering::Relaxed);
+                if n.is_multiple_of(120) {
+                    dlog(&format!("alive rendered={n} client={client_w}x{client_h}"));
+                }
             }
         } else if disconnected {
             // Máy chính đã dừng gửi (hoặc bấm Dừng kết nối): đóng cửa sổ hình.
@@ -992,6 +1018,7 @@ mod tests {
         let shapes: CursorShapes = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let handle = spawn_display(state, shapes);
         let closed = Arc::clone(&handle.closed);
+        let rendered = Arc::clone(&handle.rendered);
         let tx: SyncSender<(Vec<u8>, u32, u32)> = handle.tx;
         let (w, h) = (64u32, 64u32);
         let mut nv12 = vec![16u8; (w * h) as usize];
@@ -1010,6 +1037,10 @@ mod tests {
         assert!(
             closed.load(Ordering::Relaxed),
             "cửa sổ không đóng sau khi ngắt kênh hình"
+        );
+        assert!(
+            rendered.load(Ordering::Relaxed),
+            "không vẽ được khung nào (đường NV12 -> BGRA trên GPU và đường CPU đều hỏng)"
         );
     }
 }

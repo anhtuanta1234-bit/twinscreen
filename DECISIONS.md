@@ -924,3 +924,35 @@ hơn, độ trễ xuống thấp nhất".
 mã hoá → chia mảnh → ráp mảnh → giải mã trên máy phát triển ghi trong báo cáo bản 0.2.40. Độ trễ
 glass-to-glass thật và cảm giác "kéo mượt như máy chính" chỉ đo được trên hai laptop WiFi:
 **[CẦN NGƯỜI TEST]**.
+
+## D046 — Đổi màu và scale NV12 -> BGRA trên GPU máy nhận
+
+**Yêu cầu:** "phản hồi màn hình hơi chậm", "video tốc độ bị hơi chậm lại" — giảm tải máy phụ, tận
+dụng GPU/RAM của máy phụ, bớt độ trễ.
+
+**Số đo trên máy phát triển (i5-1135G7, Iris Xe, bản release, 1080p):**
+1. `nv12_to_bgra` CPU: **4,87 ms/khung**, cộng thêm cấp phát mới 8,3 MB và ghi kín 8,3 MB mỗi khung
+   (khoảng 500 MB/s cấp phát ở 60 fps).
+2. Tải toàn khung BGRA 8,3 MB lên GPU bằng `UpdateSubresource`: ~1–2 ms nữa.
+3. Đường GPU mới (`UpdateSubresource` 3,1 MB NV12 + `ID3D11VideoProcessor::VideoProcessorBlt`):
+   **2,91 ms/khung**, đo offscreen ở 1920x1080. Không cấp phát buffer BGRA, không vòng lặp điểm ảnh.
+4. Tổng đường hiển thị cũ ~7–9 ms/khung chỉ cho đổi màu + tải lên; đường mới ~2,9 ms.
+
+**Quyết định:**
+1. Thêm `D3D11Renderer::render_nv12`: tạo texture NV12 (cờ `D3D11_BIND_RENDER_TARGET`), tải NV12 lên
+   bằng `UpdateSubresource`, rồi `ID3D11VideoProcessorBlt` đổi màu và scale thẳng sang cỡ cửa sổ.
+2. Giữ nguyên ma trận màu của đường CPU cũ: NV12 dải giới hạn BT.601 (`_bitfield = 0` cho cả stream
+   và output). Có test khẳng định Y=235/UV=128 ra trắng và Y=81/U=90/V=240 ra đỏ, nên không lệch màu
+   và không hoán vị U/V.
+3. Texture NV12, enumerator, processor và hai view được giữ lại; chỉ dựng lại khi đổi cỡ khung/cửa sổ.
+4. `create_frame_texture` thêm cờ `D3D11_BIND_RENDER_TARGET` để làm output view; nội dung vẫn dùng
+   `CopyResource` sang backbuffer như trước, nên đường vẽ lại vùng con trỏ không đổi.
+5. Driver không có video processor, cỡ lẻ, hoặc `VideoProcessorBlt` lỗi thì đánh dấu hỏng và quay về
+   đường CPU cũ (`nv12_to_bgra` + `fit_bgra`) — không bao giờ trình chiếu khung rác, không panic.
+6. Hàng đợi khung từ máy giải mã sang cửa sổ hình: 4 → **2 khung**, bớt 33–50 ms đệm.
+
+**Kiểm chứng:** gate xanh (fmt, clippy `-D warnings`, toàn bộ test, release, `check-exe`). Test
+`gpu_nv12_convert_produces_expected_colors` chạy thật trên Iris Xe và qua. Test
+`display_renders_synthetic_frames` mở cửa sổ thật, vẽ khung NV12 64x64 scale lên 1920x1080 bằng GPU,
+`rendered=true`, log không có dòng quay về CPU. Cảm giác mượt và độ trễ trên hai laptop WiFi vẫn là
+**[CẦN NGƯỜI TEST]**.
