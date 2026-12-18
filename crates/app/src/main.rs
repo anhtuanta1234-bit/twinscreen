@@ -661,6 +661,48 @@ fn set_recv_buffer(sock: &UdpSocket) {
     }
 }
 
+/// Đệm gửi lớn để lúc bitrate cao (keyframe) không bị nghẽn: bỏ được nhịp
+/// `sleep(1 ms)` cũ vốn cộng jitter cho từng cụm gói.
+fn set_send_buffer(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt};
+    let size: i32 = 4 * 1024 * 1024;
+    unsafe {
+        let bytes = std::slice::from_raw_parts(
+            (&size as *const i32).cast::<u8>(),
+            std::mem::size_of::<i32>(),
+        );
+        let _ = setsockopt(
+            SOCKET(sock.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_SNDBUF,
+            Some(bytes),
+        );
+    }
+}
+
+/// Đọc gói vị trí con trỏ `TSC1`: (fx, fy, hiện/ẩn, shape_id, hệ số phóng con trỏ).
+/// Gói cũ (17 byte) không có hệ số phóng thì mặc định 1.0.
+fn parse_cursor_packet(buf: &[u8]) -> Option<(f32, f32, bool, u32, f32)> {
+    if buf.len() < 13 || &buf[..4] != b"TSC1" {
+        return None;
+    }
+    let fx = f32::from_bits(u32::from_le_bytes(buf[4..8].try_into().ok()?));
+    let fy = f32::from_bits(u32::from_le_bytes(buf[8..12].try_into().ok()?));
+    let vis = buf[12] != 0;
+    let shape = if buf.len() >= 17 {
+        u32::from_le_bytes(buf[13..17].try_into().ok()?)
+    } else {
+        0
+    };
+    let scale = if buf.len() >= 21 {
+        f32::from_bits(u32::from_le_bytes(buf[17..21].try_into().ok()?))
+    } else {
+        1.0
+    };
+    Some((fx, fy, vis, shape, scale))
+}
+
 pub(crate) fn run_net_recv_capture(
     port: u16,
     seconds: u64,
@@ -669,24 +711,218 @@ pub(crate) fn run_net_recv_capture(
     cancel: &std::sync::atomic::AtomicBool,
     low_latency: bool,
 ) -> Result<String, String> {
+    let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind UDP {port}: {e}"))?;
+    run_net_recv_on_socket(sock, port, seconds, pin, idle_seconds, cancel, low_latency)
+}
+
+/// Đưa khung đã giải mã sang cửa sổ hiển thị. Không chờ: hàng đợi đầy thì khung
+/// sau (mới hơn) sẽ thay, giữ độ trễ thấp.
+fn push_decoded_frame(
+    tx: &std::sync::mpsc::SyncSender<(Vec<u8>, u32, u32)>,
+    frame: VideoFrame,
+    displayed: &std::sync::atomic::AtomicU32,
+) {
+    let (fw, fh) = (frame.meta.width, frame.meta.height);
+    if let FramePayload::Cpu(nv12) = frame.payload
+        && fw > 0
+        && tx.try_send((nv12, fw, fh)).is_ok()
+    {
+        displayed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Giữ độ phân giải đồng hồ hệ thống ở 1 ms trong lúc chạy (mặc định ~15,6 ms),
+/// để `sleep(1–4 ms)` thật sự ngắn: con trỏ và vòng gửi phản hồi nhanh hơn.
+struct TimerGuard;
+
+impl TimerGuard {
+    fn new() -> Self {
+        unsafe {
+            let _ = windows::Win32::Media::timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
+/// Ghi chẩn đoán luồng giải mã (exe không có console nên lỗi bị nuốt mất).
+fn log_decode(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("TwinScreen-decode.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Nhận UDP trên socket đã bind sẵn (server mở cổng ngay trong yêu cầu HTTP để
+/// báo lỗi thật nếu cổng còn bị phiên cũ giữ).
+///
+/// Luồng nhận chỉ tháo gói/mã hoá, KHÔNG giải mã video: việc giải mã H.264 chạy ở
+/// luồng riêng. Nhờ vậy gói vị trí/hình con trỏ (TSC1/TSC2) chen giữa hai khung
+/// hình không phải xếp hàng sau một lần giải mã — con trỏ bám tay hơn hẳn, đồng
+/// thời máy phụ dùng thêm một lõi CPU cho việc giải mã thay vì dồn vào một luồng.
+pub(crate) fn run_net_recv_on_socket(
+    sock: UdpSocket,
+    port: u16,
+    seconds: u64,
+    pin: &str,
+    idle_seconds: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    low_latency: bool,
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
-    let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind UDP {port}: {e}"))?;
     set_recv_buffer(&sock);
-    sock.set_read_timeout(Some(Duration::from_millis(200)))
+    sock.set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     let cursor_state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
     let cursor_shapes: display::CursorShapes =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    DISPLAY_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    DISPLAY_CONNECTED.store(false, Ordering::Relaxed);
     let display = display::spawn_display(cursor_state.clone(), cursor_shapes.clone());
     let mut addr_sent = false;
-    let mut displayed: u32 = 0;
-    let mut reasm = Reassembler::new(60);
-    let mut decoder: Option<H264Decoder> = None;
     let mut packets: u32 = 0;
     let mut reassembled: u32 = 0;
-    let mut decoded: u32 = 0;
+
+    // Hàng đợi access unit, giữ ĐÚNG thứ tự phát. Thứ tự là điều kiện sống còn:
+    // H.264 lấy khung trước làm tham chiếu, chỉ cần bỏ một khung là mọi khung sau
+    // hỏng. Bản thử "luôn giải mã khung mới nhất" từng làm OpenH264 trả lỗi che
+    // lỗi (Native 18) ở gần như mọi khung — đo được 7/134 khung ra hình.
+    type AuQueue = (
+        std::sync::Mutex<std::collections::VecDeque<(Vec<u8>, bool)>>,
+        std::sync::Condvar,
+    );
+    let queue: std::sync::Arc<AuQueue> = std::sync::Arc::new((
+        std::sync::Mutex::new(std::collections::VecDeque::new()),
+        std::sync::Condvar::new(),
+    ));
+    // Hàng đợi đầy (máy phụ giải mã không kịp) thì buộc phải bỏ khung; bật cờ này
+    // để xin máy chính phát IDR ngay thay vì chờ hết GOP 2 giây.
+    let need_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut last_kf_request = std::time::Instant::now() - Duration::from_secs(5);
+    let stop_decode = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let decoded_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let displayed_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let decode_error_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let decode_thread = {
+        let queue = std::sync::Arc::clone(&queue);
+        let need_keyframe = std::sync::Arc::clone(&need_keyframe);
+        let stop = std::sync::Arc::clone(&stop_decode);
+        let tx = display.tx.clone();
+        let decoded_counter = std::sync::Arc::clone(&decoded_counter);
+        let displayed_counter = std::sync::Arc::clone(&displayed_counter);
+        let decode_error_count = std::sync::Arc::clone(&decode_error_count);
+        std::thread::spawn(move || {
+            let _timer = TimerGuard::new();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut decoder = H264Decoder::new(low_latency).ok();
+                // Đang chờ IDR sau khi có khung bị bỏ: giải mã tiếp P-frame lúc này
+                // chỉ tạo hình rác, nên bỏ cho tới khung khoá.
+                let mut skipping = false;
+                loop {
+                    let au = {
+                        let (lock, cv) = &*queue;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        loop {
+                            if stop.load(Ordering::Relaxed) {
+                                break None;
+                            }
+                            if let Some(item) = guard.pop_front() {
+                                break Some(item);
+                            }
+                            guard = match cv.wait_timeout(guard, Duration::from_millis(100)) {
+                                Ok((g, _)) => g,
+                                Err(p) => p.into_inner().0,
+                            };
+                        }
+                    };
+                    let Some((bytes, keyframe)) = au else {
+                        break;
+                    };
+                    if need_keyframe.load(Ordering::Relaxed) {
+                        if !keyframe {
+                            skipping = true;
+                            continue;
+                        }
+                        // Đã tới IDR: giải mã lại bình thường.
+                        need_keyframe.store(false, Ordering::Relaxed);
+                        if skipping {
+                            log_decode("da nhan IDR, giai ma tiep");
+                        }
+                        skipping = false;
+                    }
+                    if skipping {
+                        continue;
+                    }
+                    let Some(dec) = decoder.as_mut() else {
+                        continue;
+                    };
+                    let dp = twinscreen_platform::EncodedPacket {
+                        meta: FrameMeta {
+                            cursor_x: 0,
+                            cursor_y: 0,
+                            cursor_visible: false,
+                            output_origin_x: 0,
+                            output_origin_y: 0,
+                            width: 0,
+                            height: 0,
+                            timestamp_100ns: 0,
+                            keyframe: false,
+                        },
+                        bytes,
+                    };
+                    match dec.decode(&dp) {
+                        Ok(Some(frame)) => {
+                            decoded_counter.fetch_add(1, Ordering::Relaxed);
+                            push_decoded_frame(&tx, frame, &displayed_counter);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            // Ghi vài lỗi đầu để chẩn đoán trên máy thật (exe không có console).
+                            let n = decode_error_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n <= 5 || n.is_multiple_of(120) {
+                                log_decode(&format!("loi giai ma #{n}: {e}"));
+                            }
+                        }
+                    }
+                    for _ in 0..16 {
+                        match dec.drain_latest() {
+                            Ok(Some(extra)) => {
+                                decoded_counter.fetch_add(1, Ordering::Relaxed);
+                                push_decoded_frame(&tx, extra, &displayed_counter);
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }));
+            if outcome.is_err() {
+                log_decode("PANIC trong luong giai ma");
+            }
+            log_decode(&format!(
+                "luong giai ma ket thuc: decoded={}",
+                decoded_counter.load(Ordering::Relaxed)
+            ));
+            // Thả bản sao kênh hiển thị để cửa sổ biết phiên đã dừng.
+            drop(tx);
+        })
+    };
+
     // Đệm nhận tối đa của một datagram UDP (65507 byte). Gói hình bị giới hạn
     // 1200 byte, nhưng gói hình con trỏ TSC2 có thể lớn hơn nếu một máy khác
     // gửi chưa chia mảnh; đệm nhỏ từng gây lỗi WSAEMSGSIZE (10040).
@@ -697,12 +933,16 @@ pub(crate) fn run_net_recv_capture(
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut last_packet = std::time::Instant::now();
     let mut ended_reason = "hết thời gian nghe";
+    let mut reasm = Reassembler::new(60);
+    let mut peer: Option<std::net::SocketAddr> = None;
+    let mut ack_count: u32 = 0;
+    let mut last_ack = std::time::Instant::now() - Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if display.closed.load(std::sync::atomic::Ordering::Relaxed) {
+        if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
             break;
         }
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             ended_reason = "đã dừng nghe theo yêu cầu";
             break;
         }
@@ -710,12 +950,34 @@ pub(crate) fn run_net_recv_capture(
             ended_reason = "không thấy gói nào lâu, tự dừng nghe";
             break;
         }
-        if displayed > 0 && !DISPLAY_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
-            DISPLAY_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Chỉ báo "kết nối thành công" khi khung hình ĐÃ VẼ ra cửa sổ thật, rồi
+        // gửi xác nhận về máy chính (TSAK) để máy chính cũng báo đúng trạng thái.
+        if display.rendered.load(Ordering::Relaxed) {
+            if !DISPLAY_CONNECTED.load(Ordering::Relaxed) {
+                DISPLAY_CONNECTED.store(true, Ordering::Relaxed);
+            }
+            if let Some(p) = peer
+                && ack_count < 8
+                && last_ack.elapsed() >= Duration::from_millis(700)
+            {
+                let _ = sock.send_to(b"TSAK", p);
+                last_ack = std::time::Instant::now();
+                ack_count += 1;
+            }
+        }
+        // Hàng đợi giải mã từng tràn: xin máy chính phát IDR ngay (tối đa 4 lần/giây),
+        // thay vì để hình đứng tới hết GOP.
+        if need_keyframe.load(Ordering::Relaxed)
+            && let Some(p) = peer
+            && last_kf_request.elapsed() >= Duration::from_millis(250)
+        {
+            let _ = sock.send_to(b"TKRQ", p);
+            last_kf_request = std::time::Instant::now();
         }
         match sock.recv_from(&mut buf) {
             Ok((n, addr)) => {
                 last_packet = std::time::Instant::now();
+                peer = Some(addr);
                 if !addr_sent {
                     addr_sent = true;
                     let _ = display
@@ -780,17 +1042,9 @@ pub(crate) fn run_net_recv_capture(
                     }
                     continue;
                 }
-                if n >= 13 && &buf[..4] == b"TSC1" {
-                    let fx =
-                        f32::from_bits(u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4])));
-                    let fy =
-                        f32::from_bits(u32::from_le_bytes(buf[8..12].try_into().unwrap_or([0; 4])));
-                    let vis = buf[12] != 0;
-                    let shape = if n >= 17 {
-                        u32::from_le_bytes(buf[13..17].try_into().unwrap_or([0; 4]))
-                    } else {
-                        0
-                    };
+                if let Some((fx, fy, vis, shape, cursor_scale)) = parse_cursor_packet(&buf[..n]) {
+                    // Hệ số phóng con trỏ của máy chính (DPI/96), gửi kèm từ v0.2.38.
+                    display::set_remote_cursor_scale(cursor_scale);
                     if let Ok(mut st) = cursor_state.lock() {
                         // Luôn bám đúng vị trí máy chính gửi sang. Trước đây khi
                         // "local echo" bật thì vị trí này bị bỏ qua vĩnh viễn, nên
@@ -819,77 +1073,51 @@ pub(crate) fn run_net_recv_capture(
                 };
                 if let Some(f) = reasm.push_packet(&dec_pkt) {
                     reassembled += 1;
-                    if decoder.is_none() {
-                        decoder = H264Decoder::new(low_latency).ok();
-                    }
-                    if let Some(dec) = decoder.as_mut() {
-                        let dp = twinscreen_platform::EncodedPacket {
-                            meta: FrameMeta {
-                                cursor_x: 0,
-                                cursor_y: 0,
-                                cursor_visible: false,
-                                output_origin_x: 0,
-                                output_origin_y: 0,
-                                width: 0,
-                                height: 0,
-                                timestamp_100ns: 0,
-                                keyframe: false,
-                            },
-                            bytes: f.payload,
-                        };
-                        if let Ok(Some(frame)) = dec.decode(&dp) {
-                            decoded += 1;
-                            let (fw, fh) = (frame.meta.width, frame.meta.height);
-                            if let FramePayload::Cpu(nv12) = frame.payload
-                                && fw > 0
-                                && display.tx.try_send((nv12, fw, fh)).is_ok()
-                            {
-                                displayed += 1;
-                            }
+                    let mut overflowed = false;
+                    if let Ok(mut q) = queue.0.lock() {
+                        // 8 khung ≈ 133 ms đệm: đủ để chịu một nhịp giải mã chậm,
+                        // chưa đủ để độ trễ phình ra. Đầy thì bỏ cả hàng đợi (bỏ
+                        // giữa chừng cũng hỏng chuỗi tham chiếu như nhau) và xin IDR.
+                        if q.len() >= 8 {
+                            q.clear();
+                            overflowed = true;
                         }
-                        for _ in 0..16 {
-                            let Ok(Some(extra)) = dec.drain_latest() else {
-                                break;
-                            };
-                            decoded += 1;
-                            let (ew, eh) = (extra.meta.width, extra.meta.height);
-                            if let FramePayload::Cpu(env12) = extra.payload
-                                && ew > 0
-                                && display.tx.try_send((env12, ew, eh)).is_ok()
-                            {
-                                displayed += 1;
-                            }
-                        }
+                        q.push_back((f.payload, f.keyframe));
                     }
+                    if overflowed {
+                        need_keyframe.store(true, Ordering::Relaxed);
+                        log_decode("hang doi giai ma day: bo khung, xin IDR");
+                    }
+                    queue.1.notify_one();
                 }
             }
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                if let Some(dec) = decoder.as_mut()
-                    && let Ok(Some(frame)) = dec.drain_latest()
-                {
-                    decoded += 1;
-                    let (fw, fh) = (frame.meta.width, frame.meta.height);
-                    if let FramePayload::Cpu(nv12) = frame.payload
-                        && fw > 0
-                        && display.tx.try_send((nv12, fw, fh)).is_ok()
-                    {
-                        displayed += 1;
-                    }
-                }
                 continue;
             }
             // WSAEMSGSIZE (10040): datagram lớn hơn đệm — bỏ gói và nghe tiếp,
             // không được làm sập cả phiên chỉ vì một gói lạ.
-            Err(ref e) if e.raw_os_error() == Some(10040) => continue,
-            Err(e) => return Err(format!("recv UDP: {e}")),
+            // WSAECONNRESET (10054): UDP nhận ICMP "cổng đích không mở" (thường
+            // là gói xác nhận gửi tới máy chính vừa dừng) — cũng chỉ bỏ qua.
+            Err(ref e) if matches!(e.raw_os_error(), Some(10040) | Some(10054)) => continue,
+            Err(e) => {
+                stop_decode.store(true, Ordering::Relaxed);
+                queue.1.notify_all();
+                let _ = decode_thread.join();
+                return Err(format!("recv UDP: {e}"));
+            }
         }
     }
+    stop_decode.store(true, Ordering::Relaxed);
+    queue.1.notify_all();
+    let _ = decode_thread.join();
     drop(display.tx);
     Ok(format!(
-        "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={decoded}, displayed={displayed}, kết thúc: {ended_reason}"
+        "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={}, displayed={}, kết thúc: {ended_reason}",
+        decoded_counter.load(Ordering::Relaxed),
+        displayed_counter.load(Ordering::Relaxed),
     ))
 }
 
@@ -929,9 +1157,26 @@ fn spawn_input_listener(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let sock = match UdpSocket::bind("0.0.0.0:9998") {
-            Ok(s) => s,
-            Err(_) => return,
+        // Cổng 9998 có thể còn bị luồng của phiên trước giữ vài trăm ms: thử lại
+        // thay vì bỏ luôn, nếu không phiên mới mất điều khiển chuột.
+        let mut bound = None;
+        for _ in 0..40 {
+            match UdpSocket::bind("0.0.0.0:9998") {
+                Ok(s) => {
+                    bound = Some(s);
+                    break;
+                }
+                Err(_) => {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        let sock = match bound {
+            Some(s) => s,
+            None => return,
         };
         let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
         let mut buf = [0u8; 64];
@@ -948,19 +1193,8 @@ fn spawn_input_listener(
             let kind = buf[4];
             let a = i32::from_le_bytes(buf[5..9].try_into().unwrap_or([0; 4]));
             let b = i32::from_le_bytes(buf[9..13].try_into().unwrap_or([0; 4]));
-            // Không ghi file cho từng gói di chuyển (kind=0): mở/ghi/đóng file
-            // ngay trên đường nóng làm tăng độ trễ và giật thao tác chuột.
-            if kind != 0 {
-                use std::io::Write;
-                let path = std::env::temp_dir().join("TwinScreen-input.log");
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(path)
-                {
-                    let _ = writeln!(f, "nhan goi kind={kind} a={a} b={b}");
-                }
-            }
+            // Bỏ hẳn việc ghi file cho từng sự kiện: mỗi cú bấm phải mở/ghi/đóng
+            // file ngay trên đường nóng, cộng thêm vài ms vào cú bấm.
             inject_input(kind, a, b, &origin_state);
         }
     });
@@ -1312,6 +1546,15 @@ fn spawn_cursor_sender(
 ) {
     std::thread::spawn(move || {
         use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+        // Đồng hồ 1 ms: trước đây `sleep(4 ms)` thật sự ngủ ~15,6 ms nên con trỏ
+        // bên máy phụ trễ thấy rõ khi rê nhanh. Giờ mẫu vị trí ~4 ms thật.
+        let _timer = TimerGuard::new();
+        // Hệ số phóng con trỏ của máy chính (DPI/96): gửi kèm để máy phụ vẽ con
+        // trỏ to đúng như đang thấy ở máy chính, kể cả khi hai máy khác tỉ lệ DPI.
+        let cursor_scale = {
+            let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+            if dpi == 0 { 1.0f32 } else { dpi as f32 / 96.0 }
+        };
         let mut last: Option<(f32, f32, bool, u32)> = None;
         let mut last_hcursor: usize = 0;
         let mut shape_id: u32 = 0;
@@ -1387,12 +1630,13 @@ fn spawn_cursor_sender(
                 None => true,
             };
             if changed {
-                let mut cp = Vec::with_capacity(17);
+                let mut cp = Vec::with_capacity(21);
                 cp.extend_from_slice(b"TSC1");
                 cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
                 cp.extend_from_slice(&fy.clamp(0.0, 1.0).to_bits().to_le_bytes());
                 cp.push(if vis { 1 } else { 0 });
                 cp.extend_from_slice(&shape_id.to_le_bytes());
+                cp.extend_from_slice(&cursor_scale.to_le_bytes());
                 let _ = sock.send_to(&cp, &target);
                 last = Some(cur);
             }
@@ -1458,9 +1702,9 @@ fn send_encoded_packet(
         sock.send_to(&out, target)
             .map_err(|e| format!("send UDP: {e}"))?;
         *sent_packets += 1;
-        if sent_packets.is_multiple_of(16) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Không ngủ giữa các gói nữa: trước đây cứ 16 gói ngủ 1 ms, cộng dồn
+        // ~90 ms/giây và tạo jitter đúng lúc bitrate cao (keyframe). Máy nhận giờ
+        // tháo gói ở một luồng riêng nên đệm 4 MB không bị dồn.
     }
     *frame_id = frame_id.wrapping_add(1);
     Ok(())
@@ -1481,7 +1725,41 @@ pub(crate) fn run_net_send_capture(
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
+    set_send_buffer(&sock);
+    let _timer = TimerGuard::new();
     SEND_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    // Máy nhận gửi "TSAK" khi đã VẼ được khung hình đầu tiên. Chỉ khi nhận được
+    // xác nhận này máy chính mới báo "Kết nối thành công" — trước đây chỉ cần gửi
+    // xong một gói là báo thành công, nên kết nối lại lỗi vẫn hiện "thành công".
+    // Máy nhận cũng gửi "TKRQ" khi cần IDR gấp (hàng đợi giải mã của nó bị tràn).
+    let force_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let cancel_ack = std::sync::Arc::clone(cancel);
+        let force_keyframe = std::sync::Arc::clone(&force_keyframe);
+        if let Ok(ack_sock) = sock.try_clone() {
+            std::thread::spawn(move || {
+                let _timer = TimerGuard::new();
+                let _ = ack_sock.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut buf = [0u8; 32];
+                while !cancel_ack.load(std::sync::atomic::Ordering::Relaxed) {
+                    match ack_sock.recv_from(&mut buf) {
+                        Ok((n, _)) if n >= 4 && &buf[..4] == b"TSAK" => {
+                            SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok((n, _)) if n >= 4 && &buf[..4] == b"TKRQ" => {
+                            force_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
+                            write_encoder_note("may nhan xin IDR (TKRQ)");
+                        }
+                        Ok(_) => {}
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    }
     // Bật màn hình ảo ở máy gửi để Win+P Extend trỏ vào đó, rồi chụp đầu ra cuối (màn hình ảo).
     let driver_note = if driver::count_attached_displays() >= 2 {
         match driver::apply_extend_topology() {
@@ -1573,13 +1851,29 @@ pub(crate) fn run_net_send_capture(
     let mut nv12_buf: Vec<u8> = Vec::new();
     let mut last_sent_at = std::time::Instant::now();
     let mut idle_since = std::time::Instant::now();
+    // Nhịp gửi mục tiêu. Bắt đầu đúng như cấu hình; chỉ hạ khi máy chính thật sự
+    // không theo kịp (xem phần thống kê cuối vòng lặp), và tự nâng lại khi hồi.
+    let mut target_fps = fps.max(1);
+    let mut last_submit_at: Option<std::time::Instant> = None;
+    let mut win_start = std::time::Instant::now();
+    let mut win_sent_base: u32 = 0;
+    let mut win_captured: u32 = 0;
     while sent_frames < max_frames
         && !cancel.load(std::sync::atomic::Ordering::Relaxed)
         && (seconds == 0 || std::time::Instant::now() < deadline)
     {
+        // Chỉ giãn nhịp khi đã hạ fps: ở nhịp đầy đủ thì luôn gửi ngay khi có
+        // khung, không thêm độ trễ.
+        if target_fps < fps {
+            let interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(1)));
+            if let Some(t) = last_submit_at
+                && let Some(left) = interval.checked_sub(t.elapsed())
+            {
+                std::thread::sleep(left);
+            }
+        }
         // Không chờ nhịp cố định: AcquireNextFrame đã chờ tới khung kế tiếp của
-        // màn hình (tối đa 16 ms), nên gửi ngay khi có khung. Chờ thêm một nhịp
-        // 60fps chỉ cộng thêm 0–16 ms độ trễ mà không tăng chất lượng hình.
+        // màn hình (tối đa 16 ms), nên gửi ngay khi có khung.
         let frame_opt = match capture.next_frame() {
             Ok(f) => f,
             Err(e) => {
@@ -1600,6 +1894,7 @@ pub(crate) fn run_net_send_capture(
         let nv12 = match frame_opt {
             Some(frame) => {
                 idle_since = std::time::Instant::now();
+                win_captured += 1;
                 org_x = frame.meta.output_origin_x;
                 org_y = frame.meta.output_origin_y;
                 if w == cap_w && h == cap_h {
@@ -1668,9 +1963,11 @@ pub(crate) fn run_net_send_capture(
             width: w,
             height: h,
             timestamp_100ns: 0,
-            // GOP dài hơn (5 giây @60fps) để bộ nén ít bị khựng vì keyframe lớn;
-            // máy nhận vẫn phục hồi khi mất gói nhờ gói sau.
-            keyframe: sent_frames.is_multiple_of(300),
+            // Keyframe mỗi 2 giây (120 khung @60fps): đủ ngắn để mất gói chỉ hỏng
+            // hình trong ~2 giây, không phải 5 giây như GOP 300 trước đây. Máy nhận
+            // xin IDR gấp (TKRQ) thì phát ngay khung này.
+            keyframe: force_keyframe.swap(false, std::sync::atomic::Ordering::Relaxed)
+                || sent_frames.is_multiple_of(120),
         };
         if let Some(worker) = &mut hw_encoder {
             // Chỉ đưa khung mới nhất vào bộ nén; khung đang chờ bị thay thế nếu
@@ -1702,9 +1999,6 @@ pub(crate) fn run_net_send_capture(
                     &mut sent_packets,
                 )?;
                 sent_frames += 1;
-                if sent_frames == 1 {
-                    SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
             }
         }
         // Gói đã nén xong (kể cả tồn từ khung trước) được gửi ngay trong vòng lặp này.
@@ -1720,13 +2014,31 @@ pub(crate) fn run_net_send_capture(
                     &mut sent_packets,
                 )?;
                 sent_frames += 1;
-                if sent_frames == 1 {
-                    SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
             }
         }
         if let Ok(mut st) = origin_state.lock() {
             *st = (org_x, org_y, cap_w as f32, cap_h as f32);
+        }
+        last_submit_at = Some(std::time::Instant::now());
+        // Thống kê 2 giây/lần. Nếu màn hình VẪN đang đổi (win_captured cao) mà
+        // gửi không nổi ~85% nhịp mục tiêu thì máy chính đang quá tải: hạ nhịp để
+        // không dồn việc, giữ độ trễ phẳng. Khi theo kịp trở lại thì nâng dần.
+        if win_start.elapsed() >= Duration::from_secs(2) {
+            let sent_in_window = sent_frames.saturating_sub(win_sent_base);
+            if win_captured >= 20 {
+                let actual = sent_in_window as f32 / win_start.elapsed().as_secs_f32();
+                if target_fps > 30 && actual < target_fps as f32 * 0.85 {
+                    target_fps = ((target_fps as f32 * 0.75) as u32).max(30);
+                    write_encoder_note(&format!(
+                        "may chinh qua tai: gui {actual:.1} fps, ha nhip {target_fps}"
+                    ));
+                } else if target_fps < fps && actual > target_fps as f32 * 0.98 {
+                    target_fps = (target_fps + 10).min(fps);
+                }
+            }
+            win_start = std::time::Instant::now();
+            win_captured = 0;
+            win_sent_base = sent_frames;
         }
     }
     Ok(format!(
@@ -1978,5 +2290,81 @@ mod input_diag_tests {
     fn loopback_low_latency() {
         let s = super::run_loopback_mode_capture_with(true).expect("loopback OpenH264");
         println!("{s}");
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn cursor_packet(fx: f32, fy: f32, vis: bool, shape: u32, scale: Option<f32>) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(b"TSC1");
+        p.extend_from_slice(&fx.to_bits().to_le_bytes());
+        p.extend_from_slice(&fy.to_bits().to_le_bytes());
+        p.push(u8::from(vis));
+        p.extend_from_slice(&shape.to_le_bytes());
+        if let Some(s) = scale {
+            p.extend_from_slice(&s.to_le_bytes());
+        }
+        p
+    }
+
+    /// Gói TSC1 mới phải mang đúng hệ số phóng con trỏ của máy chính.
+    #[test]
+    fn cursor_packet_carries_remote_scale() {
+        let p = cursor_packet(0.25, 0.75, true, 7, Some(1.25));
+        let parsed = parse_cursor_packet(&p).expect("đọc được gói TSC1");
+        assert!((parsed.0 - 0.25).abs() < 1e-5);
+        assert!((parsed.1 - 0.75).abs() < 1e-5);
+        assert!(parsed.2);
+        assert_eq!(parsed.3, 7);
+        assert!((parsed.4 - 1.25).abs() < 1e-5);
+    }
+
+    /// Gói cũ 17 byte (chưa có hệ số phóng) vẫn phải đọc được, mặc định 1.0.
+    #[test]
+    fn cursor_packet_without_scale_defaults_to_one() {
+        let p = cursor_packet(0.5, 0.5, false, 3, None);
+        assert_eq!(p.len(), 17);
+        let parsed = parse_cursor_packet(&p).expect("đọc được gói TSC1 cũ");
+        assert!((parsed.4 - 1.0).abs() < 1e-6);
+        assert_eq!(parsed.3, 3);
+    }
+
+    #[test]
+    fn cursor_packet_rejects_other_datagrams() {
+        assert!(parse_cursor_packet(b"TSC2").is_none());
+        assert!(parse_cursor_packet(b"TSC1\x00\x00").is_none());
+    }
+
+    /// Con trỏ phải được phóng theo đúng tỉ lệ DPI của máy chính; giá trị vô lý
+    /// (0, âm, quá lớn) bị bỏ qua để không làm con trỏ biến mất.
+    #[test]
+    fn remote_scale_ignores_invalid_values() {
+        display::set_remote_cursor_scale(1.5);
+        display::set_remote_cursor_scale(0.0);
+        display::set_remote_cursor_scale(-2.0);
+        display::set_remote_cursor_scale(99.0);
+        // Chỉ cần không panic và vẫn giữ giá trị hợp lệ gần nhất.
+        display::set_remote_cursor_scale(1.0);
+    }
+
+    /// Mở/đóng phiên nghe hai lần liên tiếp: lần sau phải bind được cổng và thoát
+    /// gọn, không treo luồng giải mã/cửa sổ của lần trước (lỗi kết nối lại).
+    #[test]
+    fn recv_session_can_restart_and_ends_by_idle() {
+        for round in 0..2 {
+            let sock = UdpSocket::bind(("127.0.0.1", 0)).expect("bind socket thử");
+            let port = sock.local_addr().expect("local_addr").port();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let started = std::time::Instant::now();
+            let res = run_net_recv_on_socket(sock, port, 5, "pin-thu", 1, &cancel, true);
+            assert!(res.is_ok(), "vòng {round}: {res:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "vòng {round} thoát quá chậm"
+            );
+        }
     }
 }

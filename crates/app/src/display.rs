@@ -55,6 +55,10 @@ pub type CursorShapes = Arc<std::sync::Mutex<HashMap<u32, Arc<CursorShape>>>>;
 pub struct DisplayHandle {
     pub tx: SyncSender<(Vec<u8>, u32, u32)>,
     pub closed: Arc<AtomicBool>,
+    /// Đã vẽ được khung hình đầu tiên ra cửa sổ thật hay chưa. Giao diện chỉ báo
+    /// "Kết nối thành công" khi cờ này bật, nên không còn cảnh báo thành công mà
+    /// màn hình trống.
+    pub rendered: Arc<AtomicBool>,
     pub addr_tx: std::sync::mpsc::Sender<std::net::SocketAddr>,
 }
 
@@ -63,6 +67,32 @@ static INPUT_QUEUE: std::sync::Mutex<std::collections::VecDeque<(u8, i32, i32)>>
     std::sync::Mutex::new(std::collections::VecDeque::new());
 /// `HCURSOR` đang dùng, để `WM_SETCURSOR` trả lại đúng hình con trỏ (0 = ẩn).
 static CURRENT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// Hệ số phóng con trỏ của máy chính (DPI/96) do máy chính gửi sang, để con trỏ
+/// ở máy phụ to đúng như con trỏ thật bên kia.
+static REMOTE_CURSOR_SCALE_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_remote_cursor_scale(scale: f32) {
+    if scale.is_finite() && (0.5..=4.0).contains(&scale) {
+        REMOTE_CURSOR_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn remote_cursor_scale() -> f32 {
+    let v = f32::from_bits(REMOTE_CURSOR_SCALE_BITS.load(Ordering::Relaxed));
+    if v.is_finite() && (0.5..=4.0).contains(&v) {
+        v
+    } else {
+        1.0
+    }
+}
+
+/// Tỉ lệ DPI hiện hành của cửa sổ (1.0 ở 100%). Dùng để bù chênh lệch DPI giữa
+/// hai máy khi Windows tự phóng con trỏ.
+fn window_dpi_scale(hwnd: HWND) -> f32 {
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
 
 fn queue_input(kind: u8, a: i32, b: i32) {
     if let Ok(mut q) = INPUT_QUEUE.lock()
@@ -112,7 +142,12 @@ unsafe extern "system" fn display_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            WINDOW_CLOSED.store(true, Ordering::Relaxed);
+            // Chỉ cửa sổ HIỆN HÀNH mới được đặt cờ đóng. Một WM_CLOSE muộn từ
+            // cửa sổ của phiên trước (còn nằm trong hàng đợi) không được giết
+            // phiên mới — đây chính là lỗi "kết nối lại thành công mà không có hình".
+            if PREV_DISPLAY_HWND.load(Ordering::Relaxed) == hwnd.0 as usize {
+                WINDOW_CLOSED.store(true, Ordering::Relaxed);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -133,17 +168,28 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
     }
     let (tx, rx) = sync_channel::<(Vec<u8>, u32, u32)>(4);
     let closed = Arc::new(AtomicBool::new(false));
+    let rendered = Arc::new(AtomicBool::new(false));
     let closed_thread = Arc::clone(&closed);
+    let rendered_thread = Arc::clone(&rendered);
     WINDOW_CLOSED.store(false, Ordering::Relaxed);
+    REMOTE_CURSOR_SCALE_BITS.store(0, Ordering::Relaxed);
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
     thread::spawn(move || {
-        run_display_loop(rx, addr_rx, cursor_state, cursor_shapes, closed_thread);
+        run_display_loop(
+            rx,
+            addr_rx,
+            cursor_state,
+            cursor_shapes,
+            closed_thread,
+            rendered_thread,
+        );
     });
 
     DisplayHandle {
         tx,
         closed,
+        rendered,
         addr_tx,
     }
 }
@@ -326,6 +372,7 @@ fn run_display_loop(
     cursor_state: CursorState,
     cursor_shapes: CursorShapes,
     closed: Arc<AtomicBool>,
+    rendered: Arc<AtomicBool>,
 ) {
     std::panic::set_hook(Box::new(|info| {
         dlog(&format!("PANIC in display thread: {info}"));
@@ -494,7 +541,11 @@ fn run_display_loop(
             if sid != shown_shape && sid != 0 {
                 let shape = cursor_shapes.lock().ok().and_then(|m| m.get(&sid).cloned());
                 if let Some(shape) = shape {
-                    let scale = client_w as f32 / frame_w.max(1) as f32;
+                    // Tỉ lệ hiển thị của khung hình + bù chênh lệch DPI giữa hai máy:
+                    // con trỏ ở máy phụ to đúng như con trỏ thật đang thấy ở máy chính.
+                    let dpi_scale = window_dpi_scale(hwnd).max(0.5);
+                    let scale = (client_w as f32 / frame_w.max(1) as f32)
+                        * (remote_cursor_scale() / dpi_scale);
                     let key = (sid, (scale * 100.0).round() as u32);
                     if !cursor_cache.contains_key(&key)
                         && let Some(nc) = build_cursor(&shape, scale)
@@ -657,6 +708,7 @@ fn run_display_loop(
             };
             match renderer.render_bgra(&bgra, client_w, client_h) {
                 Ok(()) => {
+                    rendered.store(true, Ordering::Relaxed);
                     static BEAT: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
                     let n = BEAT.fetch_add(1, Ordering::Relaxed);

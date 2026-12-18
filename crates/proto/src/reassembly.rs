@@ -8,6 +8,9 @@ use crate::udp::UdpPacket;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub frame_id: u32,
+    /// Khung này mở đầu bằng một IDR (có cờ keyframe ở mảnh đầu): sau khi mất
+    /// gói, bộ nhận có thể bỏ qua mọi khung cho tới khung này.
+    pub keyframe: bool,
     pub payload: Vec<u8>,
 }
 
@@ -15,6 +18,7 @@ struct PendingFrame {
     frag_count: u16,
     fragments: HashMap<u16, Vec<u8>>,
     first_ts_us: u64,
+    keyframe: bool,
 }
 
 /// Ráp mảnh. Bộ đệm nhận tối đa 2 khung; khung thiếu mảnh sau 2 chu kỳ khung
@@ -52,8 +56,12 @@ impl Reassembler {
                 frag_count: h.frag_count,
                 fragments: HashMap::new(),
                 first_ts_us: h.send_ts_us,
+                keyframe: false,
             });
         entry.frag_count = h.frag_count;
+        if h.flags & crate::udp::UDP_FLAG_KEYFRAME != 0 {
+            entry.keyframe = true;
+        }
         let data_len = (h.payload_len as usize).min(pkt.payload.len());
         entry
             .fragments
@@ -69,6 +77,7 @@ impl Reassembler {
         }
         let frame = Frame {
             frame_id: h.frame_id,
+            keyframe: entry.keyframe,
             payload,
         };
         self.pending.remove(&h.frame_id);
@@ -147,5 +156,18 @@ mod tests {
         let _ = r.push_packet(&packet(2, 0, 2, b"A"));
         r.advance_clock(100_000);
         assert!(r.next_frame().is_none());
+    }
+
+    /// Cờ keyframe phải theo khung ra để máy nhận biết chỗ bắt đầu lại sau khi mất gói.
+    #[test]
+    fn keyframe_flag_follows_frame() {
+        let mut r = Reassembler::new(60);
+        let mut p0 = packet(20, 0, 2, b"ID");
+        p0.header.flags |= crate::udp::UDP_FLAG_KEYFRAME;
+        assert!(r.push_packet(&p0).is_none());
+        let f = r.push_packet(&packet(20, 1, 2, b"R!")).expect("đủ mảnh");
+        assert!(f.keyframe);
+        let normal = r.push_packet(&packet(21, 0, 1, b"P")).expect("một mảnh");
+        assert!(!normal.keyframe);
     }
 }

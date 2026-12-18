@@ -2,20 +2,68 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
-    PREVIEW_HTML, run_local_loop_mode_capture, run_loopback_mode_capture, run_net_recv_capture,
+    PREVIEW_HTML, run_local_loop_mode_capture, run_loopback_mode_capture, run_net_recv_on_socket,
     run_net_send_capture,
 };
 
 static LISTEN_STATE: Mutex<String> = Mutex::new(String::new());
 static SEND_STATE: Mutex<String> = Mutex::new(String::new());
-static SEND_CANCEL: std::sync::LazyLock<std::sync::Arc<AtomicBool>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(AtomicBool::new(false)));
-static LISTEN_CANCEL: AtomicBool = AtomicBool::new(false);
+/// Mỗi phiên có cờ huỷ RIÊNG. Trước đây dùng một cờ dùng chung: phiên mới đặt cờ
+/// về false làm luồng cũ (gửi con trỏ, nhận chuột) sống lại, còn phiên cũ chưa
+/// thoát hẳn thì giữ cổng UDP/capture, khiến lần kết nối sau báo thành công mà
+/// máy phụ không có hình.
+static SEND_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static LISTEN_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// Đang có luồng gửi/nghe chạy thật hay không (chốt để không mở hai phiên cùng lúc).
+static SEND_RUNNING: AtomicBool = AtomicBool::new(false);
+static LISTEN_RUNNING: AtomicBool = AtomicBool::new(false);
 static UPDATE_PEER: Mutex<String> = Mutex::new(String::new());
+
+/// Đánh dấu một phiên đang chạy; tự hạ cờ khi luồng phiên kết thúc (kể cả panic).
+struct RunningGuard(&'static AtomicBool);
+
+impl RunningGuard {
+    fn new(flag: &'static AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self(flag)
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Dừng phiên đang chạy rồi chờ luồng cũ thoát hẳn (tối đa `timeout`).
+/// Trả `true` khi đã sạch, `false` khi phiên cũ vẫn chưa thoát.
+fn stop_and_wait(
+    running: &AtomicBool,
+    cancel_slot: &Mutex<Option<Arc<AtomicBool>>>,
+    timeout: Duration,
+) -> bool {
+    if !running.load(Ordering::Relaxed) {
+        return true;
+    }
+    if let Ok(slot) = cancel_slot.lock()
+        && let Some(c) = slot.as_ref()
+    {
+        c.store(true, Ordering::Relaxed);
+    }
+    let started = std::time::Instant::now();
+    while running.load(Ordering::Relaxed) {
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
 
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
@@ -676,7 +724,11 @@ fn serve_http_loop(listener: TcpListener) {
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/stop-listen" => {
-                LISTEN_CANCEL.store(true, Ordering::Relaxed);
+                if let Ok(slot) = LISTEN_CANCEL.lock()
+                    && let Some(c) = slot.as_ref()
+                {
+                    c.store(true, Ordering::Relaxed);
+                }
                 let body = json_ok("Đang dừng nghe...");
                 ("200 OK", "application/json; charset=utf-8", body)
             }
@@ -738,25 +790,36 @@ fn serve_http_loop(listener: TcpListener) {
                                 Some("sharp") => (1920u32, 25_000_000u32, 60u32),
                                 _ => (1920u32, 16_000_000u32, 60u32),
                             };
-                        let already = SEND_STATE
-                            .lock()
-                            .map(|s| s.starts_with("ĐANG GỬI"))
-                            .unwrap_or(false);
-                        if already {
-                            json_err("Đang gửi rồi. Bấm Dừng gửi trước khi gửi lại.")
+                        // Phiên cũ phải thoát HẲN trước khi mở phiên mới, nếu không
+                        // hai luồng cùng chụp/ghi trạng thái và cổng sẽ chồng nhau.
+                        if !stop_and_wait(&SEND_RUNNING, &SEND_CANCEL, Duration::from_millis(5000))
+                        {
+                            json_err(
+                                "Phiên gửi trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
+                            )
                         } else {
-                            SEND_CANCEL.store(false, Ordering::Relaxed);
+                            // Đặt lại cờ "đã kết nối" TRƯỚC khi chạy: nếu để cờ cũ,
+                            // giao diện đọc được true của phiên trước và báo thành
+                            // công trong khi chưa có khung hình nào tới máy nhận.
+                            crate::SEND_CONNECTED.store(false, Ordering::Relaxed);
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            if let Ok(mut slot) = SEND_CANCEL.lock() {
+                                *slot = Some(Arc::clone(&cancel));
+                            }
                             if let Ok(mut st) = SEND_STATE.lock() {
                                 *st = format!("ĐANG GỬI tới {target}...");
                             }
+                            let run_guard = RunningGuard::new(&SEND_RUNNING);
                             let target_move = target.clone();
                             std::thread::spawn(move || {
+                                // Sống tới hết luồng: hạ cờ RUNNING khi phiên kết thúc.
+                                let _run_guard = run_guard;
                                 let msg = match run_net_send_capture(
                                     &target_move,
                                     &pin,
                                     secs,
                                     3_600_000,
-                                    &SEND_CANCEL,
+                                    &cancel,
                                     max_edge,
                                     bitrate,
                                     fps,
@@ -764,6 +827,9 @@ fn serve_http_loop(listener: TcpListener) {
                                     Ok(s) => format!("XONG: {s}"),
                                     Err(e) => format!("XONG (lỗi): {e}"),
                                 };
+                                // Vòng lặp chính có thể thoát vì hết thời gian: dừng
+                                // luôn luồng gửi con trỏ và luồng nhận chuột của phiên.
+                                cancel.store(true, Ordering::Relaxed);
                                 if let Ok(mut st) = SEND_STATE.lock() {
                                     *st = msg;
                                 }
@@ -787,7 +853,11 @@ fn serve_http_loop(listener: TcpListener) {
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/send-stop" => {
-                SEND_CANCEL.store(true, Ordering::Relaxed);
+                if let Ok(slot) = SEND_CANCEL.lock()
+                    && let Some(c) = slot.as_ref()
+                {
+                    c.store(true, Ordering::Relaxed);
+                }
                 let body = json_ok("Đang dừng gửi...");
                 ("200 OK", "application/json; charset=utf-8", body)
             }
@@ -795,38 +865,65 @@ fn serve_http_loop(listener: TcpListener) {
                 let port: u16 = query_param(&raw_path, "port")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(9999);
-                if let Ok(mut st) = LISTEN_STATE.lock() {
-                    *st = format!("ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi.");
-                }
                 let pin = query_param(&raw_path, "pin")
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
                 let secs: u64 = query_param(&raw_path, "seconds")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600);
-                LISTEN_CANCEL.store(false, Ordering::Relaxed);
                 // Bộ giải mã độ trễ thấp (OpenH264) là mặc định; chọn "windows"
                 // để quay lại bộ giải mã Media Foundation của Windows.
                 let low_latency = query_param(&raw_path, "decoder").as_deref() != Some("windows");
-                std::thread::spawn(move || {
-                    let msg = match run_net_recv_capture(
-                        port,
-                        secs,
-                        &pin,
-                        12,
-                        &LISTEN_CANCEL,
-                        low_latency,
-                    ) {
-                        Ok(s) => format!("XONG: {s}"),
-                        Err(e) => format!("XONG (lỗi): {e}"),
-                    };
-                    if let Ok(mut st) = LISTEN_STATE.lock() {
-                        *st = msg;
+                let body = if !stop_and_wait(
+                    &LISTEN_RUNNING,
+                    &LISTEN_CANCEL,
+                    Duration::from_millis(5000),
+                ) {
+                    json_err("Phiên nghe trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.")
+                } else {
+                    // Mở cổng NGAY trong yêu cầu này: nếu cổng còn bị phiên cũ giữ,
+                    // báo lỗi thật cho giao diện thay vì trả "thành công" rồi mới
+                    // chết trong luồng nền.
+                    match std::net::UdpSocket::bind(("0.0.0.0", port)) {
+                        Err(e) => json_err(&format!(
+                            "Không mở được cổng UDP {port}: {e}. Hãy bấm Dừng kết nối ở phiên cũ hoặc kiểm tra ứng dụng khác đang dùng cổng này."
+                        )),
+                        Ok(sock) => {
+                            crate::DISPLAY_CONNECTED.store(false, Ordering::Relaxed);
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            if let Ok(mut slot) = LISTEN_CANCEL.lock() {
+                                *slot = Some(Arc::clone(&cancel));
+                            }
+                            if let Ok(mut st) = LISTEN_STATE.lock() {
+                                *st =
+                                    format!("ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi.");
+                            }
+                            let run_guard = RunningGuard::new(&LISTEN_RUNNING);
+                            std::thread::spawn(move || {
+                                let _run_guard = run_guard;
+                                let msg = match run_net_recv_on_socket(
+                                    sock,
+                                    port,
+                                    secs,
+                                    &pin,
+                                    12,
+                                    &cancel,
+                                    low_latency,
+                                ) {
+                                    Ok(s) => format!("XONG: {s}"),
+                                    Err(e) => format!("XONG (lỗi): {e}"),
+                                };
+                                cancel.store(true, Ordering::Relaxed);
+                                if let Ok(mut st) = LISTEN_STATE.lock() {
+                                    *st = msg;
+                                }
+                            });
+                            json_ok(&format!(
+                                "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Bấm Dừng kết nối hoặc nhấn Esc ở cửa sổ hình để dừng."
+                            ))
+                        }
                     }
-                });
-                let body = json_ok(&format!(
-                    "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Bấm Dừng kết nối hoặc nhấn Esc ở cửa sổ hình để dừng."
-                ));
+                };
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/listen-status" => {
@@ -1153,5 +1250,68 @@ mod online_tests {
             }
         }
         eprintln!("CRYPTO encoded={encoded} reassembled={reassembled} decoded={decoded}");
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    static IDLE_FLAG: AtomicBool = AtomicBool::new(false);
+    static IDLE_SLOT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+    /// Không có phiên nào chạy: phải trả về ngay, không chờ.
+    #[test]
+    fn stop_and_wait_is_instant_when_idle() {
+        let started = std::time::Instant::now();
+        assert!(stop_and_wait(
+            &IDLE_FLAG,
+            &IDLE_SLOT,
+            Duration::from_millis(500)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    static BUSY_FLAG: AtomicBool = AtomicBool::new(true);
+    static BUSY_SLOT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+    /// Phiên cũ đang chạy: stop_and_wait phải bật cờ huỷ RIÊNG của phiên đó và
+    /// chờ nó thoát hẳn — đây là điều kiện để kết nối lại không bị chồng cổng.
+    #[test]
+    fn stop_and_wait_cancels_current_session() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = BUSY_SLOT.lock() {
+            *slot = Some(Arc::clone(&cancel));
+        }
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            while !worker_cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            BUSY_FLAG.store(false, Ordering::Relaxed);
+        });
+        assert!(stop_and_wait(
+            &BUSY_FLAG,
+            &BUSY_SLOT,
+            Duration::from_secs(2)
+        ));
+        assert!(worker.join().is_ok());
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    static GUARD_FLAG: AtomicBool = AtomicBool::new(false);
+
+    /// Cờ RUNNING phải tự hạ khi luồng phiên kết thúc, nếu không lần kết nối
+    /// sau sẽ bị chặn mãi.
+    #[test]
+    fn running_guard_lowers_flag_on_exit() {
+        let flag: &'static AtomicBool = &GUARD_FLAG;
+        let h = std::thread::spawn(move || {
+            let _g = RunningGuard::new(flag);
+            assert!(GUARD_FLAG.load(Ordering::Relaxed));
+        });
+        assert!(h.join().is_ok());
+        assert!(!GUARD_FLAG.load(Ordering::Relaxed));
     }
 }

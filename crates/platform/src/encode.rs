@@ -666,6 +666,9 @@ pub struct HwEncodeWorker {
     rx: std::sync::mpsc::Receiver<EncodedPacket>,
     recycle: std::sync::mpsc::Receiver<Vec<u8>>,
     free: Vec<Vec<u8>>,
+    /// Đã có yêu cầu IDR nhưng khung mang cờ đó chưa vào được hàng đợi: giữ lại
+    /// để khung kế tiếp phát IDR thay vì mất yêu cầu.
+    pending_keyframe: bool,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -710,9 +713,15 @@ impl HwEncodeWorker {
                     }
                     if enc.wants_input() {
                         // Chỉ giữ khung mới nhất: bỏ khung cũ nếu luồng gửi nhanh hơn.
-                        while let Ok(item) = frame_rx.try_recv() {
-                            if let Some(old) = pending.replace(item) {
-                                let _ = recycle_tx.try_send(old.1);
+                        // Cờ keyframe của khung bị bỏ phải chuyển sang khung thay thế,
+                        // nếu không yêu cầu IDR (TKRQ) của máy nhận bị mất và hình
+                        // đứng tới hết GOP.
+                        while let Ok((mut meta, buf)) = frame_rx.try_recv() {
+                            if pending.as_ref().is_some_and(|(m, _)| m.keyframe) {
+                                meta.keyframe = true;
+                            }
+                            if let Some((_, old_buf)) = pending.replace((meta, buf)) {
+                                let _ = recycle_tx.try_send(old_buf);
                             }
                         }
                         if let Some((meta, nv12)) = pending.take() {
@@ -733,6 +742,7 @@ impl HwEncodeWorker {
                 rx,
                 recycle,
                 free: Vec::new(),
+                pending_keyframe: false,
                 stop,
                 handle: Some(handle),
             }),
@@ -750,16 +760,23 @@ impl HwEncodeWorker {
     }
 
     /// Gửi khung mới nhất. Trả `false` nếu bộ nén đang bận (khung bị bỏ).
-    pub fn submit(&mut self, meta: FrameMeta, nv12: &[u8]) -> bool {
+    pub fn submit(&mut self, mut meta: FrameMeta, nv12: &[u8]) -> bool {
         while let Ok(buf) = self.recycle.try_recv() {
             self.free.push(buf);
+        }
+        if self.pending_keyframe {
+            meta.keyframe = true;
         }
         let mut buf = self.free.pop().unwrap_or_default();
         buf.clear();
         buf.extend_from_slice(nv12);
         match self.tx.try_send((meta, buf)) {
-            Ok(()) => true,
-            Err(std::sync::mpsc::TrySendError::Full((_, buf))) => {
+            Ok(()) => {
+                self.pending_keyframe = false;
+                true
+            }
+            Err(std::sync::mpsc::TrySendError::Full((meta, buf))) => {
+                self.pending_keyframe |= meta.keyframe;
                 self.free.push(buf);
                 false
             }

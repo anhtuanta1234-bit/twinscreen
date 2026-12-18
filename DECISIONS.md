@@ -660,3 +660,92 @@ kèm IDR), và không có gói nào bị chặn.
 [CẦN NGƯỜI TEST] hai máy: CPU/RAM thật trong Task Manager khi xem video 1080p60 ở máy phụ; nhiệt
 độ/quạt máy chính; hình có bị giật khi mạng yếu không; log `%TEMP%\TwinScreen-encoder.log` xem có
 dòng "khong dung bo nen phan cung" không.
+
+## D035 — Sửa lỗi "kết nối lại báo thành công mà máy phụ trống"
+
+**Bối cảnh:** người dùng thoát ra vào lại nhiều lần thì máy chính báo "kết nối thành công" nhưng
+màn hình máy phụ không có hình. Truy trong mã, có bốn nguyên nhân chồng lên nhau:
+
+1. Mỗi phiên dùng chung một cờ huỷ `SEND_CANCEL`/`LISTEN_CANCEL`. Phiên mới bật lại cờ cũ trong khi
+   luồng phiên trước chưa thoát hẳn, nên hai phiên cùng chạy và cùng bind cổng UDP.
+2. `/api/listen` trả "Đã bắt đầu nghe" ngay cả khi `UdpSocket::bind` thất bại (cổng còn bị phiên cũ
+   giữ) — lỗi bị nuốt, giao diện vẫn báo thành công.
+3. Cờ "đã kết nối" chỉ được đặt khi máy chính **gửi xong một gói**, không liên quan tới việc máy
+   phụ có vẽ được khung nào hay không.
+4. Cổng điều khiển chuột 9998 bị phiên trước giữ vài trăm mili giây; phiên mới bind một lần rồi bỏ,
+   nên mất luôn điều khiển chuột dù hình vẫn lên.
+
+**Quyết định:**
+- Mỗi phiên có `Arc<AtomicBool>` huỷ **riêng**, lưu trong `Mutex<Option<Arc<AtomicBool>>>`; cờ
+  `SEND_RUNNING`/`LISTEN_RUNNING` hạ bằng `RunningGuard` (hạ cả khi luồng panic).
+- `stop_and_wait()`: bật cờ của phiên cũ, chờ luồng thoát hẳn (tối đa 1,5 giây) rồi mới cho phiên
+  mới chạy. Có test cho trường hợp rảnh (trả về ngay) và đang chạy (huỷ đúng phiên).
+- `/api/listen` **bind cổng UDP ngay trong handler HTTP** rồi mới trả kết quả, nên cổng bận là báo
+  lỗi thật. Cờ `DISPLAY_CONNECTED`/`SEND_CONNECTED` được reset trước khi phiên mới chạy.
+- "Kết nối thành công" chỉ khi máy nhận **đã vẽ khung đầu tiên** (`DisplayHandle.rendered`) và gửi
+  `TSAK` về máy chính; máy chính chỉ đặt `SEND_CONNECTED` khi nhận `TSAK`. Trạng thái này được giữ
+  nguyên, không tự rơi về "đang kết nối".
+- `spawn_input_listener` thử bind 9998 tối đa 40 lần × 50 ms thay vì bỏ ngay.
+- Bỏ `WSAECONNRESET (10054)` khỏi danh sách lỗi làm sập phiên (giống `WSAEMSGSIZE`).
+
+**Kiểm chứng (máy phát triển, loopback hai chiều trong một tiến trình, 127.0.0.1):**
+`python test_cycle.py` chạy 3 chu kỳ nghe → gửi → dừng hẳn → nghe lại: cả 3 chu kỳ máy gửi và máy
+nhận đều báo `connected`, các khung đầu đều ra hình, `decoded == reassembled`
+(78/78, 88/88, 88/88). Trước khi sửa, chu kỳ 2 trở đi báo thành công nhưng `decoded` chỉ 7/134.
+[CẦN NGƯỜI TEST] hai laptop thật: bấm Kết nối → Dừng → Kết nối 5 lần liên tiếp trên WiFi; rút mạng
+rồi cắm lại; xem log `%TEMP%\TwinScreen-decode.log` không có dòng "loi giai ma".
+
+## D036 — Khử giật: bỏ nhịp ngủ, giải mã ở luồng riêng, giữ đúng thứ tự khung
+
+**Bối cảnh:** người dùng vẫn thấy giật khi kéo cửa sổ và độ trễ khi di chuyển chuột.
+
+**Quyết định:**
+1. Bỏ `sleep(1 ms)` sau mỗi 16 gói UDP ở máy chính: ở bitrate cao (keyframe) nó cộng ~90 ms mỗi
+   giây và tạo jitter đúng lúc cần mượt nhất.
+2. `timeBeginPeriod(1)` cho luồng gửi/giải mã/nhận để `sleep` ngắn thật sự ngắn (mặc định Windows
+   ~15,6 ms).
+3. Luồng nhận chỉ tháo gói, mã hoá và ráp mảnh; **giải mã H.264 chạy ở luồng riêng**, nên gói vị trí
+   và hình con trỏ (`TSC1`/`TSC2`) không phải xếp hàng sau một lần giải mã 3–10 ms.
+4. Hàng đợi access unit **giữ đúng thứ tự phát**, tối đa 8 khung (~133 ms). Bản thử đầu tiên dùng
+   "khe khung mới nhất" (thay khung chưa giải mã) và đo được hậu quả ngay: OpenH264 trả lỗi che lỗi
+   (`Native: 18`) ở gần như mọi khung vì mất khung tham chiếu — chỉ 7/134 khung ra hình. Đã thay bằng
+   hàng đợi thứ tự: 78/78 và 88/88 khung giải mã thành công, không còn lỗi.
+5. Hàng đợi tràn (máy phụ giải mã không kịp) thì xoá hàng đợi, bỏ qua P-frame và **xin IDR** qua gói
+   `TKRQ` (tối đa 4 lần/giây); máy chính nhận `TKRQ` và phát IDR ngay. Cờ IDR không bị mất khi bộ nén
+   phần cứng đang bận: `HwEncodeWorker` chuyển cờ keyframe sang khung thay thế (`pending_keyframe`).
+6. GOP 300 → 120 khung (2 giây): mất gói chỉ hỏng hình ~2 giây thay vì 5 giây.
+7. Máy chính tự hạ nhịp gửi khi không theo kịp (thống kê 2 giây/lần: gửi dưới 85% nhịp mục tiêu thì
+   hạ 25%, hồi thì nâng lại 10 fps), thay vì dồn hàng đợi làm độ trễ tăng dần.
+
+**Số đo (máy phát triển, loopback 127.0.0.1, 1920x1080, ảnh màn hình tĩnh nên ít khung):**
+`packets=1041, reassembled=78, decoded=78, displayed=76`; `packets=1129, reassembled=88,
+decoded=88, displayed=87`. Độ trễ đầu-cuối trên WiFi thật và cảm giác "mượt như HDMI" chưa đo được
+trong phiên này: **[CẦN NGƯỜI TEST]**.
+
+## D037 — Chia tải sang máy phụ
+
+**Yêu cầu:** "khi gửi máy chính chịu quá nhiều thì nên để cho máy phụ 1 chút CPU, RAM ăn của máy
+phụ, vì máy phụ chỉ nhận share màn hình thôi".
+
+**Quyết định:** máy phụ đảm nhận toàn bộ phần việc sau khi nhận gói: giải mã H.264 (luồng riêng),
+chuyển NV12 → BGRA và vẽ (luồng cửa sổ riêng), dựng hình con trỏ từ bitmap nhận được (cache theo
+`shape_id` + tỉ lệ). Máy chính chỉ còn: chụp DDA + đọc texture sang NV12 (4,83 ms/khung) + nén phần
+cứng (3,47 ms CPU/khung), phần nén chạy ở luồng riêng nên không cộng vào độ trễ gửi (D034).
+Bộ đệm NV12/GOP/khung tĩnh được tái sử dụng để không cấp phát 3 MB mỗi khung ở cả hai máy.
+RAM thật của hai tiến trình trên hai laptop: **[CẦN NGƯỜI TEST]** (xem checklist cuối bài).
+
+## D038 — Kích thước con trỏ máy phụ khớp máy chính
+
+**Yêu cầu:** "kích thước trỏ chuột màn chính như nào thì màn phụ kích thước như vậy".
+
+**Quyết định:** máy chính gửi kèm hệ số phóng con trỏ trong gói `TSC1` (21 byte:
+`fx(4) fy(4) hiện(1) shape(4) scale(4)`) — `scale = GetDpiForSystem()/96`. Gói 17 byte cũ vẫn đọc
+được, mặc định 1.0 (tương thích ngược, có test). Máy phụ đặt hệ số này qua
+`display::set_remote_cursor_scale` (bỏ giá trị ≤ 0 hoặc > 4 để con trỏ không biến mất), rồi khi dựng
+`HCURSOR` phóng theo `scale = (client_w / frame_w) * (dpi_máy_chính / dpi_máy_phụ)`, trong đó DPI
+máy phụ lấy bằng `GetDpiForWindow`. Nhờ vậy con trỏ to nhỏ đúng như máy chính kể cả khi cửa sổ máy phụ
+được thu nhỏ hoặc hai máy đặt tỉ lệ hiển thị khác nhau (100% vs 125%/150%).
+**Kiểm chứng:** test `cursor_packet_carries_remote_scale`, `cursor_packet_without_scale_defaults_to_one`,
+`remote_scale_ignores_invalid_values` chạy trong gate.
+[CẦN NGƯỜI TEST] hai laptop: đặt máy chính 125% và máy phụ 100% (và ngược lại), so kích thước con
+trỏ ở hai màn; thu nhỏ cửa sổ máy phụ còn một nửa rồi so lại.
