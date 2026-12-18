@@ -749,3 +749,78 @@ máy phụ lấy bằng `GetDpiForWindow`. Nhờ vậy con trỏ to nhỏ đúng
 `remote_scale_ignores_invalid_values` chạy trong gate.
 [CẦN NGƯỜI TEST] hai laptop: đặt máy chính 125% và máy phụ 100% (và ngược lại), so kích thước con
 trỏ ở hai màn; thu nhỏ cửa sổ máy phụ còn một nửa rồi so lại.
+
+## D039 — Cửa sổ hình không tự nhảy màn hình, không cướp tiêu điểm
+
+**Yêu cầu:** "ở giao diện trình duyệt màn hình phụ tự động nhảy ra màn hình desktop sau đó lại nhảy
+màn hình trình duyệt, fix cho tôi lỗi tự động nhảy màn hình".
+
+**Nguyên nhân (đọc mã, không phải phỏng đoán):** trong `run_display_loop`, vòng lặp gọi
+`SetForegroundWindow(hwnd)` mỗi khi phát hiện **bất kỳ** nút chuột nào vừa nhấn — kể cả khi người
+dùng bấm ở cửa sổ khác, vì trạng thái nút được đọc toàn cục bằng `GetAsyncKeyState`. Cửa sổ hình
+lại là `WS_EX_TOPMOST` toàn màn hình, nên mỗi cú bấm ở giao diện TwinScreen hay trình duyệt sẽ kéo
+nó lên trên, đẩy cửa sổ đang dùng ra sau; thêm `ShowWindow(hwnd, SW_SHOW)` lặp lại khi
+`!IsWindowVisible` và `SW_SHOW` + `SetForegroundWindow` ngay lúc tạo cửa sổ.
+
+**Quyết định:**
+1. Hiện cửa sổ bằng `SW_SHOWNOACTIVATE`, không gọi `SetForegroundWindow` khi tạo. Cửa sổ vẫn nhận
+   tiêu điểm khi người dùng thật sự bấm vào nó (Windows tự kích hoạt) — đủ để nhận bàn phím.
+2. Bỏ hẳn `SetForegroundWindow` trong xử lý nút.
+3. Chỉ đọc/ gửi trạng thái nút chuột và chỉ điều khiển con trỏ khi con trỏ đang nằm trong cửa sổ
+   hình **và** `WindowFromPoint` trả đúng `hwnd`. Bấm ở cửa sổ khác không còn bị gửi sang máy chính
+   (trước đây bấm nút "Dừng kết nối" ở máy phụ cũng tạo một cú bấm trên màn hình máy chính).
+4. Rời cửa sổ hình thì xoá trạng thái nút đã nhớ, để lần vào lại không gửi một cú "nhả" giả.
+5. Cửa sổ đổi cỡ/đổi độ phân giải khung hình thì nhận cỡ mới (`frame_w/frame_h` thành `mut`) thay vì
+   bỏ mọi khung (trước đây hình đứng im nếu máy chính đổi độ phân giải giữa phiên).
+
+**Kiểm chứng:** gate xanh (`cargo fmt`, clippy `-D warnings`, test, release, `check-exe`).
+Hành vi "không nhảy màn hình" phải nhìn bằng mắt trên hai máy: **[CẦN NGƯỜI TEST]**.
+
+## D040 — Cổng UDP riêng cho con trỏ (`port+1`), thay một phần D038
+
+**Yêu cầu:** "con trỏ chuột không được mượt lắm hơi trễ", "chuột không bám vào màn hình phụ lắm nó
+hơi bị trượt trượt".
+
+**Nguyên nhân:** gói con trỏ `TSC1`/`TSC2` đi chung cổng UDP với hình. Đệm nhận của cổng hình được
+đặt rất lớn (hàng MB) nên một gói con trỏ 21 byte phải xếp sau hàng nghìn gói hình: khi màn hình
+đang thay đổi nhiều, con trỏ tới muộn và "trượt" so với tay người dùng. Ngoài ra vị trí con trỏ trước
+đây chỉ được áp sau mỗi vòng vẽ (đổi NV12 → BGRA + Present), cộng thêm vài ms.
+
+**Quyết định:**
+1. Máy nhận mở thêm UDP `port+1` (`spawn_cursor_receiver`) chỉ để nhận con trỏ; máy chính gửi mỗi
+   gói con trỏ tới **cả** `port+1` và cổng hình (gửi kép 21 byte, không đáng kể) để bản cũ hoặc máy
+   chặn cổng mới vẫn có con trỏ, chỉ chậm hơn. Không mở được `port+1` thì ghi log và dùng đường cũ.
+2. Bộ xử lý gói con trỏ tách thành `consume_cursor_datagram`, dùng chung cho cả hai cổng (không có
+   hai bản logic lệch nhau).
+3. Vị trí con trỏ được áp ở **luồng riêng** (`spawn_cursor_thread`, chu kỳ ~1 ms), không phụ thuộc
+   vòng vẽ; máy chính lấy mẫu vị trí mỗi 1 ms (trước là 4 ms).
+4. Luồng con trỏ chỉ điều khiển khi con trỏ nằm trên cửa sổ hình (`WindowFromPoint`), và vẫn nhường
+   quyền 300 ms khi người dùng máy nhận tự rê chuột.
+5. Gói `TSC1` vẫn giữ trường `scale` 4 byte để tương thích giao thức, nhưng **không dùng** để phóng
+   con trỏ nữa (xem D041).
+
+**Kiểm chứng (đo thật trên máy phát triển):** test `dedicated_cursor_port_delivers_to_state` mở
+socket UDP thật ở `127.0.0.1`, chạy `spawn_cursor_receiver`, gửi một `TSC1` rồi kiểm tra trạng thái
+con trỏ nhận đúng `shape=42` — chạy qua trong gate. Loopback mã hoá/giải mã sau thay đổi:
+`captured=101, encoded=101, packets=1156, reassembled=101, decoded=101` (101/101 khung, không mất
+khung). Độ mượt/độ trễ trên WiFi thật: **[CẦN NGƯỜI TEST]**.
+
+## D041 — Cỡ con trỏ theo tỉ lệ điểm ảnh, bỏ hệ số DPI (thay D038)
+
+**Yêu cầu:** "kích thước chuột không đồng nhất với màn hình chính".
+
+**Nguyên nhân:** D038 phóng con trỏ theo
+`(client_w / frame_w) * (dpi_máy_chính / dpi_máy_phụ)`. Công thức này sai hai lần: (a) hình con trỏ
+lấy từ `GetCursorInfo`/`GetDIBits` **đã** là điểm ảnh vật lý đúng cỡ hệ thống của máy chính, nhân
+thêm `dpi_máy_chính/96` là phóng hai lần; (b) chia cho DPI máy phụ làm con trỏ nhỏ đi khi máy phụ để
+125%/150%. Cửa sổ hình cũng là điểm ảnh vật lý vì tao đặt tiến trình per-monitor DPI aware v2.
+
+**Quyết định:** cỡ con trỏ chỉ còn `scale = client_w / frame_w` (tỉ lệ điểm ảnh giữa cửa sổ và khung
+hình). Bỏ hẳn `REMOTE_CURSOR_SCALE_BITS`, `set_remote_cursor_scale`, `remote_cursor_scale`,
+`window_dpi_scale`; gọi `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` ngay đầu
+`run_display_loop` để chắc chắn aware kể cả khi chạy không giao diện. Cache `HCURSOR` đổi khoá từ
+`shape_id` sang `(shape_id, tỉ lệ)` nên khi cửa sổ đổi cỡ hoặc khung hình đổi độ phân giải, con trỏ
+được dựng lại đúng cỡ thay vì dùng hình cũ.
+
+**Kiểm chứng:** gate xanh; test `build_cursor_from_shape` (dựng `HCURSOR` ở tỉ lệ 1 và 2) chạy trong
+gate. So cỡ con trỏ bằng mắt ở 100%/125%/150% trên hai máy: **[CẦN NGƯỜI TEST]**.

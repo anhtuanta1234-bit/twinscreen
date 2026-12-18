@@ -30,10 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
     GetCursorPos, GetSystemMetrics, HCURSOR, ICONINFO, IsWindowVisible, LoadCursorW, MSG,
     PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, SetCursor, SetCursorPos, SetForegroundWindow, ShowWindow,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL,
-    WM_QUIT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    SM_CYSCREEN, SW_SHOWNOACTIVATE, SetCursor, SetCursorPos, ShowWindow, TranslateMessage,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_QUIT,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -67,31 +67,87 @@ static INPUT_QUEUE: std::sync::Mutex<std::collections::VecDeque<(u8, i32, i32)>>
     std::sync::Mutex::new(std::collections::VecDeque::new());
 /// `HCURSOR` đang dùng, để `WM_SETCURSOR` trả lại đúng hình con trỏ (0 = ẩn).
 static CURRENT_CURSOR: AtomicUsize = AtomicUsize::new(0);
-/// Hệ số phóng con trỏ của máy chính (DPI/96) do máy chính gửi sang, để con trỏ
-/// ở máy phụ to đúng như con trỏ thật bên kia.
-static REMOTE_CURSOR_SCALE_BITS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+/// Vùng cửa sổ hình trên màn hình: `(x, y, rộng, cao)` theo điểm ảnh vật lý.
+/// Luồng con trỏ chỉ điều khiển chuột khi con trỏ thật đang nằm trong vùng này.
+static CURSOR_VIEW: std::sync::Mutex<Option<(i32, i32, u32, u32)>> = std::sync::Mutex::new(None);
+/// Thời điểm hết quyền ưu tiên cho chuột của máy nhận (người dùng vừa tự rê).
+static LOCAL_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
-pub fn set_remote_cursor_scale(scale: f32) {
-    if scale.is_finite() && (0.5..=4.0).contains(&scale) {
-        REMOTE_CURSOR_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+fn local_control_active() -> bool {
+    LOCAL_UNTIL
+        .lock()
+        .map(|g| g.is_some_and(|t| Instant::now() < t))
+        .unwrap_or(false)
+}
+
+fn set_local_control_for(d: Duration) {
+    if let Ok(mut g) = LOCAL_UNTIL.lock() {
+        *g = Some(Instant::now() + d);
     }
 }
 
-fn remote_cursor_scale() -> f32 {
-    let v = f32::from_bits(REMOTE_CURSOR_SCALE_BITS.load(Ordering::Relaxed));
-    if v.is_finite() && (0.5..=4.0).contains(&v) {
-        v
-    } else {
-        1.0
-    }
-}
-
-/// Tỉ lệ DPI hiện hành của cửa sổ (1.0 ở 100%). Dùng để bù chênh lệch DPI giữa
-/// hai máy khi Windows tự phóng con trỏ.
-fn window_dpi_scale(hwnd: HWND) -> f32 {
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
-    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+/// Điều khiển VỊ TRÍ con trỏ ở luồng riêng, chu kỳ ~1 ms, không phụ thuộc việc
+/// vẽ hình. Trước đây vị trí chỉ được cập nhật sau mỗi vòng vẽ (đổi NV12 sang
+/// BGRA + Present) nên con trỏ "trượt" so với máy chính.
+///
+/// Chỉ điều khiển khi con trỏ thật đang nằm trên cửa sổ hình (`WindowFromPoint`):
+/// người dùng đang làm việc ở cửa sổ khác (giao diện TwinScreen, trình duyệt) thì
+/// con trỏ không bị giật về màn hình chia sẻ.
+fn spawn_cursor_thread(
+    hwnd: HWND,
+    cursor_state: CursorState,
+    closed: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    // `HWND` không phải kiểu Send, nên luồng nhận con số rồi tự dựng lại handle.
+    let raw = hwnd.0 as usize;
+    thread::spawn(move || {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let _ = unsafe { timeBeginPeriod(1) };
+        let mut last_applied: Option<(i32, i32)> = None;
+        while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
+            let Some((ox, oy, cw, ch)) = CURSOR_VIEW.lock().ok().and_then(|g| *g) else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let Some((fx, fy, vis, _sid)) = cursor_state.lock().ok().and_then(|g| *g) else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            if !vis {
+                // Máy chính đang ẩn con trỏ: để nguyên, không kéo chuột đi đâu.
+                last_applied = None;
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_err() {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            if unsafe { WindowFromPoint(pt) } != hwnd {
+                // Con trỏ đang ở cửa sổ khác: trả quyền cho người dùng máy nhận.
+                last_applied = None;
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let tx = ox + (fx.clamp(0.0, 1.0) * cw as f32) as i32;
+            let ty = oy + (fy.clamp(0.0, 1.0) * ch as f32) as i32;
+            if let Some((lx, ly)) = last_applied
+                && (pt.x - lx).abs() + (pt.y - ly).abs() > 2
+            {
+                // Tay người dùng vừa rê chuột thật: nhường quyền 300 ms.
+                set_local_control_for(Duration::from_millis(300));
+            }
+            if local_control_active() {
+                last_applied = Some((pt.x, pt.y));
+            } else if last_applied != Some((tx, ty)) {
+                let _ = unsafe { SetCursorPos(tx, ty) };
+                last_applied = Some((tx, ty));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = unsafe { timeEndPeriod(1) };
+    })
 }
 
 fn queue_input(kind: u8, a: i32, b: i32) {
@@ -172,7 +228,6 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
     let closed_thread = Arc::clone(&closed);
     let rendered_thread = Arc::clone(&rendered);
     WINDOW_CLOSED.store(false, Ordering::Relaxed);
-    REMOTE_CURSOR_SCALE_BITS.store(0, Ordering::Relaxed);
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
     thread::spawn(move || {
@@ -377,12 +432,20 @@ fn run_display_loop(
     std::panic::set_hook(Box::new(|info| {
         dlog(&format!("PANIC in display thread: {info}"));
     }));
+    // Bảo đảm per-monitor DPI aware kể cả khi cửa sổ giao diện chưa từng được tạo.
+    // Nhờ vậy toạ độ/cỡ cửa sổ là ĐIỂM ẢNH VẬT LÝ, khớp với khung hình chụp được —
+    // điều kiện để con trỏ đúng cỡ. Gọi lại khi đã aware chỉ trả false.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     // Đợi frame đầu tiên để biết kích thước hình gửi tới.
     let first = match rx.recv() {
         Ok(f) => f,
         Err(_) => return,
     };
-    let (frame_w, frame_h) = (first.1.max(2), first.2.max(2));
+    let (mut frame_w, mut frame_h) = (first.1.max(2), first.2.max(2));
     let mut pending: Option<(Vec<u8>, u32, u32)> = Some(first);
 
     let hwnd = unsafe {
@@ -428,9 +491,12 @@ fn run_display_loop(
     };
     PREV_DISPLAY_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
     unsafe {
-        // Cửa sổ đã tạo đúng cỡ toàn màn hình; chỉ cần hiện và kích hoạt một lần.
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        // Hiện cửa sổ KHÔNG kích hoạt: trước đây `SW_SHOW` + `SetForegroundWindow`
+        // cướp tiêu điểm của cửa sổ đang dùng (giao diện TwinScreen, trình duyệt),
+        // làm cửa sổ đó nhảy ra sau rồi lại nhảy lên. Màn hình mở rộng phải im
+        // lặng như một màn hình thật; chỉ khi người dùng bấm vào đây mới nhận
+        // tiêu điểm (Windows tự làm).
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     dlog(&format!("window created frame={frame_w}x{frame_h}"));
 
@@ -452,16 +518,21 @@ fn run_display_loop(
             return;
         }
     };
+    // Vị trí con trỏ do luồng riêng lo, không xếp hàng sau việc vẽ hình.
+    *CURSOR_VIEW.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let cursor_thread = spawn_cursor_thread(
+        hwnd,
+        std::sync::Arc::clone(&cursor_state),
+        std::sync::Arc::clone(&closed),
+    );
 
     let mut quit = false;
     let input_sock: Option<std::net::UdpSocket> = std::net::UdpSocket::bind("0.0.0.0:0").ok();
     let mut last_sent_cursor: (i32, i32) = (i32::MIN, i32::MIN);
     let mut input_ready = false;
     let mut prev_buttons = [false; 3];
-    let mut last_set: Option<(i32, i32)> = None;
-    let mut prev_pt: (i32, i32) = (i32::MIN, i32::MIN);
-    let mut local_until: Option<Instant> = None;
-    let mut shown_shape: u32 = u32::MAX;
+    // (shape_id, tỉ lệ) của hình con trỏ đang dùng — đổi cái nào cũng phải dựng lại.
+    let mut shown_key: Option<(u32, u32)> = None;
     let mut ncur: u32 = 0;
     // HCURSOR của hình đang dùng, để khôi phục sau khi máy chính ẩn con trỏ.
     let mut shown_cursor: usize = 0;
@@ -491,7 +562,7 @@ fn run_display_loop(
         }
 
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         }
         let mut cursor_pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut cursor_pt) };
@@ -517,7 +588,7 @@ fn run_display_loop(
         if cw > 0 && ch > 0 && (cw != client_w || ch != client_h) {
             client_w = cw;
             client_h = ch;
-            shown_shape = u32::MAX;
+            shown_key = None;
             cursor_cache.clear();
             let recreated = {
                 drop(renderer);
@@ -535,18 +606,30 @@ fn run_display_loop(
             }
         }
 
-        // Đồng bộ con trỏ với máy chính (vị trí + hình + trạng thái ẩn/hiện).
+        // Vùng do luồng con trỏ điều khiển: cập nhật khi cửa sổ đổi vị trí/cỡ.
+        if client_w > 0 && client_h > 0 {
+            let view = (origin.x, origin.y, client_w, client_h);
+            if let Ok(mut g) = CURSOR_VIEW.lock()
+                && *g != Some(view)
+            {
+                *g = Some(view);
+            }
+        }
+
+        // Đồng bộ HÌNH con trỏ với máy chính. Vị trí do `spawn_cursor_thread` lo.
         let remote = cursor_state.lock().map(|g| *g).unwrap_or(None);
-        if let Some((cfx, cfy, cvis, sid)) = remote {
-            if sid != shown_shape && sid != 0 {
+        if let Some((_cfx, _cfy, cvis, sid)) = remote {
+            // Cỡ con trỏ = tỉ lệ ĐIỂM ẢNH giữa cửa sổ và khung hình, không liên
+            // quan tới DPI của máy nào. Cả hình con trỏ (chụp ở máy chính) lẫn
+            // khung hình đều là điểm ảnh vật lý, và tiến trình chạy per-monitor
+            // DPI aware nên cửa sổ cũng là điểm ảnh vật lý. Nhân hay chia thêm
+            // DPI (bản 0.2.38 có cả hai) đều làm con trỏ sai cỡ so với hình —
+            // đây là lỗi "kích thước chuột không đồng nhất" (D039).
+            let scale = client_w as f32 / frame_w.max(1) as f32;
+            let key = (sid, (scale * 100.0).round() as u32);
+            if sid != 0 && Some(key) != shown_key {
                 let shape = cursor_shapes.lock().ok().and_then(|m| m.get(&sid).cloned());
                 if let Some(shape) = shape {
-                    // Tỉ lệ hiển thị của khung hình + bù chênh lệch DPI giữa hai máy:
-                    // con trỏ ở máy phụ to đúng như con trỏ thật đang thấy ở máy chính.
-                    let dpi_scale = window_dpi_scale(hwnd).max(0.5);
-                    let scale = (client_w as f32 / frame_w.max(1) as f32)
-                        * (remote_cursor_scale() / dpi_scale);
-                    let key = (sid, (scale * 100.0).round() as u32);
                     if !cursor_cache.contains_key(&key)
                         && let Some(nc) = build_cursor(&shape, scale)
                     {
@@ -558,12 +641,12 @@ fn run_display_loop(
                     if let Some(nc) = cursor_cache.get(&key) {
                         CURRENT_CURSOR.store(nc.hcur.0 as usize, Ordering::Relaxed);
                         let _ = unsafe { SetCursor(nc.hcur) };
-                        shown_shape = sid;
+                        shown_key = Some(key);
                         shown_cursor = nc.hcur.0 as usize;
                         ncur += 1;
                         if ncur <= 4 || ncur.is_multiple_of(60) {
                             dlog(&format!(
-                                "cursor shape {sid} {}x{} @{}x{} scale={scale:.2}",
+                                "cursor shape {sid} {}x{} @{}x{} scale={scale:.2} client={client_w} frame={frame_w}",
                                 shape.w, shape.h, shape.hx, shape.hy
                             ));
                         }
@@ -574,7 +657,6 @@ fn run_display_loop(
                 // Máy chính đang ẩn con trỏ (gõ phím, xem video...): ẩn luôn ở đây.
                 CURRENT_CURSOR.store(0, Ordering::Relaxed);
                 let _ = unsafe { SetCursor(HCURSOR(std::ptr::null_mut())) };
-                last_set = None;
             } else {
                 // Bảo đảm Windows đang dùng đúng hình con trỏ, kể cả khi không có
                 // thông điệp WM_SETCURSOR nào (con trỏ đứng yên).
@@ -588,40 +670,11 @@ fn run_display_loop(
                 }
                 let cur = CURRENT_CURSOR.load(Ordering::Relaxed);
                 let _ = unsafe { SetCursor(HCURSOR(cur as *mut core::ffi::c_void)) };
-                // Vị trí con trỏ trên màn hình = góc cửa sổ + tỉ lệ trong khung hình.
-                let tx = origin.x + (cfx.clamp(0.0, 1.0) * client_w as f32) as i32;
-                let ty = origin.y + (cfy.clamp(0.0, 1.0) * client_h as f32) as i32;
-                let now = Instant::now();
-                // Chỉ coi là người dùng máy nhận tự rê khi con trỏ VỪA đổi vị trí so
-                // với lần đọc trước VÀ không nằm đúng chỗ ta vừa đặt. Khi đó tạm
-                // nhường quyền điều khiển, hết 300 ms không rê thì bám lại máy chính.
-                let moved_locally = last_set.is_some()
-                    && (cursor_pt.x, cursor_pt.y) != prev_pt
-                    && last_set != Some((cursor_pt.x, cursor_pt.y))
-                    && match last_set {
-                        Some((lx, ly)) => (cursor_pt.x - lx).abs() + (cursor_pt.y - ly).abs() > 2,
-                        None => false,
-                    };
-                prev_pt = (cursor_pt.x, cursor_pt.y);
-                if moved_locally {
-                    local_until = Some(now + Duration::from_millis(300));
-                }
-                let local_mode = local_until.is_some_and(|t| now < t) && input_ready;
-                if !local_mode {
-                    if last_set != Some((tx, ty)) {
-                        let _ = unsafe { SetCursorPos(tx, ty) };
-                        last_set = Some((tx, ty));
-                    }
-                } else {
-                    // Đang để người dùng máy nhận điều khiển: ghi lại vị trí hiện tại
-                    // làm mốc, để lần sau phát hiện đúng cú rê tiếp theo của họ.
-                    last_set = Some((cursor_pt.x, cursor_pt.y));
-                }
             }
         }
 
         // Gửi vị trí chuột về máy chính khi người dùng đang điều khiển từ máy nhận.
-        let local_mode = local_until.is_some_and(|t| Instant::now() < t);
+        let local_mode = local_control_active() && input_ready;
         if let Some(s) = &input_sock {
             if let Ok(mut q) = INPUT_QUEUE.lock() {
                 while let Some((kind, a, b)) = q.pop_front() {
@@ -654,7 +707,25 @@ fn run_display_loop(
         }
         // Nút chuột: đọc trạng thái vật lý vì cửa sổ toàn màn hình có thể chưa được
         // kích hoạt nên Windows không gửi WM_LBUTTONDOWN.
-        if input_ready && client_w > 0 && client_h > 0 {
+        //
+        // CHỈ khi con trỏ đang nằm trên cửa sổ hình. Trước đây trạng thái nút được
+        // đọc toàn cục nên mỗi cú bấm ở cửa sổ khác (giao diện TwinScreen, trình
+        // duyệt) vừa bị gửi sang máy chính vừa gọi `SetForegroundWindow(hwnd)`,
+        // kéo cửa sổ hình lên trên và làm cửa sổ đang dùng nhảy ra sau rồi lại
+        // nhảy lên — đúng lỗi "tự động nhảy màn hình".
+        let over_display = client_w > 0
+            && client_h > 0
+            && cursor_pt.x >= origin.x
+            && cursor_pt.y >= origin.y
+            && cursor_pt.x < origin.x + client_w as i32
+            && cursor_pt.y < origin.y + client_h as i32
+            && unsafe { WindowFromPoint(cursor_pt) } == hwnd;
+        if !over_display {
+            // Rời khỏi cửa sổ hình: quên trạng thái nút để lần vào lại không gửi
+            // một cú "nhả" giả.
+            prev_buttons = [false; 3];
+        }
+        if input_ready && over_display {
             let fx = ((cursor_pt.x - origin.x) as f32 / client_w as f32).clamp(0.0, 1.0);
             let fy = ((cursor_pt.y - origin.y) as f32 / client_h as f32).clamp(0.0, 1.0);
             let buttons = [
@@ -668,9 +739,10 @@ fn run_display_loop(
                     continue;
                 }
                 prev_buttons[i] = now;
-                if now {
-                    let _ = unsafe { SetForegroundWindow(hwnd) };
-                }
+                // KHÔNG gọi SetForegroundWindow: Windows đã tự kích hoạt cửa sổ
+                // khi người dùng bấm vào nó (đủ để nhận bàn phím). Gọi cưỡng bức
+                // mỗi cú bấm chính là thứ làm cửa sổ khác nhảy ra sau rồi lại
+                // nhảy lên — lỗi "tự động nhảy màn hình".
                 if let Some(s) = &input_sock {
                     let mut pkt = Vec::with_capacity(13);
                     pkt.extend_from_slice(b"TSIN");
@@ -695,11 +767,16 @@ fn run_display_loop(
             }
         }
         if let Some((nv12, w, h)) = pending.take()
-            && w == frame_w
-            && h == frame_h
             && client_w > 0
             && let Ok(bgra) = nv12_to_bgra(&nv12, w, h)
         {
+            // Máy chính đổi độ phân giải (hoặc đổi màn hình đang chia sẻ): nhận
+            // kích thước mới thay vì bỏ mọi khung như trước (hình đứng im mãi).
+            if w != frame_w || h != frame_h {
+                dlog(&format!("frame size {frame_w}x{frame_h} -> {w}x{h}"));
+                frame_w = w;
+                frame_h = h;
+            }
             // Chỉ cắt/giãn khi cần; không chép lại toàn khung (8 MB) thêm lần nữa.
             let bgra = if w == client_w && h == client_h {
                 bgra
@@ -728,6 +805,11 @@ fn run_display_loop(
         thread::sleep(Duration::from_millis(1));
     }
     let _ = unsafe { timeEndPeriod(1) };
+    closed.store(true, Ordering::Relaxed);
+    if let Ok(mut g) = CURSOR_VIEW.lock() {
+        *g = None;
+    }
+    let _ = cursor_thread.join();
     CURRENT_CURSOR.store(0, Ordering::Relaxed);
     cursor_cache.clear();
     let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };

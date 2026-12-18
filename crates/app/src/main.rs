@@ -703,6 +703,142 @@ fn parse_cursor_packet(buf: &[u8]) -> Option<(f32, f32, bool, u32, f32)> {
     Some((fx, fy, vis, shape, scale))
 }
 
+type ShapeFrags = std::collections::HashMap<u32, Vec<Option<Vec<u8>>>>;
+
+/// Đổi cổng trong chuỗi `ip:port` để lấy cổng đi kèm (`port+1` cho con trỏ).
+/// Chuỗi không có cổng hợp lệ thì giữ nguyên.
+fn with_shifted_port(target: &str, delta: i32) -> String {
+    match target.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => match port.parse::<u16>() {
+            Ok(p) => {
+                let np = if delta >= 0 {
+                    p.saturating_add(delta as u16)
+                } else {
+                    p.saturating_sub(delta.unsigned_abs() as u16)
+                };
+                format!("{host}:{np}")
+            }
+            Err(_) => target.to_string(),
+        },
+        _ => target.to_string(),
+    }
+}
+
+/// Xử lý một datagram con trỏ (`TSC2` = hình con trỏ chia mảnh, `TSC1` = vị
+/// trí/hình/ẩn hiện). Trả `true` nếu datagram thuộc về đường con trỏ.
+///
+/// Dùng chung cho luồng nhận hình và luồng nhận con trỏ riêng (cổng `port+1`):
+/// gói con trỏ đi đường riêng nên không phải xếp hàng sau hàng trăm gói hình,
+/// đây là thay đổi chính giúp con trỏ bám tay thay vì "trượt".
+fn consume_cursor_datagram(
+    data: &[u8],
+    cursor_state: &display::CursorState,
+    cursor_shapes: &display::CursorShapes,
+    shape_frags: &mut ShapeFrags,
+) -> bool {
+    let n = data.len();
+    if n >= 20 && &data[..4] == b"TSC2" {
+        // Hình con trỏ thật từ máy chính, chia mảnh:
+        // id(4) w(2) h(2) hx(2) hy(2) mảnh(2) tổng(2) + dữ liệu.
+        let id = u32::from_le_bytes(data[4..8].try_into().unwrap_or([0; 4]));
+        let w = u16::from_le_bytes(data[8..10].try_into().unwrap_or([0; 2])) as u32;
+        let h = u16::from_le_bytes(data[10..12].try_into().unwrap_or([0; 2])) as u32;
+        let hx = u16::from_le_bytes(data[12..14].try_into().unwrap_or([0; 2])) as i32;
+        let hy = u16::from_le_bytes(data[14..16].try_into().unwrap_or([0; 2])) as i32;
+        let idx = u16::from_le_bytes(data[16..18].try_into().unwrap_or([0; 2])) as usize;
+        let count = u16::from_le_bytes(data[18..20].try_into().unwrap_or([0; 2])) as usize;
+        let need = (w * h * 4) as usize;
+        let ok_meta = id != 0 && w > 0 && h > 0 && w <= 256 && h <= 256 && need <= 256 * 256 * 4;
+        if ok_meta && count > 0 && count <= 256 && idx < count {
+            let completed = {
+                let entry = shape_frags.entry(id).or_insert_with(|| vec![None; count]);
+                if entry.len() != count {
+                    *entry = vec![None; count];
+                }
+                entry[idx] = Some(data[20..n].to_vec());
+                if entry.iter().all(Option::is_some) {
+                    let mut out = Vec::with_capacity(need);
+                    for part in entry.iter().flatten() {
+                        out.extend_from_slice(part);
+                    }
+                    out.truncate(need);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(bgra) = completed {
+                if bgra.len() == need
+                    && let Ok(mut m) = cursor_shapes.lock()
+                {
+                    if m.len() >= 64 {
+                        m.clear();
+                    }
+                    m.insert(
+                        id,
+                        std::sync::Arc::new(display::CursorShape { w, h, hx, hy, bgra }),
+                    );
+                }
+                shape_frags.remove(&id);
+            }
+            if shape_frags.len() > 64 {
+                shape_frags.clear();
+            }
+        }
+        return true;
+    }
+    if let Some((fx, fy, vis, shape, _cursor_scale)) = parse_cursor_packet(data) {
+        // `cursor_scale` (DPI/96 của máy chính) vẫn nằm trong gói để tương thích
+        // giao thức, nhưng KHÔNG dùng để phóng con trỏ: hình con trỏ đã là điểm
+        // ảnh vật lý, nhân thêm DPI là làm nó sai cỡ (xem DECISIONS D039).
+        if let Ok(mut st) = cursor_state.lock() {
+            *st = Some((fx, fy, vis, shape));
+        }
+        return true;
+    }
+    false
+}
+
+/// Nhận gói con trỏ ở cổng riêng (`port+1`). Cổng này chỉ có vài gói nhỏ mỗi
+/// giây nên gần như không bao giờ bị dồn, khác với cổng hình.
+fn spawn_cursor_receiver(
+    sock: UdpSocket,
+    cursor_state: display::CursorState,
+    cursor_shapes: display::CursorShapes,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    display_closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _timer = TimerGuard::new();
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut buf = [0u8; 65_536];
+        let mut shape_frags: ShapeFrags = std::collections::HashMap::new();
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                || display_closed.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                break;
+            }
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) if n > 0 => {
+                    consume_cursor_datagram(
+                        &buf[..n],
+                        &cursor_state,
+                        &cursor_shapes,
+                        &mut shape_frags,
+                    );
+                }
+                Ok(_) => {}
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(ref e) if matches!(e.raw_os_error(), Some(10040) | Some(10054)) => {}
+                Err(_) => break,
+            }
+        }
+    })
+}
+
 pub(crate) fn run_net_recv_capture(
     port: u16,
     seconds: u64,
@@ -792,6 +928,28 @@ pub(crate) fn run_net_recv_on_socket(
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     DISPLAY_CONNECTED.store(false, Ordering::Relaxed);
     let display = display::spawn_display(cursor_state.clone(), cursor_shapes.clone());
+    // Cổng con trỏ RIÊNG (`port+1`): gói vị trí/hình con trỏ không còn xếp hàng
+    // sau hàng trăm gói hình. Không mở được thì vẫn dùng đường cũ trên cổng hình.
+    let cursor_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cursor_thread = match UdpSocket::bind(("0.0.0.0", port.wrapping_add(1))) {
+        Ok(cs) => {
+            set_recv_buffer(&cs);
+            Some(spawn_cursor_receiver(
+                cs,
+                cursor_state.clone(),
+                cursor_shapes.clone(),
+                std::sync::Arc::clone(&cursor_cancel),
+                std::sync::Arc::clone(&display.closed),
+            ))
+        }
+        Err(e) => {
+            log_decode(&format!(
+                "khong mo duoc cong con tro {}: {e}",
+                port.wrapping_add(1)
+            ));
+            None
+        }
+    };
     let mut addr_sent = false;
     let mut packets: u32 = 0;
     let mut reassembled: u32 = 0;
@@ -984,75 +1142,12 @@ pub(crate) fn run_net_recv_on_socket(
                         .addr_tx
                         .send(std::net::SocketAddr::new(addr.ip(), 9998));
                 }
-                if n >= 20 && &buf[..4] == b"TSC2" {
-                    // Hình con trỏ thật từ máy chính, chia mảnh:
-                    // id(4) w(2) h(2) hx(2) hy(2) mảnh(2) tổng(2) + dữ liệu.
-                    let id = u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
-                    let w = u16::from_le_bytes(buf[8..10].try_into().unwrap_or([0; 2])) as u32;
-                    let h = u16::from_le_bytes(buf[10..12].try_into().unwrap_or([0; 2])) as u32;
-                    let hx = u16::from_le_bytes(buf[12..14].try_into().unwrap_or([0; 2])) as i32;
-                    let hy = u16::from_le_bytes(buf[14..16].try_into().unwrap_or([0; 2])) as i32;
-                    let idx = u16::from_le_bytes(buf[16..18].try_into().unwrap_or([0; 2])) as usize;
-                    let count =
-                        u16::from_le_bytes(buf[18..20].try_into().unwrap_or([0; 2])) as usize;
-                    let need = (w * h * 4) as usize;
-                    let ok_meta =
-                        id != 0 && w > 0 && h > 0 && w <= 256 && h <= 256 && need <= 256 * 256 * 4;
-                    if ok_meta && count > 0 && count <= 256 && idx < count {
-                        let completed = {
-                            let entry = shape_frags.entry(id).or_insert_with(|| vec![None; count]);
-                            if entry.len() != count {
-                                *entry = vec![None; count];
-                            }
-                            entry[idx] = Some(buf[20..n].to_vec());
-                            if entry.iter().all(Option::is_some) {
-                                let mut data = Vec::with_capacity(need);
-                                for part in entry.iter().flatten() {
-                                    data.extend_from_slice(part);
-                                }
-                                data.truncate(need);
-                                Some(data)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(data) = completed {
-                            if data.len() == need
-                                && let Ok(mut m) = cursor_shapes.lock()
-                            {
-                                if m.len() >= 64 {
-                                    m.clear();
-                                }
-                                m.insert(
-                                    id,
-                                    std::sync::Arc::new(display::CursorShape {
-                                        w,
-                                        h,
-                                        hx,
-                                        hy,
-                                        bgra: data,
-                                    }),
-                                );
-                            }
-                            shape_frags.remove(&id);
-                        }
-                        if shape_frags.len() > 64 {
-                            shape_frags.clear();
-                        }
-                    }
-                    continue;
-                }
-                if let Some((fx, fy, vis, shape, cursor_scale)) = parse_cursor_packet(&buf[..n]) {
-                    // Hệ số phóng con trỏ của máy chính (DPI/96), gửi kèm từ v0.2.38.
-                    display::set_remote_cursor_scale(cursor_scale);
-                    if let Ok(mut st) = cursor_state.lock() {
-                        // Luôn bám đúng vị trí máy chính gửi sang. Trước đây khi
-                        // "local echo" bật thì vị trí này bị bỏ qua vĩnh viễn, nên
-                        // chỉ cần chạm nhẹ bàn di chuột của máy nhận là con trỏ
-                        // đứng yên một chỗ rồi nhảy loạn. Cửa sổ hiển thị tự quyết
-                        // định khi nào nhường quyền cho chuột của máy nhận.
-                        *st = Some((fx, fy, vis, shape));
-                    }
+                if consume_cursor_datagram(
+                    &buf[..n],
+                    &cursor_state,
+                    &cursor_shapes,
+                    &mut shape_frags,
+                ) {
                     continue;
                 }
                 let Ok(pkt) = parse_udp_packet(&buf[..n]) else {
@@ -1106,6 +1201,10 @@ pub(crate) fn run_net_recv_on_socket(
                 stop_decode.store(true, Ordering::Relaxed);
                 queue.1.notify_all();
                 let _ = decode_thread.join();
+                cursor_cancel.store(true, Ordering::Relaxed);
+                if let Some(t) = cursor_thread {
+                    let _ = t.join();
+                }
                 return Err(format!("recv UDP: {e}"));
             }
         }
@@ -1113,6 +1212,10 @@ pub(crate) fn run_net_recv_on_socket(
     stop_decode.store(true, Ordering::Relaxed);
     queue.1.notify_all();
     let _ = decode_thread.join();
+    cursor_cancel.store(true, Ordering::Relaxed);
+    if let Some(t) = cursor_thread {
+        let _ = t.join();
+    }
     drop(display.tx);
     Ok(format!(
         "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={}, displayed={}, kết thúc: {ended_reason}",
@@ -1541,14 +1644,23 @@ fn extract_cursor_image(
 fn spawn_cursor_sender(
     sock: UdpSocket,
     target: String,
+    cursor_target: String,
     origin_state: std::sync::Arc<std::sync::Mutex<(i32, i32, f32, f32)>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
         use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
         // Đồng hồ 1 ms: trước đây `sleep(4 ms)` thật sự ngủ ~15,6 ms nên con trỏ
-        // bên máy phụ trễ thấy rõ khi rê nhanh. Giờ mẫu vị trí ~4 ms thật.
+        // bên máy phụ trễ thấy rõ khi rê nhanh. Giờ lấy mẫu mỗi 1 ms.
         let _timer = TimerGuard::new();
+        // Gói con trỏ đi CỔNG RIÊNG (`port+1`) để không xếp hàng sau hàng trăm
+        // gói hình trong đệm UDP; vẫn gửi kèm cổng hình để bản cũ/máy chặn cổng
+        // mới vẫn có con trỏ (chỉ chậm hơn).
+        let targets: Vec<&str> = if cursor_target == target {
+            vec![target.as_str()]
+        } else {
+            vec![cursor_target.as_str(), target.as_str()]
+        };
         // Hệ số phóng con trỏ của máy chính (DPI/96): gửi kèm để máy phụ vẽ con
         // trỏ to đúng như đang thấy ở máy chính, kể cả khi hai máy khác tỉ lệ DPI.
         let cursor_scale = {
@@ -1564,7 +1676,7 @@ fn spawn_cursor_sender(
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(1));
             let mut pt = windows::Win32::Foundation::POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
                 continue;
@@ -1612,7 +1724,9 @@ fn spawn_cursor_sender(
                     sp.extend_from_slice(&(idx as u16).to_le_bytes());
                     sp.extend_from_slice(&(count as u16).to_le_bytes());
                     sp.extend_from_slice(part);
-                    let _ = sock.send_to(&sp, &target);
+                    for t in &targets {
+                        let _ = sock.send_to(&sp, t);
+                    }
                 }
                 shape_sent_at = std::time::Instant::now();
             }
@@ -1637,7 +1751,9 @@ fn spawn_cursor_sender(
                 cp.push(if vis { 1 } else { 0 });
                 cp.extend_from_slice(&shape_id.to_le_bytes());
                 cp.extend_from_slice(&cursor_scale.to_le_bytes());
-                let _ = sock.send_to(&cp, &target);
+                for t in &targets {
+                    let _ = sock.send_to(&cp, t);
+                }
                 last = Some(cur);
             }
         }
@@ -1842,6 +1958,7 @@ pub(crate) fn run_net_send_capture(
         spawn_cursor_sender(
             cursor_sock,
             target.clone(),
+            with_shifted_port(&target, 1),
             std::sync::Arc::clone(&origin_state),
             std::sync::Arc::clone(cancel),
         );
@@ -2338,16 +2455,83 @@ mod link_tests {
         assert!(parse_cursor_packet(b"TSC1\x00\x00").is_none());
     }
 
-    /// Con trỏ phải được phóng theo đúng tỉ lệ DPI của máy chính; giá trị vô lý
-    /// (0, âm, quá lớn) bị bỏ qua để không làm con trỏ biến mất.
+    /// Cổng con trỏ là cổng hình + 1; chuỗi không có cổng hợp lệ thì giữ nguyên.
     #[test]
-    fn remote_scale_ignores_invalid_values() {
-        display::set_remote_cursor_scale(1.5);
-        display::set_remote_cursor_scale(0.0);
-        display::set_remote_cursor_scale(-2.0);
-        display::set_remote_cursor_scale(99.0);
-        // Chỉ cần không panic và vẫn giữ giá trị hợp lệ gần nhất.
-        display::set_remote_cursor_scale(1.0);
+    fn cursor_port_is_one_above_video_port() {
+        assert_eq!(
+            with_shifted_port("192.168.1.5:9999", 1),
+            "192.168.1.5:10000"
+        );
+        assert_eq!(with_shifted_port("10.0.0.2:10000", 1), "10.0.0.2:10001");
+        assert_eq!(with_shifted_port("192.168.1.5", 1), "192.168.1.5");
+        assert_eq!(with_shifted_port("192.168.1.5:abc", 1), "192.168.1.5:abc");
+        // Không tràn cổng thành 0.
+        assert_eq!(
+            with_shifted_port("192.168.1.5:65535", 1),
+            "192.168.1.5:65535"
+        );
+    }
+
+    /// Datagram con trỏ đi qua đường riêng vẫn cập nhật đúng trạng thái, và gói
+    /// không phải con trỏ thì trả `false` để nhường cho bộ ráp mảnh hình.
+    #[test]
+    fn cursor_datagram_updates_state_only_for_cursor_packets() {
+        let state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let shapes: display::CursorShapes =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut frags = ShapeFrags::new();
+        let p = cursor_packet(0.125, 0.25, true, 9, Some(1.5));
+        assert!(consume_cursor_datagram(&p, &state, &shapes, &mut frags));
+        let got = state
+            .lock()
+            .expect("khoá trạng thái con trỏ")
+            .expect("đã có trạng thái con trỏ");
+        assert!((got.0 - 0.125).abs() < 1e-5);
+        assert!((got.1 - 0.25).abs() < 1e-5);
+        assert!(got.2);
+        assert_eq!(got.3, 9);
+        assert!(!consume_cursor_datagram(
+            b"TSAK", &state, &shapes, &mut frags
+        ));
+    }
+
+    /// Cổng con trỏ riêng phải nhận gói TSC1 thật và cập nhật trạng thái; đây là
+    /// đường chính giữ con trỏ mượt (không xếp hàng sau gói hình).
+    #[test]
+    fn dedicated_cursor_port_delivers_to_state() {
+        let recv = UdpSocket::bind(("127.0.0.1", 0)).expect("bind cổng con trỏ");
+        let port = recv.local_addr().expect("địa chỉ cổng con trỏ").port();
+        let state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let shapes: display::CursorShapes =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = spawn_cursor_receiver(
+            recv,
+            std::sync::Arc::clone(&state),
+            shapes,
+            std::sync::Arc::clone(&cancel),
+            closed,
+        );
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("bind cổng gửi thử");
+        let pkt = cursor_packet(0.5, 0.25, true, 42, Some(1.0));
+        sender
+            .send_to(&pkt, ("127.0.0.1", port))
+            .expect("gửi TSC1 thử");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline
+            && state.lock().map(|g| g.is_none()).unwrap_or(true)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = state
+            .lock()
+            .expect("khoá trạng thái")
+            .expect("cổng con trỏ phải nhận được TSC1");
+        assert_eq!(got.3, 42);
+        assert!(got.2);
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = thread.join();
     }
 
     /// Mở/đóng phiên nghe hai lần liên tiếp: lần sau phải bind được cổng và thoát
