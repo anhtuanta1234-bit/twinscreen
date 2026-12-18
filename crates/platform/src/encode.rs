@@ -701,7 +701,9 @@ impl HwEncodeWorker {
                 };
                 let mut pending: Option<(FrameMeta, Vec<u8>)> = None;
                 while !stop_thread.load(Ordering::Relaxed) {
-                    if let Err(e) = enc.poll(2) {
+                    // Chờ 1 ms thay vì 2 ms: bộ nén phần cứng thường xong trong 2–4 ms,
+                    // nên giảm nhịp chờ là giảm thẳng độ trễ đầu ra của từng khung.
+                    if let Err(e) = enc.poll(1) {
                         let _ = e;
                         std::thread::sleep(std::time::Duration::from_millis(5));
                         continue;

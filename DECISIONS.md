@@ -824,3 +824,103 @@ hình). Bỏ hẳn `REMOTE_CURSOR_SCALE_BITS`, `set_remote_cursor_scale`, `remot
 
 **Kiểm chứng:** gate xanh; test `build_cursor_from_shape` (dựng `HCURSOR` ở tỉ lệ 1 và 2) chạy trong
 gate. So cỡ con trỏ bằng mắt ở 100%/125%/150% trên hai máy: **[CẦN NGƯỜI TEST]**.
+
+## D042 — Phiên không tự hết giờ và không tự dừng vì im lặng
+
+**Yêu cầu:** "cứ 1 khoảng thời gian không thao tác gì trên màn hình máy phụ là tự thoát app, không
+được tự thoát trừ khi người dùng bấm Esc hoặc Dừng kết nối ở máy chính".
+
+**Nguyên nhân (đọc mã, đo bằng test):** `/api/listen` và `/api/send` đều mặc định `seconds=600`, và
+`/api/listen` còn truyền `idle_seconds=12` vào `run_net_recv_on_socket`. Nghĩa là phiên thật trong
+giao diện **tự dừng sau 10 phút** ("hết thời gian nghe") và **tự dừng sau 12 giây không thấy gói**
+("không thấy gói nào lâu, tự dừng nghe"). Khi luồng nhận dừng, kênh hình đóng và cửa sổ màn hình phụ
+biến mất — đúng hiện tượng người dùng mô tả.
+
+**Quyết định:**
+1. `second == 0` nghĩa là KHÔNG giới hạn. Giao diện luôn gọi với `seconds=0`; tham số `seconds` chỉ
+   còn dùng cho chế độ dòng lệnh/kiểm thử.
+2. `idle_seconds == 0` nghĩa là không bao giờ tự dừng vì im lặng. Giao diện truyền 0.
+3. Tách hai quy tắc thành `session_deadline()` và `idle_expired()` để test được mà không cần socket.
+4. Phiên chỉ kết thúc khi: người dùng bấm Esc ở cửa sổ hình, bấm Dừng kết nối ở máy chính, hoặc đóng
+   ứng dụng.
+5. `max_frames` của phiên gửi đổi từ 3 600 000 (16,6 giờ) sang `u32::MAX` để không có hạn ẩn.
+
+**Kiểm chứng:** test `gui_session_has_no_timeout_and_no_idle_stop` (0 = không hạn, 0 = không idle;
+30 giây vẫn cắt khi cấu hình 30) chạy trong gate. Test `recv_session_can_restart_and_ends_by_idle`
+vẫn dùng `idle_seconds=1` nên vẫn kiểm tra được đường cắt chủ động. Chạy 10+ phút trên hai máy:
+**[CẦN NGƯỜI TEST]**.
+
+## D043 — Kích thước con trỏ riêng của màn hình phụ (1,0–3,0×)
+
+**Yêu cầu:** "con trỏ chuột màn hình phụ vẫn còn bé, muốn có chỗ tăng kích thước, bấm + thì to lên
+dần, chỉ ảnh hưởng con trỏ màn hình phụ, con trỏ máy chính giữ nguyên".
+
+**Quyết định:**
+1. Thêm hệ số phóng riêng `CURSOR_ZOOM_PCT` trong `display.rs`, mặc định **1,50×**, kẹp trong
+   **1,00–3,00**, bước chỉnh 0,25.
+2. Cỡ con trỏ cuối cùng = `(client_w / frame_w) * zoom`. Phần `client_w / frame_w` là tỉ lệ điểm ảnh
+   (D041); `zoom` là thiết lập người dùng nên không đụng gì tới máy chính: máy chính chỉ gửi hình
+   con trỏ gốc, máy phụ tự dựng `HCURSOR` ở cỡ mình muốn.
+3. Khoá cache `HCURSOR` là `(shape_id, tỉ lệ)` nên đổi `zoom` là con trỏ được dựng lại ngay, không
+   phải chờ đổi hình con trỏ.
+4. API nội bộ `/api/cursor-zoom?value=1.75` (GET trả hệ số hiện tại) để nút − / + trong Cài đặt áp
+   dụng tức thì, kể cả khi cửa sổ hình đang mở. Thiết lập được lưu trong `localStorage` của máy nhận.
+5. `set_cursor_zoom` bỏ qua giá trị không hữu hạn và kẹp biên, nên không thể làm hỏng cỡ con trỏ.
+
+**Kiểm chứng:** test `cursor_zoom_is_clamped_and_default_is_larger` (mặc định ≥ 1,0; 0,1 → 1,0;
+9,0 → 3,0; 1,75 giữ nguyên; NaN bị bỏ qua). So cỡ con trỏ bằng mắt ở các mức 1,0/1,5/2,0/3,0:
+**[CẦN NGƯỜI TEST]**.
+
+## D044 — Danh sách IP ưa thích có mũi tên xổ xuống
+
+**Yêu cầu:** "ở ô nhập địa chỉ máy còn lại sẽ có mũi tên nhỏ xổ xuống là những IP yêu thích để tiện
+dùng cho lần sau".
+
+**Nguyên nhân:** giao diện đã có nút ngôi sao nhưng `toggleStar` chỉ đổi màu biểu tượng, **không lưu
+gì** và không có danh sách để chọn lại.
+
+**Quyết định:**
+1. Lưu tối đa 12 IP trong `localStorage` (`ts-favs`), gần nhất lên đầu, chỉ lưu phần host (bỏ cổng).
+2. Nút ngôi sao thêm/bỏ IP đang nhập; trạng thái sao vàng phản ánh đúng IP trong ô.
+3. Nút mũi tên mở danh sách ngay dưới ô nhập; bấm một dòng là điền vào ô, mỗi dòng có nút ✕ để xoá.
+4. Bấm ra ngoài hoặc chọn xong thì danh sách tự đóng.
+5. Không thêm thư viện ngoài: chỉ dùng DOM và `localStorage`.
+
+**Kiểm chứng:** kiểm tra bằng mắt + console trình duyệt trên giao diện thật của app; hành vi lưu qua
+lần mở app sau: **[CẦN NGƯỜI TEST]** (máy phát triển kiểm tra được trong một phiên).
+
+## D045 — Giảm độ trễ hiển thị và giữ 60 fps khi kéo cửa sổ
+
+**Yêu cầu:** "tốc độ mở trình duyệt, ứng dụng nhanh, không trễ, không giật lag, kéo qua kéo lại mượt
+hơn, độ trễ xuống thấp nhất".
+
+**Nguyên nhân (từng chỗ, không phải phỏng đoán):**
+1. `IDXGISwapChain1` chưa đặt `SetMaximumFrameLatency`, nên DXGI có thể giữ tới 3 khung chờ — thêm
+   tới ~2 khung (33 ms ở 60 fps) trước khi hình ra màn hình.
+2. `Present(0, 0)` không kèm `DXGI_PRESENT_ALLOW_TEARING` dù swap chain đã bật cờ tearing.
+3. `HwEncodeWorker` chờ `poll(2)` mỗi vòng: mỗi khung có thể cộng thêm tới 2 ms vô ích.
+4. Hàng đợi giải mã 8 khung ≈ 133 ms đệm: khi máy phụ đuối thì độ trễ phình ra.
+5. Khi máy chính không theo kịp, nhịp gửi bị hạ thẳng xuống 30 fps (giảm 25% mỗi lần), nên kéo cửa
+   sổ trông giật.
+6. Bitrate 12/16/25 Mbps ở 1080p60 làm bộ nén bỏ chi tiết khi cả màn hình đổi liên tục (mở trình
+   duyệt, kéo cửa sổ), nhìn như hình "đuổi" theo chuột.
+7. Luồng con trỏ chỉ áp vị trí sau mỗi chu kỳ ngủ 1 ms, không được đánh thức khi gói mới tới.
+
+**Quyết định:**
+1. Gọi `IDXGIDevice1::SetMaximumFrameLatency(1)` khi tạo bộ hiển thị.
+2. `Present(0, DXGI_PRESENT_ALLOW_TEARING)`; nếu driver từ chối thì Present lại không cờ. Giữ cờ
+   tearing khi `ResizeBuffers`.
+3. `HwEncodeWorker` chờ `poll(1)`.
+4. Hàng đợi giải mã 8 → 4 khung (≈ 66 ms).
+5. Ngưỡng hạ nhịp: chỉ hạ khi dưới 85% nhịp mục tiêu, mỗi lần hạ 15%, **không xuống dưới 45 fps**;
+   hồi lên từng 5 fps.
+6. Bitrate 16/24/36 Mbps cho mượt/cân bằng/nét (vẫn dưới 40 Mbps).
+7. Kênh đánh thức `CURSOR_WAKE_TX`: gói `TSC1` vừa tới là `nudge_cursor()` đánh thức luồng con trỏ
+   ngay (`recv_timeout`), nên độ trễ áp vị trí không còn phụ thuộc chu kỳ 1 ms.
+8. Giữ nguyên độ phân giải/giao thức UDP 1200 byte: tăng kích thước gói có nguy cơ bị phân mảnh IP
+   trên WiFi và mất gói, đổi lấy lợi ích không chắc chắn.
+
+**Kiểm chứng:** gate xanh (fmt, clippy `-D warnings`, toàn bộ test, release, `check-exe`); loopback
+mã hoá → chia mảnh → ráp mảnh → giải mã trên máy phát triển ghi trong báo cáo bản 0.2.40. Độ trễ
+glass-to-glass thật và cảm giác "kéo mượt như máy chính" chỉ đo được trên hai laptop WiFi:
+**[CẦN NGƯỜI TEST]**.

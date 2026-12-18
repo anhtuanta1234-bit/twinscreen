@@ -794,6 +794,9 @@ fn consume_cursor_datagram(
         if let Ok(mut st) = cursor_state.lock() {
             *st = Some((fx, fy, vis, shape));
         }
+        // Đánh thức luồng con trỏ NGAY, không chờ hết chu kỳ ngủ 1 ms: khi kéo
+        // chuột qua lại, mỗi gói tới đều được áp ngay nên không cộng thêm trễ.
+        display::nudge_cursor();
         return true;
     }
     false
@@ -865,6 +868,17 @@ fn push_decoded_frame(
     {
         displayed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Hạn kết thúc phiên: `seconds == 0` nghĩa là KHÔNG giới hạn thời gian. Phiên
+/// trong giao diện dùng 0 để chỉ dừng khi người dùng bấm Esc hoặc Dừng kết nối.
+fn session_deadline(seconds: u64) -> Option<std::time::Instant> {
+    (seconds > 0).then(|| std::time::Instant::now() + Duration::from_secs(seconds))
+}
+
+/// Chỉ tự dừng vì im lặng khi người gọi đặt `idle_seconds > 0`.
+fn idle_expired(idle_seconds: u64, since_last_packet: Duration) -> bool {
+    idle_seconds > 0 && since_last_packet > Duration::from_secs(idle_seconds)
 }
 
 /// Giữ độ phân giải đồng hồ hệ thống ở 1 ms trong lúc chạy (mặc định ~15,6 ms),
@@ -1088,14 +1102,17 @@ pub(crate) fn run_net_recv_on_socket(
     // Ghép các mảnh TSC2 theo shape_id (mỗi mảnh ≤ 1000 byte để vừa MTU).
     let mut shape_frags: std::collections::HashMap<u32, Vec<Option<Vec<u8>>>> =
         std::collections::HashMap::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    // `seconds == 0` = KHÔNG giới hạn thời gian (phiên thật trong giao diện). Trước
+    // đây mặc định 600 giây nên cứ khoảng 10 phút là phiên tự dừng, đúng lỗi
+    // "để một lúc không thao tác là cửa sổ hình tự thoát".
+    let deadline = session_deadline(seconds);
     let mut last_packet = std::time::Instant::now();
     let mut ended_reason = "hết thời gian nghe";
     let mut reasm = Reassembler::new(60);
     let mut peer: Option<std::net::SocketAddr> = None;
     let mut ack_count: u32 = 0;
     let mut last_ack = std::time::Instant::now() - Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
+    while deadline.is_none_or(|d| std::time::Instant::now() < d) {
         if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
             break;
@@ -1104,7 +1121,9 @@ pub(crate) fn run_net_recv_on_socket(
             ended_reason = "đã dừng nghe theo yêu cầu";
             break;
         }
-        if last_packet.elapsed() > Duration::from_secs(idle_seconds) {
+        // `idle_seconds == 0` = không bao giờ tự dừng vì im lặng. Chỉ được dừng khi
+        // người dùng bấm Esc ở cửa sổ hình hoặc bấm Dừng kết nối ở máy chính.
+        if idle_expired(idle_seconds, last_packet.elapsed()) {
             ended_reason = "không thấy gói nào lâu, tự dừng nghe";
             break;
         }
@@ -1170,10 +1189,11 @@ pub(crate) fn run_net_recv_on_socket(
                     reassembled += 1;
                     let mut overflowed = false;
                     if let Ok(mut q) = queue.0.lock() {
-                        // 8 khung ≈ 133 ms đệm: đủ để chịu một nhịp giải mã chậm,
-                        // chưa đủ để độ trễ phình ra. Đầy thì bỏ cả hàng đợi (bỏ
-                        // giữa chừng cũng hỏng chuỗi tham chiếu như nhau) và xin IDR.
-                        if q.len() >= 8 {
+                        // 4 khung ≈ 66 ms đệm: đủ để chịu một nhịp giải mã chậm, và
+                        // ngắn hơn trước (8 khung ≈ 133 ms) nên khi máy phụ đuối thì
+                        // độ trễ không phình ra. Đầy thì bỏ cả hàng đợi (bỏ giữa
+                        // chừng cũng hỏng chuỗi tham chiếu như nhau) và xin IDR.
+                        if q.len() >= 4 {
                             q.clear();
                             overflowed = true;
                         }
@@ -2144,13 +2164,15 @@ pub(crate) fn run_net_send_capture(
             let sent_in_window = sent_frames.saturating_sub(win_sent_base);
             if win_captured >= 20 {
                 let actual = sent_in_window as f32 / win_start.elapsed().as_secs_f32();
-                if target_fps > 30 && actual < target_fps as f32 * 0.85 {
-                    target_fps = ((target_fps as f32 * 0.75) as u32).max(30);
+                if target_fps > 45 && actual < target_fps as f32 * 0.85 {
+                    // Hạ nhẹ (15%) và không xuống dưới 45 fps: kéo cửa sổ qua lại
+                    // phải còn mượt, không được rơi xuống 30 fps như trước.
+                    target_fps = ((target_fps as f32 * 0.85) as u32).max(45);
                     write_encoder_note(&format!(
                         "may chinh qua tai: gui {actual:.1} fps, ha nhip {target_fps}"
                     ));
                 } else if target_fps < fps && actual > target_fps as f32 * 0.98 {
-                    target_fps = (target_fps + 10).min(fps);
+                    target_fps = (target_fps + 5).min(fps);
                 }
             }
             win_start = std::time::Instant::now();
@@ -2550,5 +2572,16 @@ mod link_tests {
                 "vòng {round} thoát quá chậm"
             );
         }
+    }
+
+    /// Phiên trong giao diện phải KHÔNG có hạn giờ và KHÔNG tự dừng vì im lặng:
+    /// người dùng chỉ được dừng bằng Esc hoặc nút Dừng kết nối (D042).
+    #[test]
+    fn gui_session_has_no_timeout_and_no_idle_stop() {
+        assert!(session_deadline(0).is_none(), "0 phải là không giới hạn");
+        assert!(session_deadline(600).is_some(), "có hạn thì vẫn có hạn");
+        assert!(!idle_expired(0, Duration::from_secs(86_400)));
+        assert!(!idle_expired(30, Duration::from_secs(29)));
+        assert!(idle_expired(30, Duration::from_secs(31)));
     }
 }

@@ -10,10 +10,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD, IDXGIFactory2,
+    CreateDXGIFactory1, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD, IDXGIDevice1, IDXGIFactory2,
     IDXGISwapChain1,
 };
+use windows::core::Interface;
 
 use crate::traits::{BackendError, BackendResult, FramePayload, RenderBackend, VideoFrame};
 
@@ -77,6 +78,14 @@ impl D3D11Renderer {
             device.ok_or_else(|| BackendError::Message("TS-REN-001 missing device".into()))?;
         let context =
             context.ok_or_else(|| BackendError::Message("TS-REN-001 missing context".into()))?;
+        // Hàng đợi trình chiếu = 1 khung. Mặc định DXGI giữ tới 3 khung chờ, nghĩa
+        // là hình có thể trễ thêm 2 khung (~33 ms ở 60 fps) so với lúc vẽ xong.
+        // Đặt 1 để khung vừa vẽ là khung sắp hiện.
+        if let Ok(dxgi_dev) = device.cast::<IDXGIDevice1>() {
+            unsafe {
+                let _ = dxgi_dev.SetMaximumFrameLatency(1);
+            }
+        }
 
         let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }
             .map_err(|e| BackendError::Message(format!("TS-REN-002 DXGI factory: {e}")))?;
@@ -191,10 +200,15 @@ impl D3D11Renderer {
             .map_err(|e| BackendError::Message(format!("TS-REN-010 GetBuffer: {e}")))?;
         // CopyResource chạy trên GPU, rẻ hơn nhiều so với tải CPU toàn khung.
         unsafe { self.context.CopyResource(&backbuffer, &self.frame_tex) };
-        // Present(0): không chờ vsync (đã bật ALLOW_TEARING) để chuột/hình phản hồi tức thì.
-        unsafe { self.swapchain.Present(0, Default::default()) }
-            .ok()
-            .map_err(|e| BackendError::Message(format!("TS-REN-012 Present: {e}")))?;
+        // Present(0) + cờ tearing: hiện ngay, không chờ đồng bộ dọc và không phải
+        // xếp hàng ở DWM, nên hình tới màn hình sớm hơn ~1 khung. Swap chain đã
+        // được tạo với `ALLOW_TEARING` ở trên. Nếu driver từ chối cờ này (một số
+        // driver màn hình ảo) thì Present lại không cờ để không mất hình.
+        if let Err(e) = unsafe { self.swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.ok() {
+            unsafe { self.swapchain.Present(0, Default::default()) }
+                .ok()
+                .map_err(|e2| BackendError::Message(format!("TS-REN-012 Present: {e} / {e2}")))?;
+        }
         Ok(())
     }
 }
@@ -211,7 +225,7 @@ impl D3D11Renderer {
                 width,
                 height,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG(0),
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
             )
         }
         .map_err(|e| BackendError::Message(format!("TS-REN-013 ResizeBuffers: {e}")))?;

@@ -781,14 +781,20 @@ fn serve_http_loop(listener: TcpListener) {
                         let pin = query_param(&raw_path, "pin")
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
+                        // 0 = không giới hạn: phiên chỉ dừng khi người dùng bấm Dừng
+                        // kết nối. Trước đây mặc định 600 giây nên tự ngắt sau 10 phút.
                         let secs: u64 = query_param(&raw_path, "seconds")
                             .and_then(|s| s.parse().ok())
-                            .unwrap_or(600);
+                            .unwrap_or(0);
                         let (max_edge, bitrate, fps) =
                             match query_param(&raw_path, "quality").as_deref() {
-                                Some("smooth") => (1920u32, 12_000_000u32, 60u32),
-                                Some("sharp") => (1920u32, 25_000_000u32, 60u32),
-                                _ => (1920u32, 16_000_000u32, 60u32),
+                                // Bitrate cao hơn trước (12/16/25 → 16/24/36 Mbps): kéo
+                                // cửa sổ, mở trình duyệt là cả màn hình đổi liên tục, bitrate
+                                // thấp làm bộ nén phải bỏ bớt chi tiết và hình bị "nhòe theo"
+                                // nên nhìn như giật. Vẫn dưới 40 Mbps nên WiFi 5/6 thoải mái.
+                                Some("smooth") => (1920u32, 16_000_000u32, 60u32),
+                                Some("sharp") => (1920u32, 36_000_000u32, 60u32),
+                                _ => (1920u32, 24_000_000u32, 60u32),
                             };
                         // Phiên cũ phải thoát HẲN trước khi mở phiên mới, nếu không
                         // hai luồng cùng chụp/ghi trạng thái và cổng sẽ chồng nhau.
@@ -818,7 +824,7 @@ fn serve_http_loop(listener: TcpListener) {
                                     &target_move,
                                     &pin,
                                     secs,
-                                    3_600_000,
+                                    u32::MAX,
                                     &cancel,
                                     max_edge,
                                     bitrate,
@@ -868,9 +874,11 @@ fn serve_http_loop(listener: TcpListener) {
                 let pin = query_param(&raw_path, "pin")
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
+                // 0 = không giới hạn thời gian nghe: cửa sổ hình chỉ đóng khi người
+                // dùng bấm Esc hoặc bấm Dừng kết nối ở máy chính.
                 let secs: u64 = query_param(&raw_path, "seconds")
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(600);
+                    .unwrap_or(0);
                 // Bộ giải mã độ trễ thấp (OpenH264) là mặc định; chọn "windows"
                 // để quay lại bộ giải mã Media Foundation của Windows.
                 let low_latency = query_param(&raw_path, "decoder").as_deref() != Some("windows");
@@ -906,7 +914,7 @@ fn serve_http_loop(listener: TcpListener) {
                                     port,
                                     secs,
                                     &pin,
-                                    12,
+                                    0,
                                     &cancel,
                                     low_latency,
                                 ) {
@@ -936,6 +944,17 @@ fn serve_http_loop(listener: TcpListener) {
                 };
                 let state = state_of(&text, connected);
                 let body = json_status(state, &text);
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            // Kích thước con trỏ RIÊNG của màn hình phụ (máy nhận), 1.0–3.0.
+            // Không đụng tới con trỏ thật của máy chính.
+            "/api/cursor-zoom" => {
+                if let Some(v) =
+                    query_param(&raw_path, "value").and_then(|s| s.trim().parse::<f32>().ok())
+                {
+                    crate::display::set_cursor_zoom(v);
+                }
+                let body = json_ok(&format!("{:.2}", crate::display::cursor_zoom()));
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             _ => (

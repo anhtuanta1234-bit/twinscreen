@@ -86,6 +86,35 @@ fn set_local_control_for(d: Duration) {
     }
 }
 
+/// Kích thước con trỏ ở màn hình phụ, tính bằng phần trăm (150 = 1,5 lần).
+/// Đây là thiết lập RIÊNG của máy nhận: con trỏ thật của máy chính không đổi.
+/// Người dùng chỉnh bằng nút − / + ở mục Cài đặt của app.
+static CURSOR_ZOOM_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(150);
+
+pub fn set_cursor_zoom(zoom: f32) {
+    if zoom.is_finite() {
+        let pct = ((zoom.clamp(1.0, 3.0) * 100.0).round() as u32).clamp(100, 300);
+        CURSOR_ZOOM_PCT.store(pct, Ordering::Relaxed);
+    }
+}
+
+pub fn cursor_zoom() -> f32 {
+    CURSOR_ZOOM_PCT.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+/// Kênh đánh thức luồng con trỏ ngay khi có gói vị trí mới. Nhờ nó, độ trễ áp vị
+/// trí không còn phụ thuộc chu kỳ ngủ 1 ms — kéo chuột qua lại là con trỏ chạy
+/// theo gần như tức thì.
+static CURSOR_WAKE_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+pub fn nudge_cursor() {
+    let tx = CURSOR_WAKE_TX.lock().ok().and_then(|g| g.as_ref().cloned());
+    if let Some(tx) = tx {
+        let _ = tx.send(());
+    }
+}
+
 /// Điều khiển VỊ TRÍ con trỏ ở luồng riêng, chu kỳ ~1 ms, không phụ thuộc việc
 /// vẽ hình. Trước đây vị trí chỉ được cập nhật sau mỗi vòng vẽ (đổi NV12 sang
 /// BGRA + Present) nên con trỏ "trượt" so với máy chính.
@@ -103,31 +132,37 @@ fn spawn_cursor_thread(
     thread::spawn(move || {
         let hwnd = HWND(raw as *mut core::ffi::c_void);
         let _ = unsafe { timeBeginPeriod(1) };
+        // Ngủ có tín hiệu: có gói vị trí mới thì thức ngay, hết 1 ms vẫn tự dậy
+        // để còn bám con trỏ khi máy chính không gửi gì thêm.
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+        if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
+            *g = Some(wake_tx);
+        }
         let mut last_applied: Option<(i32, i32)> = None;
         while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
             let Some((ox, oy, cw, ch)) = CURSOR_VIEW.lock().ok().and_then(|g| *g) else {
-                thread::sleep(Duration::from_millis(2));
+                wait_cursor(&wake_rx, 2);
                 continue;
             };
             let Some((fx, fy, vis, _sid)) = cursor_state.lock().ok().and_then(|g| *g) else {
-                thread::sleep(Duration::from_millis(1));
+                wait_cursor(&wake_rx, 1);
                 continue;
             };
             if !vis {
                 // Máy chính đang ẩn con trỏ: để nguyên, không kéo chuột đi đâu.
                 last_applied = None;
-                thread::sleep(Duration::from_millis(1));
+                wait_cursor(&wake_rx, 1);
                 continue;
             }
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
-                thread::sleep(Duration::from_millis(1));
+                wait_cursor(&wake_rx, 1);
                 continue;
             }
             if unsafe { WindowFromPoint(pt) } != hwnd {
                 // Con trỏ đang ở cửa sổ khác: trả quyền cho người dùng máy nhận.
                 last_applied = None;
-                thread::sleep(Duration::from_millis(1));
+                wait_cursor(&wake_rx, 1);
                 continue;
             }
             let tx = ox + (fx.clamp(0.0, 1.0) * cw as f32) as i32;
@@ -144,10 +179,20 @@ fn spawn_cursor_thread(
                 let _ = unsafe { SetCursorPos(tx, ty) };
                 last_applied = Some((tx, ty));
             }
-            thread::sleep(Duration::from_millis(1));
+            wait_cursor(&wake_rx, 1);
+        }
+        if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
+            *g = None;
         }
         let _ = unsafe { timeEndPeriod(1) };
     })
+}
+
+/// Chờ tối đa `ms` mili giây nhưng thức ngay khi luồng nhận gói con trỏ báo có
+/// vị trí mới; sau khi thức thì xả hết tín hiệu để lần sau không bị "nợ".
+fn wait_cursor(wake_rx: &std::sync::mpsc::Receiver<()>, ms: u64) {
+    let _ = wake_rx.recv_timeout(Duration::from_millis(ms));
+    while wake_rx.try_recv().is_ok() {}
 }
 
 fn queue_input(kind: u8, a: i32, b: i32) {
@@ -619,13 +664,10 @@ fn run_display_loop(
         // Đồng bộ HÌNH con trỏ với máy chính. Vị trí do `spawn_cursor_thread` lo.
         let remote = cursor_state.lock().map(|g| *g).unwrap_or(None);
         if let Some((_cfx, _cfy, cvis, sid)) = remote {
-            // Cỡ con trỏ = tỉ lệ ĐIỂM ẢNH giữa cửa sổ và khung hình, không liên
-            // quan tới DPI của máy nào. Cả hình con trỏ (chụp ở máy chính) lẫn
-            // khung hình đều là điểm ảnh vật lý, và tiến trình chạy per-monitor
-            // DPI aware nên cửa sổ cũng là điểm ảnh vật lý. Nhân hay chia thêm
-            // DPI (bản 0.2.38 có cả hai) đều làm con trỏ sai cỡ so với hình —
-            // đây là lỗi "kích thước chuột không đồng nhất" (D039).
-            let scale = client_w as f32 / frame_w.max(1) as f32;
+            // Cỡ con trỏ = tỉ lệ ĐIỂM ẢNH giữa cửa sổ và khung hình (không liên
+            // quan tới DPI của máy nào), NHÂN thêm hệ số người dùng chỉnh ở Cài đặt
+            // (1,0–3,0). Hệ số này chỉ đổi con trỏ ở màn hình phụ (D043).
+            let scale = client_w as f32 / frame_w.max(1) as f32 * cursor_zoom();
             let key = (sid, (scale * 100.0).round() as u32);
             if sid != 0 && Some(key) != shown_key {
                 let shape = cursor_shapes.lock().ok().and_then(|m| m.get(&sid).cloned());
@@ -819,6 +861,23 @@ fn run_display_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hệ số phóng con trỏ chỉ được nằm trong 1,0–3,0 và mặc định phải lớn hơn
+    /// 1,0 (người dùng phản ánh con trỏ ở máy phụ còn bé).
+    #[test]
+    fn cursor_zoom_is_clamped_and_default_is_larger() {
+        let old = cursor_zoom();
+        assert!(old >= 1.0, "hệ số mặc định phải >= 1,0, đang là {old}");
+        set_cursor_zoom(0.1);
+        assert!((cursor_zoom() - 1.0).abs() < 0.001);
+        set_cursor_zoom(9.0);
+        assert!((cursor_zoom() - 3.0).abs() < 0.001);
+        set_cursor_zoom(1.75);
+        assert!((cursor_zoom() - 1.75).abs() < 0.001);
+        set_cursor_zoom(f32::NAN);
+        assert!((cursor_zoom() - 1.75).abs() < 0.001, "NaN phải bị bỏ qua");
+        set_cursor_zoom(old);
+    }
 
     #[test]
     fn build_cursor_from_shape() {

@@ -76,6 +76,18 @@
     .in-btn:hover{color:var(--pri-dark)}
     .in-btn.faved{color:var(--gold)}
     .in-btn.chev{right:38px}
+    .fav-pop{position:absolute;z-index:60;left:0;right:0;top:calc(100% + 7px);background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 34px rgba(35,85,140,.18);padding:6px;max-height:228px;overflow:auto;display:none}
+    .fav-pop.open{display:block}
+    .fav-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:9px;cursor:pointer;font-size:14px;color:#22374e}
+    .fav-item:hover{background:#eef6ff}
+    .fav-item .ip{flex:1;font-family:Consolas,ui-monospace,monospace;letter-spacing:.3px}
+    .fav-del{border:0;background:transparent;cursor:pointer;color:#b9cadb;padding:2px 7px;border-radius:6px;font-size:13px;line-height:1}
+    .fav-del:hover{color:#d9534f;background:#fdeeee}
+    .fav-empty{padding:10px;font-size:13px;color:#8498ab;line-height:1.5}
+    .zoom-ctl{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    .zoom-ctl button{width:46px;height:46px;border-radius:11px;border:1.5px solid var(--line);background:#fff;font-size:24px;font-weight:700;cursor:pointer;color:#33465c;line-height:1;display:grid;place-items:center;transition:.15s}
+    .zoom-ctl button:hover{border-color:var(--pri);color:var(--pri-dark);background:#f7fbff}
+    .zoom-val{min-width:86px;text-align:center;font-size:17px;font-weight:700;color:#22374e;background:var(--card2);border:1px solid var(--line);border-radius:11px;padding:11px 10px;font-variant-numeric:tabular-nums}
     .btn-conn{height:52px;min-width:140px;border:0;border-radius:13px;background:#6d9fc6;color:#fff;font-size:17px;font-weight:700;cursor:not-allowed;transition:.3s;display:flex;align-items:center;justify-content:center}
     .connect-row .btn-conn{flex:1}
     .btn-conn.lit{background:#1f8ef5;cursor:pointer}
@@ -136,7 +148,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.39</div>
+      <div class="ver">v0.2.40</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -178,8 +190,9 @@
             <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Địa chỉ IP của máy còn lại</div>
             <div class="input-wrap" style="margin-top:8px">
               <input id="target" style="height:48px" placeholder="Nhập IP máy còn lại" spellcheck="false" autocomplete="off" />
-              <button class="in-btn" id="starBtn" title="Lưu máy này vào danh sách ưa thích" onclick="toggleStar(this)"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3.2 2.8 5.7 6.3.9-4.6 4.4 1.1 6.2L12 17.5l-5.6 2.9L7.5 14.2 2.9 9.8l6.3-.9L12 3.2Z"/></svg></button>
-              
+              <button class="in-btn" id="starBtn" title="Lưu/bỏ máy này trong danh sách ưa thích" onclick="toggleStar(this)"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3.2 2.8 5.7 6.3.9-4.6 4.4 1.1 6.2L12 17.5l-5.6 2.9L7.5 14.2 2.9 9.8l6.3-.9L12 3.2Z"/></svg></button>
+              <button class="in-btn chev" id="favChev" title="Chọn từ IP ưa thích" onclick="toggleFavPop(event)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+              <div class="fav-pop" id="favPop"></div>
             </div>
           </div>
           <div class="box">
@@ -251,6 +264,15 @@
           </select>
         </div>
         <div class="field">
+          <label>Kích thước con trỏ ở màn hình phụ</label>
+          <div class="zoom-ctl">
+            <button type="button" onclick="bumpZoom(-0.25)" title="Nhỏ lại">−</button>
+            <div class="zoom-val" id="zoomVal">1,50×</div>
+            <button type="button" onclick="bumpZoom(0.25)" title="To hơn">+</button>
+            <span class="hint" style="margin:0 0 0 4px">Chỉ đổi con trỏ trên màn hình mở rộng. Con trỏ ở máy chính giữ nguyên.</span>
+          </div>
+        </div>
+        <div class="field">
           <label for="port">Cổng kết nối</label>
           <input id="port" value="9999" />
         </div>
@@ -294,12 +316,113 @@
       log('Đã sao chép mã PIN của máy này.');
       setStatus('Đã sao chép mã PIN của máy này.', true);
     }
+    // ---------- IP ưa thích (lưu trên máy này) ----------
+    function loadFavs(){
+      try {
+        const a = JSON.parse(localStorage.getItem('ts-favs') || '[]');
+        return Array.isArray(a) ? a.filter(x => typeof x === 'string' && x).slice(0, 12) : [];
+      } catch (e) { return []; }
+    }
+    function saveFavs(a){ try { localStorage.setItem('ts-favs', JSON.stringify(a.slice(0, 12))); } catch (e) {} }
+    function favHost(ip){ return (ip || '').trim().split(':')[0]; }
+    function syncStar(){
+      const ip = favHost(document.getElementById('target').value);
+      const on = !!ip && loadFavs().includes(ip);
+      const b = document.getElementById('starBtn');
+      if (!b) return;
+      b.classList.toggle('faved', on);
+      const path = b.querySelector('svg path');
+      if (path) path.setAttribute('fill', on ? 'currentColor' : 'none');
+      b.title = on ? 'Bỏ máy này khỏi danh sách ưa thích' : 'Lưu máy này vào danh sách ưa thích';
+    }
+    function renderFavs(){
+      const pop = document.getElementById('favPop');
+      if (!pop) return;
+      const list = loadFavs();
+      pop.textContent = '';
+      if (!list.length) {
+        const em = document.createElement('div');
+        em.className = 'fav-empty';
+        em.textContent = 'Chưa có IP nào. Nhập IP của máy còn lại rồi bấm ngôi sao để lưu cho lần sau.';
+        pop.appendChild(em);
+        return;
+      }
+      list.forEach(ip => {
+        const row = document.createElement('div');
+        row.className = 'fav-item';
+        const span = document.createElement('span');
+        span.className = 'ip';
+        span.textContent = ip;
+        const del = document.createElement('button');
+        del.className = 'fav-del';
+        del.type = 'button';
+        del.title = 'Xoá khỏi danh sách';
+        del.textContent = '✕';
+        del.addEventListener('click', ev => {
+          ev.stopPropagation();
+          saveFavs(loadFavs().filter(x => x !== ip));
+          syncStar();
+          renderFavs();
+        });
+        row.addEventListener('click', () => {
+          document.getElementById('target').value = ip;
+          saveSourceIp(ip);
+          updateConnectBtn();
+          syncStar();
+          closeFavPop();
+          document.getElementById('target').focus();
+        });
+        row.appendChild(span);
+        row.appendChild(del);
+        pop.appendChild(row);
+      });
+    }
+    function toggleFavPop(ev){
+      if (ev) ev.stopPropagation();
+      const p = document.getElementById('favPop');
+      if (!p) return;
+      if (p.classList.contains('open')) { p.classList.remove('open'); return; }
+      renderFavs();
+      p.classList.add('open');
+    }
+    function closeFavPop(){
+      const p = document.getElementById('favPop');
+      if (p) p.classList.remove('open');
+    }
     function toggleStar(btn){
-      btn.classList.toggle('faved');
-      const svg = btn.querySelector('svg path');
-      svg.setAttribute('fill', btn.classList.contains('faved') ? 'currentColor' : 'none');
-      log(btn.classList.contains('faved') ? 'Đã lưu máy vào danh sách ưa thích.' : 'Đã bỏ máy khỏi danh sách ưa thích.');
-      setStatus(btn.classList.contains('faved') ? 'Đã lưu máy vào danh sách ưa thích.' : 'Đã bỏ máy khỏi danh sách ưa thích.', true);
+      const ip = favHost(document.getElementById('target').value);
+      if (!ip) {
+        setStatus('Hãy nhập địa chỉ IP của máy còn lại rồi bấm ngôi sao để lưu.', false);
+        document.getElementById('target').focus();
+        return;
+      }
+      const list = loadFavs();
+      const idx = list.indexOf(ip);
+      if (idx >= 0) list.splice(idx, 1); else list.unshift(ip);
+      saveFavs(list);
+      syncStar();
+      renderFavs();
+      const added = idx < 0;
+      log(added ? 'Đã lưu ' + ip + ' vào danh sách ưa thích.' : 'Đã bỏ ' + ip + ' khỏi danh sách ưa thích.');
+      setStatus(added ? 'Đã lưu ' + ip + ' vào danh sách ưa thích. Bấm mũi tên nhỏ để chọn lại lần sau.' : 'Đã bỏ ' + ip + ' khỏi danh sách ưa thích.', true);
+    }
+    // ---------- Kích thước con trỏ ở màn hình phụ ----------
+    let cursorZoomPct = 150;
+    function renderZoom(){
+      const el = document.getElementById('zoomVal');
+      if (el) el.textContent = (cursorZoomPct / 100).toFixed(2).replace('.', ',') + '×';
+    }
+    function applyZoom(){
+      fetch('/api/cursor-zoom?value=' + (cursorZoomPct / 100).toFixed(2)).catch(() => {});
+    }
+    function bumpZoom(step){
+      const next = Math.round(cursorZoomPct + step * 100);
+      cursorZoomPct = Math.max(100, Math.min(300, next));
+      renderZoom();
+      applyZoom();
+      saveSettingsQuiet();
+      log('Kích thước con trỏ màn hình phụ: ' + (cursorZoomPct / 100).toFixed(2) + '×.');
+      setStatus('Kích thước con trỏ màn hình phụ: ' + (cursorZoomPct / 100).toFixed(2) + '×.', true);
     }
     function setStatus(text, ok){
       document.getElementById('statusText').textContent = text;
@@ -319,12 +442,35 @@
     function onConfirmPin(){
       const v = document.getElementById('confirmPin').checked;
       if (v) setStatus('Đã bật xác nhận PIN: máy còn lại phải nhập đúng mã PIN.', false);
-    }    function saveSettings(){
-      const q = document.getElementById('quality').value;
-      const port = document.getElementById('port').value.trim() || '9999';
-      try { localStorage.setItem('ts-settings', JSON.stringify({q, port})); } catch(e) {}
-      log('Đã lưu cài đặt: chất lượng="' + q + '", cổng=' + port + '.');
+    }    function collectSettings(){
+      return {
+        q: document.getElementById('quality').value,
+        port: document.getElementById('port').value.trim() || '9999',
+        decoder: document.getElementById('decoder').value,
+        zoom: cursorZoomPct
+      };
+    }
+    function saveSettingsQuiet(){
+      try { localStorage.setItem('ts-settings', JSON.stringify(collectSettings())); } catch(e) {}
+    }
+    function saveSettings(){
+      const s = collectSettings();
+      try { localStorage.setItem('ts-settings', JSON.stringify(s)); } catch(e) {}
+      applyZoom();
+      log('Đã lưu cài đặt: chất lượng="' + s.q + '", cổng=' + s.port + ', con trỏ=' + (s.zoom / 100).toFixed(2) + '×.');
       setStatus('Đã lưu cài đặt.', true);
+    }
+    // Khôi phục cài đặt đã lưu (trước đây chỉ ghi mà không bao giờ đọc lại).
+    function loadSettings(){
+      let s = {};
+      try { s = JSON.parse(localStorage.getItem('ts-settings') || '{}') || {}; } catch(e) { s = {}; }
+      if (s.q) document.getElementById('quality').value = s.q;
+      if (s.port) document.getElementById('port').value = s.port;
+      if (s.decoder) document.getElementById('decoder').value = s.decoder;
+      const z = Math.round(Number(s.zoom));
+      if (z >= 100 && z <= 300) cursorZoomPct = z;
+      renderZoom();
+      applyZoom();
     }
     function copyLog(){
       if (navigator.clipboard) navigator.clipboard.writeText(logEl.textContent);
@@ -483,7 +629,10 @@
       m.style.left = Math.min(e.clientX, window.innerWidth - 250) + 'px';
       m.style.top = Math.min(e.clientY, window.innerHeight - 160) + 'px';
     });
-    document.addEventListener('click', e => { if (!e.target.closest('#ctxMenu')) ctxHide(); });
+    document.addEventListener('click', e => {
+      if (!e.target.closest('#ctxMenu')) ctxHide();
+      if (!e.target.closest('.input-wrap')) closeFavPop();
+    });
     let localVersion = '0.0.0';
     let pendingUpdate = null;
     function verCmp(a, b){
@@ -610,8 +759,11 @@
       .catch(() => {});
     currentPin = genPin();
     renderPin();
+    loadSettings();
+    syncStar();
     document.getElementById('target').addEventListener('input', e => {
       updateConnectBtn();
+      syncStar();
       clearTimeout(window._ucT);
       const ipNow = e.target.value.trim();
       if (ipNow) saveSourceIp(ipNow.split(':')[0]);
