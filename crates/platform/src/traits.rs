@@ -2,7 +2,7 @@
 
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameMeta {
     pub width: u32,
     pub height: u32,

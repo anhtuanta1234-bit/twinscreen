@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use twinscreen_platform::{
-    CaptureBackend, DxgiCapture, EncodeBackend, FrameMeta, FramePayload, H264Decoder,
-    MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra, read_texture_nv12,
+    CaptureBackend, DxgiCapture, EncodeBackend, EncodedPacket, FrameMeta, FramePayload,
+    H264Decoder, HwEncodeWorker, MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra,
     run_local_loop_baseline,
 };
 use twinscreen_proto::reassembly::Reassembler;
@@ -1110,6 +1110,12 @@ struct CursorImage {
 
 /// Trích hình con trỏ hiện tại từ một `HCURSOR`: sao chép icon, đọc bitmap màu
 /// 32bpp (kèm alpha của con trỏ màu); với con trỏ đơn sắc thì dựng từ mặt nạ AND/XOR.
+/// Độ sáng 0..255 theo công thức ITU-R BT.601 (dùng để chọn màu tương phản cho
+/// con trỏ đơn sắc không có kênh alpha).
+fn luminance(b: u8, g: u8, r: u8) -> u32 {
+    (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000
+}
+
 fn extract_cursor_image(
     hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
 ) -> Option<CursorImage> {
@@ -1227,21 +1233,52 @@ fn extract_cursor_image(
                     let _ = unsafe { DeleteDC(dc) };
                     if lines != 0 {
                         // Nhiều con trỏ màu để alpha = 0 cho vùng minh bạch: lấy
-                        // alpha đó; nếu alpha toàn 0 thì suy từ mặt nạ AND.
+                        // alpha đó. Còn lại (con trỏ 32bpp thiếu alpha như I-beam
+                        // của ô nhập chữ, hoặc con trỏ đơn sắc kiểu cũ) phải tự
+                        // dựng alpha, nếu không Windows sẽ vẽ cả hình chữ nhật đen.
                         let any_alpha = bgra.iter().skip(3).step_by(4).any(|&a| a != 0);
-                        if !any_alpha && !info.hbmMask.is_invalid() {
-                            let mask = read_mask(info.hbmMask, w, h);
+                        if !any_alpha {
+                            let mask = if info.hbmMask.is_invalid() {
+                                Vec::new()
+                            } else {
+                                read_mask(info.hbmMask, w, h)
+                            };
                             let stride = (w.div_ceil(32) * 4) as usize;
+                            // Mặt nạ AND: bit 1 = trong suốt, bit 0 = vẽ.
+                            let mut mask_opaque = 0usize;
+                            for y in 0..h as usize {
+                                for x in 0..w as usize {
+                                    let byte = mask.get(y * stride + x / 8).copied().unwrap_or(0);
+                                    if (byte >> (7 - (x % 8))) & 1 == 0 {
+                                        mask_opaque += 1;
+                                    }
+                                }
+                            }
+                            // I-beam và nhiều con trỏ hệ thống có mặt nạ AND toàn 1
+                            // (trong suốt) và hình nằm ở các điểm ảnh khác 0. Khi đó
+                            // lấy chính các điểm ảnh đó làm hình, đổi sang màu tương
+                            // phản để nhìn rõ trên nền sáng lẫn nền tối.
+                            let use_mask = mask_opaque > 0;
                             for y in 0..h as usize {
                                 for x in 0..w as usize {
                                     let p = (y * w as usize + x) * 4;
-                                    let byte = if y * stride + x / 8 < mask.len() {
-                                        mask[y * stride + x / 8]
+                                    let opaque = if use_mask {
+                                        let byte =
+                                            mask.get(y * stride + x / 8).copied().unwrap_or(0);
+                                        (byte >> (7 - (x % 8))) & 1 == 0
                                     } else {
-                                        0
+                                        bgra[p] != 0 || bgra[p + 1] != 0 || bgra[p + 2] != 0
                                     };
-                                    let transparent = (byte >> (7 - (x % 8))) & 1 != 0;
-                                    bgra[p + 3] = if transparent { 0 } else { 255 };
+                                    if opaque && !use_mask {
+                                        let lum = luminance(bgra[p], bgra[p + 1], bgra[p + 2]);
+                                        if !(56..200).contains(&lum) {
+                                            let v = if lum >= 200 { 0 } else { 255 };
+                                            bgra[p] = v;
+                                            bgra[p + 1] = v;
+                                            bgra[p + 2] = v;
+                                        }
+                                    }
+                                    bgra[p + 3] = if opaque { 255 } else { 0 };
                                 }
                             }
                         }
@@ -1363,6 +1400,72 @@ fn spawn_cursor_sender(
     });
 }
 
+/// Cắt một gói H.264 thành các mảnh UDP, mã hoá và gửi. Dùng chung cho bộ nén
+/// phần mềm và phần cứng để hai đường không lệch nhau về giao thức.
+#[allow(clippy::too_many_arguments)]
+/// Ghi lại việc chọn bộ nén để chẩn đoán trên máy người dùng (exe không có console).
+fn write_encoder_note(note: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("TwinScreen-encoder.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{note}");
+    }
+}
+
+fn send_encoded_packet(
+    sock: &UdpSocket,
+    target: &str,
+    cipher: &SessionCipher,
+    pkt: &EncodedPacket,
+    max_payload: usize,
+    frame_id: &mut u32,
+    sent_packets: &mut u32,
+) -> Result<(), String> {
+    let chunks: Vec<&[u8]> = pkt.bytes.chunks(max_payload).collect();
+    let frag_count = chunks.len() as u16;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let mut flags = 0u8;
+        if i == 0 && pkt.meta.keyframe {
+            flags |= UDP_FLAG_KEYFRAME;
+        }
+        if i == chunks.len() - 1 {
+            flags |= UDP_FLAG_LAST;
+        }
+        let nonce = nonce_from_packet(1, *frame_id, i as u16);
+        let enc = cipher
+            .encrypt(&nonce, &[], chunk)
+            .map_err(|e| e.to_string())?;
+        let header = VideoPacketHeader {
+            magic: UDP_MAGIC,
+            version: UDP_VERSION,
+            packet_type: UDP_TYPE_VIDEO,
+            flags,
+            session_id: 1,
+            frame_id: *frame_id,
+            frag_index: i as u16,
+            frag_count,
+            send_ts_us: *frame_id as u64 * 16_667,
+            payload_len: chunk.len() as u16,
+        };
+        let hdr = header.encode();
+        let mut out = Vec::with_capacity(hdr.len() + enc.len());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&enc);
+        sock.send_to(&out, target)
+            .map_err(|e| format!("send UDP: {e}"))?;
+        *sent_packets += 1;
+        if sent_packets.is_multiple_of(16) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    *frame_id = frame_id.wrapping_add(1);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_net_send_capture(
     target: &str,
@@ -1423,8 +1526,22 @@ pub(crate) fn run_net_send_capture(
     let scale = (max_long_edge as f32 / cap_w.max(cap_h) as f32).min(1.0);
     let w = (((cap_w as f32 * scale) as u32) & !1).max(2);
     let h = (((cap_h as f32 * scale) as u32) & !1).max(2);
-    let mut encoder =
-        MfH264Encoder::new(w, h, fps.max(1), bitrate_bps).map_err(|e| e.to_string())?;
+    // Ưu tiên bộ nén phần cứng (QuickSync/NVENC/AMF): đo trên máy phát triển,
+    // 1080p60 tốn 3,5 ms CPU/khung so với 32,8 ms của bộ nén phần mềm. Bộ nén
+    // phần cứng chạy ở luồng riêng nên không cộng độ trễ vào luồng gửi.
+    // Không có phần cứng thì quay lại bộ nén phần mềm của Windows.
+    let mut hw_encoder = match HwEncodeWorker::start(w, h, fps.max(1), bitrate_bps) {
+        Ok(worker) => Some(worker),
+        Err(e) => {
+            write_encoder_note(&format!("khong dung bo nen phan cung: {e}"));
+            None
+        }
+    };
+    let mut encoder = if hw_encoder.is_some() {
+        None
+    } else {
+        Some(MfH264Encoder::new(w, h, fps.max(1), bitrate_bps).map_err(|e| e.to_string())?)
+    };
     let mut sent_frames: u32 = 0;
     let mut sent_packets: u32 = 0;
     let max_payload = UDP_MAX_TOTAL - 27 - 16;
@@ -1452,6 +1569,8 @@ pub(crate) fn run_net_send_capture(
         );
     }
     let mut last_nv12: Option<Vec<u8>> = None;
+    // Giữ bộ đệm NV12 giữa các khung: tránh cấp phát ~3 MB mỗi khung 1080p.
+    let mut nv12_buf: Vec<u8> = Vec::new();
     let mut last_sent_at = std::time::Instant::now();
     let mut idle_since = std::time::Instant::now();
     while sent_frames < max_frames
@@ -1486,8 +1605,10 @@ pub(crate) fn run_net_send_capture(
                 if w == cap_w && h == cap_h {
                     match &frame.payload {
                         FramePayload::GpuTexture(tex) => {
-                            read_texture_nv12(capture.device(), capture.context(), tex)
-                                .map_err(|e| e.to_string())?
+                            capture
+                                .read_nv12_into(tex, &mut nv12_buf)
+                                .map_err(|e| e.to_string())?;
+                            std::mem::take(&mut nv12_buf)
                         }
                         FramePayload::Cpu(b) => bgra_to_nv12(b, w, h).map_err(|e| e.to_string())?,
                     }
@@ -1538,64 +1659,71 @@ pub(crate) fn run_net_send_capture(
             last_nv12 = Some(nv12.clone());
         }
         last_sent_at = std::time::Instant::now();
-        let nv12_frame = VideoFrame {
-            meta: FrameMeta {
-                cursor_x: 0,
-                cursor_y: 0,
-                cursor_visible: false,
-                output_origin_x: 0,
-                output_origin_y: 0,
-                width: w,
-                height: h,
-                timestamp_100ns: 0,
-                // GOP dài hơn (5 giây @60fps) để bộ nén phần mềm ít bị khựng vì
-                // keyframe lớn; máy nhận vẫn phục hồi khi mất gói nhờ gói sau.
-                keyframe: sent_frames.is_multiple_of(300),
-            },
-            payload: FramePayload::Cpu(nv12),
+        let meta = FrameMeta {
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: false,
+            output_origin_x: 0,
+            output_origin_y: 0,
+            width: w,
+            height: h,
+            timestamp_100ns: 0,
+            // GOP dài hơn (5 giây @60fps) để bộ nén ít bị khựng vì keyframe lớn;
+            // máy nhận vẫn phục hồi khi mất gói nhờ gói sau.
+            keyframe: sent_frames.is_multiple_of(300),
         };
-        let Some(pkt) = encoder.encode(&nv12_frame).map_err(|e| e.to_string())? else {
-            continue;
-        };
-        let chunks: Vec<&[u8]> = pkt.bytes.chunks(max_payload).collect();
-        let frag_count = chunks.len() as u16;
-        for (i, chunk) in chunks.iter().enumerate() {
-            let mut flags = 0u8;
-            if i == 0 && pkt.meta.keyframe {
-                flags |= UDP_FLAG_KEYFRAME;
-            }
-            if i == chunks.len() - 1 {
-                flags |= UDP_FLAG_LAST;
-            }
-            let nonce = nonce_from_packet(1, frame_id, i as u16);
-            let enc = cipher
-                .encrypt(&nonce, &[], chunk)
-                .map_err(|e| e.to_string())?;
-            let header = VideoPacketHeader {
-                magic: UDP_MAGIC,
-                version: UDP_VERSION,
-                packet_type: UDP_TYPE_VIDEO,
-                flags,
-                session_id: 1,
-                frame_id,
-                frag_index: i as u16,
-                frag_count,
-                send_ts_us: frame_id as u64 * 16_667,
-                payload_len: chunk.len() as u16,
+        if let Some(worker) = &mut hw_encoder {
+            // Chỉ đưa khung mới nhất vào bộ nén; khung đang chờ bị thay thế nếu
+            // bộ nén chậm hơn nhịp chụp, nhờ vậy độ trễ không tăng.
+            worker.submit(meta, &nv12);
+            nv12_buf = nv12;
+        } else {
+            let nv12_frame = VideoFrame {
+                meta,
+                payload: FramePayload::Cpu(nv12),
             };
-            let mut out = header.encode().to_vec();
-            out.extend_from_slice(&enc);
-            sock.send_to(&out, &target)
-                .map_err(|e| format!("send UDP: {e}"))?;
-            sent_packets += 1;
-            if sent_packets.is_multiple_of(16) {
-                std::thread::sleep(Duration::from_millis(1));
+            let encoded = encoder
+                .as_mut()
+                .ok_or_else(|| "TS-SEND-001 thiếu bộ nén".to_string())?
+                .encode(&nv12_frame)
+                .map_err(|e| e.to_string());
+            // Trả lại bộ đệm NV12 cho khung sau (xem `nv12_buf` ở trên).
+            if let FramePayload::Cpu(buf) = nv12_frame.payload {
+                nv12_buf = buf;
+            }
+            if let Some(pkt) = encoded? {
+                send_encoded_packet(
+                    &sock,
+                    &target,
+                    &cipher,
+                    &pkt,
+                    max_payload,
+                    &mut frame_id,
+                    &mut sent_packets,
+                )?;
+                sent_frames += 1;
+                if sent_frames == 1 {
+                    SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
-        frame_id = frame_id.wrapping_add(1);
-        sent_frames += 1;
-        if sent_frames == 1 {
-            SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Gói đã nén xong (kể cả tồn từ khung trước) được gửi ngay trong vòng lặp này.
+        if let Some(worker) = &hw_encoder {
+            while let Some(pkt) = worker.try_recv() {
+                send_encoded_packet(
+                    &sock,
+                    &target,
+                    &cipher,
+                    &pkt,
+                    max_payload,
+                    &mut frame_id,
+                    &mut sent_packets,
+                )?;
+                sent_frames += 1;
+                if sent_frames == 1 {
+                    SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         if let Ok(mut st) = origin_state.lock() {
             *st = (org_x, org_y, cap_w as f32, cap_h as f32);
@@ -1691,6 +1819,132 @@ mod input_diag_tests {
             "con tro trich duoc nhung khong co diem nao hien thi"
         );
         assert!(img.hx < img.w && img.hy < img.h, "hotspot ngoai hinh");
+    }
+
+    /// Chạy trong gate: con trỏ I-beam của ô nhập chữ phải có điểm hiển thị.
+    /// Trước đây ảnh này có alpha toàn 0 nên Windows vẽ cả khung chữ nhật đen.
+    #[test]
+    fn ibeam_cursor_has_visible_glyph() {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_IBEAM, LoadCursorW};
+        let Ok(h) = (unsafe { LoadCursorW(None, IDC_IBEAM) }) else {
+            return;
+        };
+        let Some(img) = extract_cursor_image(h) else {
+            return;
+        };
+        let opaque = img
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count();
+        eprintln!("IBEAM_CHECK {}x{} opaque={opaque}", img.w, img.h);
+        assert!(
+            opaque >= 8,
+            "I-beam khong co diem hien thi (se thanh o den)"
+        );
+        assert!(
+            opaque < img.w as usize * img.h as usize,
+            "I-beam bi duc toan khung (o den)"
+        );
+    }
+
+    /// Đo thật: hình con trỏ hệ thống (mũi tên, I-beam, bàn tay, mũi tên ngang)
+    /// có kênh alpha đúng không. Nếu alpha toàn 255 thì khi dựng `HCURSOR` ở máy
+    /// nhận sẽ thành một ô đen bao quanh hình (lỗi "khung ô đen" khi vào ô nhập chữ).
+    #[test]
+    #[ignore = "diagnostic extracts system cursors via GDI"]
+    fn diag_cursor_alpha_stats() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, LoadCursorW,
+        };
+        for (label, id) in [
+            ("ARROW", IDC_ARROW),
+            ("IBEAM", IDC_IBEAM),
+            ("HAND", IDC_HAND),
+            ("SIZEWE", IDC_SIZEWE),
+        ] {
+            let h = match unsafe { LoadCursorW(None, id) } {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("{label}: LoadCursorW loi {e}");
+                    continue;
+                }
+            };
+            let Some(img) = extract_cursor_image(h) else {
+                eprintln!("{label}: khong trich duoc");
+                continue;
+            };
+            let mut zero = 0usize;
+            let mut full = 0usize;
+            let mut mid = 0usize;
+            let mut black_opaque = 0usize;
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for y in 0..img.h as u32 {
+                for x in 0..img.w as u32 {
+                    let p = ((y * img.w as u32 + x) * 4) as usize;
+                    let a = img.bgra[p + 3];
+                    match a {
+                        0 => zero += 1,
+                        255 => full += 1,
+                        _ => mid += 1,
+                    }
+                    if a > 0 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                        if img.bgra[p] < 8 && img.bgra[p + 1] < 8 && img.bgra[p + 2] < 8 {
+                            black_opaque += 1;
+                        }
+                    }
+                }
+            }
+            let nonzero_rgb = img
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                .count();
+            eprintln!(
+                "{label}: {}x{} hotspot=({},{}) alpha0={zero} alpha255={full} alpha_mid={mid} opaque_black={black_opaque} nonzero_rgb={nonzero_rgb} bbox=({min_x},{min_y})-({max_x},{max_y})",
+                img.w, img.h, img.hx, img.hy
+            );
+            // Chi tiết bitmap nguồn: độ sâu màu của hbmColor/hbmMask.
+            {
+                use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
+                use windows::Win32::UI::WindowsAndMessaging::{CopyIcon, DestroyIcon, GetIconInfo};
+                if let Ok(icon) = unsafe { CopyIcon(h) } {
+                    let mut ii = windows::Win32::UI::WindowsAndMessaging::ICONINFO::default();
+                    if unsafe { GetIconInfo(icon, &mut ii) }.is_ok() {
+                        let info = |hb: windows::Win32::Graphics::Gdi::HBITMAP| {
+                            let mut bm = BITMAP::default();
+                            let n = unsafe {
+                                GetObjectW(
+                                    hb,
+                                    std::mem::size_of::<BITMAP>() as i32,
+                                    Some(&mut bm as *mut _ as *mut _),
+                                )
+                            };
+                            (n, bm.bmBitsPixel, bm.bmWidth, bm.bmHeight)
+                        };
+                        let (cn, cbpp, cw, chh) = info(ii.hbmColor);
+                        let (mn, mbpp, mw, mh) = info(ii.hbmMask);
+                        eprintln!(
+                            "  {label} bitmaps: color(n={cn} bpp={cbpp} {cw}x{chh}) mask(n={mn} bpp={mbpp} {mw}x{mh})"
+                        );
+                        let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(ii.hbmColor) };
+                        let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(ii.hbmMask) };
+                    }
+                    let _ = unsafe { DestroyIcon(icon) };
+                }
+            }
+        }
     }
 
     #[test]

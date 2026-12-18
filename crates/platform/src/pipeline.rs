@@ -341,62 +341,182 @@ pub fn read_texture_bgra(
     Ok((out, width, height))
 }
 
-/// Đọc texture GPU thẳng sang NV12 trong một lượt, bỏ khâu trung gian BGRA trên RAM.
+/// Chuyển một khung BGRA (có `pitch` byte mỗi hàng) sang NV12 BT.601.
+///
+/// Đường Y dùng SSE2: mỗi lần 4 điểm ảnh, cộng dồn bằng `pmaddwd` nên không
+/// tràn số. Đường U/V lấy mẫu tại điểm ảnh chẵn (giống bản tham chiếu cũ) để
+/// hình sau giải nén không đổi màu so với trước.
+///
+/// # Safety
+/// `src` phải trỏ tới vùng đọc được ít nhất `pitch * h` byte.
+pub unsafe fn bgra_pitch_to_nv12_into(
+    src: *const u8,
+    pitch: usize,
+    w: usize,
+    h: usize,
+    out: &mut Vec<u8>,
+) {
+    out.resize(w * h * 3 / 2, 0);
+    let (y_plane, uv_plane) = out.split_at_mut(w * h);
+    unsafe {
+        for row in 0..h {
+            let srow = src.add(row * pitch);
+            y_row(srow, y_plane.as_mut_ptr().add(row * w), w);
+        }
+        for row in (0..h).step_by(2) {
+            let srow = src.add(row * pitch);
+            let uv = uv_plane.as_mut_ptr().add((row / 2) * w);
+            uv_row(srow, uv, w);
+        }
+    }
+}
+
+#[inline]
+unsafe fn y_row(src: *const u8, dst: *mut u8, w: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        unsafe { y_row_sse2(src, dst, w) };
+        return;
+    }
+    unsafe { y_row_scalar(src, dst, w) };
+}
+
+#[inline]
+unsafe fn uv_row(src: *const u8, dst: *mut u8, w: usize) {
+    let mut col = 0usize;
+    while col + 2 <= w {
+        let p = unsafe { std::ptr::read_unaligned(src.add(col * 4).cast::<u32>()) };
+        let b = (p & 0xff) as i32;
+        let g = ((p >> 8) & 0xff) as i32;
+        let r = ((p >> 16) & 0xff) as i32;
+        let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+        let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+        unsafe {
+            *dst.add(col) = u.clamp(0, 255) as u8;
+            *dst.add(col + 1) = v.clamp(0, 255) as u8;
+        }
+        col += 2;
+    }
+}
+
+unsafe fn y_row_scalar(src: *const u8, dst: *mut u8, w: usize) {
+    for col in 0..w {
+        let p = unsafe { std::ptr::read_unaligned(src.add(col * 4).cast::<u32>()) };
+        let b = (p & 0xff) as i32;
+        let g = ((p >> 8) & 0xff) as i32;
+        let r = ((p >> 16) & 0xff) as i32;
+        let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+        unsafe { *dst.add(col) = y.clamp(0, 255) as u8 };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn y_row_sse2(src: *const u8, dst: *mut u8, w: usize) {
+    use core::arch::x86_64::*;
+    let mask = _mm_set1_epi32(0xff);
+    let cb = _mm_set1_epi32(25);
+    let cg = _mm_set1_epi32(129);
+    let cr = _mm_set1_epi32(66);
+    let round = _mm_set1_epi32(128);
+    let sixteen = _mm_set1_epi32(16);
+    let mut col = 0usize;
+    while col + 4 <= w {
+        let p = unsafe { _mm_loadu_si128(src.add(col * 4).cast()) };
+        let b = _mm_and_si128(p, mask);
+        let g = _mm_and_si128(_mm_srli_epi32(p, 8), mask);
+        let r = _mm_and_si128(_mm_srli_epi32(p, 16), mask);
+        let sum = _mm_add_epi32(
+            _mm_add_epi32(_mm_madd_epi16(b, cb), _mm_madd_epi16(g, cg)),
+            _mm_add_epi32(_mm_madd_epi16(r, cr), round),
+        );
+        let y32 = _mm_add_epi32(_mm_srli_epi32(sum, 8), sixteen);
+        let y16 = _mm_packs_epi32(y32, y32);
+        let y8 = _mm_packus_epi16(y16, y16);
+        let value = _mm_cvtsi128_si32(y8) as u32;
+        unsafe { std::ptr::write_unaligned(dst.add(col).cast::<u32>(), value) };
+        col += 4;
+    }
+    if col < w {
+        unsafe { y_row_scalar(src.add(col * 4), dst.add(col), w - col) };
+    }
+}
+
+/// Đọc texture GPU sang NV12, giữ lại texture staging giữa các khung.
+///
+/// Mỗi khung 1080p tạo texture staging mới tốn vài ms và cấp phát GPU liên tục;
+/// giữ lại một texture + một bộ đệm đích giúp hạ CPU/RAM trên máy chính.
+#[derive(Default)]
+pub struct Nv12Reader {
+    staging: Option<ID3D11Texture2D>,
+    key: (u32, u32, u32),
+}
+
+impl Nv12Reader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Đọc texture và ghi NV12 vào `out` (giữ dung lượng đệm giữa các khung).
+    pub fn read_into(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        out: &mut Vec<u8>,
+    ) -> BackendResult<(u32, u32)> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let w = desc.Width;
+        let h = desc.Height;
+        let key = (w, h, desc.Format.0 as u32);
+        if self.staging.is_none() || self.key != key {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            let mut staging: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+                .map_err(|e| BackendError::Message(format!("TS-PIPE-020 staging: {e}")))?;
+            self.staging = Some(
+                staging
+                    .ok_or_else(|| BackendError::Message("TS-PIPE-020 missing staging".into()))?,
+            );
+            self.key = key;
+        }
+        let staging = self
+            .staging
+            .as_ref()
+            .ok_or_else(|| BackendError::Message("TS-PIPE-020 missing staging".into()))?;
+        unsafe { context.CopyResource(staging, texture) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(|e| BackendError::Message(format!("TS-PIPE-021 map: {e}")))?;
+        unsafe {
+            bgra_pitch_to_nv12_into(
+                mapped.pData as *const u8,
+                mapped.RowPitch as usize,
+                w as usize,
+                h as usize,
+                out,
+            );
+        }
+        unsafe { context.Unmap(staging, 0) };
+        Ok((w, h))
+    }
+}
+
+/// Đọc texture GPU thẳng sang NV12 trong một lượt (tạo reader dùng một lần).
 pub fn read_texture_nv12(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
 ) -> BackendResult<Vec<u8>> {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { texture.GetDesc(&mut desc) };
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    desc.MiscFlags = 0;
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-
-    let mut staging: Option<ID3D11Texture2D> = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
-        .map_err(|e| BackendError::Message(format!("TS-PIPE-020 staging: {e}")))?;
-    let staging =
-        staging.ok_or_else(|| BackendError::Message("TS-PIPE-020 missing staging".into()))?;
-    unsafe { context.CopyResource(&staging, texture) };
-
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-        .map_err(|e| BackendError::Message(format!("TS-PIPE-021 map: {e}")))?;
-
-    let w = desc.Width as usize;
-    let h = desc.Height as usize;
-    let row_pitch = mapped.RowPitch as usize;
-    let src = mapped.pData as *const u8;
-    let mut out = vec![0u8; w * h * 3 / 2];
-    let (y_plane, uv_plane) = out.split_at_mut(w * h);
-    let px = |row: usize, col: usize| -> (i32, i32, i32) {
-        unsafe {
-            let p = src.add(row * row_pitch + col * 4);
-            (*p as i32, *p.add(1) as i32, *p.add(2) as i32)
-        }
-    };
-    for row in 0..h {
-        for col in 0..w {
-            let (b, g, r) = px(row, col);
-            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_plane[row * w + col] = y.clamp(0, 255) as u8;
-        }
-    }
-    for row in (0..h).step_by(2) {
-        for col in (0..w).step_by(2) {
-            let (b, g, r) = px(row, col);
-            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            let uv = (row / 2) * w + col;
-            uv_plane[uv] = u.clamp(0, 255) as u8;
-            uv_plane[uv + 1] = v.clamp(0, 255) as u8;
-        }
-    }
-    unsafe { context.Unmap(&staging, 0) };
+    let mut reader = Nv12Reader::new();
+    let mut out = Vec::new();
+    reader.read_into(device, context, texture, &mut out)?;
     Ok(out)
 }
 
@@ -474,6 +594,159 @@ pub fn run_local_loop_baseline(max_frames: u32) -> BackendResult<LocalLoopReport
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Đo thật đường nóng nhất của máy chính: đọc texture GPU về NV12.
+    #[test]
+    #[ignore = "bench: doc texture GPU 1080p sang NV12"]
+    fn bench_read_texture_nv12_1080p() {
+        use std::hint::black_box;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+            ID3D11DeviceContext, ID3D11Texture2D,
+        };
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let (w, h) = (1920u32, 1080u32);
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .expect("D3D11CreateDevice");
+        let device = device.expect("device");
+        let context = context.expect("context");
+        let mut bg = vec![0u8; (w * h * 4) as usize];
+        for (i, b) in bg.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(2654435761) >> 13) as u8;
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bg.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }
+            .expect("CreateTexture2D");
+        let tex = tex.expect("texture");
+        let mut reader = Nv12Reader::new();
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            reader.read_into(&device, &context, &tex, &mut out).unwrap();
+            black_box(&out);
+        }
+        let t = std::time::Instant::now();
+        const N: u32 = 20;
+        for _ in 0..N {
+            reader.read_into(&device, &context, &tex, &mut out).unwrap();
+            black_box(&out);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+        eprintln!("BENCH read_texture_nv12 (reader cache) 1080p: {ms:.2} ms/khung");
+        let t2 = std::time::Instant::now();
+        for _ in 0..5 {
+            black_box(read_texture_nv12(&device, &context, &tex).unwrap());
+        }
+        let ms2 = t2.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        eprintln!("BENCH read_texture_nv12 (tao moi) 1080p: {ms2:.2} ms/khung");
+        assert!(ms < 500.0);
+    }
+
+    /// Kết quả SSE2 phải trùng từng byte với bản tham chiếu scalar, kể cả khi
+    /// hàng có `pitch` lớn hơn chiều rộng.
+    #[test]
+    fn bgra_pitch_to_nv12_matches_scalar_reference() {
+        for (w, h, pad) in [
+            (2usize, 2usize, 0usize),
+            (6, 4, 12),
+            (16, 4, 4),
+            (64, 16, 0),
+            (38, 10, 20),
+        ] {
+            let pitch = w * 4 + pad;
+            let mut src = vec![0u8; pitch * h];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+            }
+            let mut got = Vec::new();
+            unsafe {
+                bgra_pitch_to_nv12_into(src.as_ptr(), pitch, w, h, &mut got);
+            }
+            assert_eq!(got.len(), w * h * 3 / 2);
+            let mut want = vec![0u8; w * h * 3 / 2];
+            for row in 0..h {
+                for col in 0..w {
+                    let p = row * pitch + col * 4;
+                    let (b, g, r) = (src[p] as i32, src[p + 1] as i32, src[p + 2] as i32);
+                    let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                    want[row * w + col] = y.clamp(0, 255) as u8;
+                }
+            }
+            for row in (0..h).step_by(2) {
+                for col in (0..w).step_by(2) {
+                    let p = row * pitch + col * 4;
+                    let (b, g, r) = (src[p] as i32, src[p + 1] as i32, src[p + 2] as i32);
+                    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                    let uv = (row / 2) * w + col;
+                    want[w * h + uv] = u.clamp(0, 255) as u8;
+                    want[w * h + uv + 1] = v.clamp(0, 255) as u8;
+                }
+            }
+            assert_eq!(got, want, "sai o w={w} h={h} pad={pad}");
+        }
+    }
+
+    #[test]
+    #[ignore = "bench: do thoi gian BGRA->NV12 1080p"]
+    fn bench_bgra_to_nv12_1080p() {
+        use std::hint::black_box;
+        let (w, h) = (1920u32, 1080u32);
+        let mut bg = vec![0u8; (w * h * 4) as usize];
+        for (i, b) in bg.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) & 0xff) as u8;
+        }
+        // Làm nóng cache/CPU.
+        for _ in 0..3 {
+            black_box(bgra_to_nv12(&bg, w, h).unwrap());
+        }
+        let t = std::time::Instant::now();
+        const N: u32 = 10;
+        for _ in 0..N {
+            black_box(bgra_to_nv12(black_box(&bg), w, h).unwrap());
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+        eprintln!("BENCH bgra_to_nv12 1080p: {ms:.2} ms/khung");
+        assert!(ms < 500.0);
+    }
 
     #[test]
     fn bgra_to_nv12_size() {

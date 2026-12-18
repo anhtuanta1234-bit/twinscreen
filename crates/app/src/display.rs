@@ -273,9 +273,18 @@ fn build_cursor(shape: &CursorShape, scale: f32) -> Option<NativeCursor> {
             }
         }
     }
-    // Mặt nạ AND: với icon 32bpp Windows dùng kênh alpha, mặt nạ chỉ cần đủ chỗ.
+    // Mặt nạ AND: bit 1 = trong suốt. Dựng theo alpha đã có để nếu Windows bỏ qua
+    // kênh alpha (một số đường vẽ) vẫn không hiện hình chữ nhật đen bao quanh.
     let mask_stride = (w as usize).div_ceil(16) * 2;
-    let mask_bits = vec![0u8; mask_stride * h as usize];
+    let mut mask_bits = vec![0u8; mask_stride * h as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let a = dst[(y * w as usize + x) * 4 + 3];
+            if a == 0 {
+                mask_bits[y * mask_stride + x / 8] |= 1 << (7 - (x % 8));
+            }
+        }
+    }
     let mask = unsafe {
         CreateBitmap(
             w,
@@ -698,7 +707,88 @@ mod tests {
         }
     }
 
-    /// Chạy tay: mở cửa sổ thật, đẩy 60 khung NV12 tổng hợp, rồi đóng.
+    /// Mặt nạ AND đi kèm `HCURSOR` phải giữ được vùng trong suốt: vẽ thử lên nền
+    /// trắng, góc ngoài hình phải vẫn trắng (nếu không sẽ thành ô đen bao quanh).
+    #[test]
+    fn cursor_icon_keeps_transparency() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, SelectObject};
+        use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+        if std::env::var_os("TWINSCREEN_SKIP_GDI").is_some() {
+            return;
+        }
+        let (w, h) = (8u32, 8u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        // Chữ thập đen đục ở giữa, toàn bộ viền trong suốt.
+        for y in 3..5u32 {
+            for x in 2..6u32 {
+                let p = ((y * w + x) * 4) as usize;
+                bgra[p + 3] = 255;
+            }
+        }
+        let shape = CursorShape {
+            w,
+            h,
+            hx: 2,
+            hy: 3,
+            bgra,
+        };
+        let Some(nc) = build_cursor(&shape, 1.0) else {
+            return;
+        };
+        let hdc = unsafe { GetDC(None) };
+        if hdc.is_invalid() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bmp = match unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+            Ok(b) if !bits.is_null() => b,
+            Ok(b) => {
+                unsafe {
+                    let _ = DeleteObject(b);
+                    let _ = ReleaseDC(None, hdc);
+                }
+                return;
+            }
+            Err(_) => {
+                let _ = unsafe { ReleaseDC(None, hdc) };
+                return;
+            }
+        };
+        let px = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize) };
+        px.fill(0xff);
+        let memdc = unsafe { CreateCompatibleDC(hdc) };
+        let old = unsafe { SelectObject(memdc, bmp) };
+        let _ = unsafe { DrawIconEx(memdc, 0, 0, nc.hcur, w as i32, h as i32, 0, None, DI_NORMAL) };
+        unsafe {
+            let _ = SelectObject(memdc, old);
+        }
+        // Đọc NGAY, trước khi giải phóng bitmap: `px` trỏ vào bộ nhớ của DIB.
+        let corner = px[0];
+        let centre = px[((3 * w + 2) * 4) as usize];
+        unsafe {
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(memdc);
+            let _ = ReleaseDC(None, hdc);
+        }
+        assert_eq!(
+            corner, 255,
+            "góc trên-trái bị tô đè (ô đen bao quanh con trỏ)"
+        );
+        assert!(centre <= 8, "phần đục của con trỏ không được vẽ");
+    }
+
     /// Không cần màn hình ảo/DDA nên kiểm tra được đường dựng cửa sổ + renderer +
     /// vòng lặp vẽ mà không phụ thuộc quyền chụp màn hình.
     #[test]

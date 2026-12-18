@@ -16,10 +16,11 @@ pub type PlatformHwnd = windows::Win32::Foundation::HWND;
 
 pub use capture::DxgiCapture;
 pub use decode::{H264Decoder, MfH264Decoder, OpenH264Decoder};
-pub use encode::MfH264Encoder;
+pub use encode::{HwEncodeWorker, HwH264Encoder, MfH264Encoder};
 pub use pipeline::{
-    LocalLoopReport, StageTiming, bgra_to_nv12, encode_decode_loop, nv12_to_bgra,
-    nv12_to_bgra_into, read_texture_bgra, read_texture_nv12, run_local_loop_baseline,
+    LocalLoopReport, Nv12Reader, StageTiming, bgra_pitch_to_nv12_into, bgra_to_nv12,
+    encode_decode_loop, nv12_to_bgra, nv12_to_bgra_into, read_texture_bgra, read_texture_nv12,
+    run_local_loop_baseline,
 };
 pub use render::D3D11Renderer;
 pub use traits::{

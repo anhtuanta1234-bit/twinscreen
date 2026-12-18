@@ -584,3 +584,79 @@ máy nhận không báo thành công), kết nối chậm.
 trên; trạng thái kết nối phản ánh đúng và không tự quay về "Kết nối".
 [CẦN NGƯỜI TEST] mở cửa sổ nhiều lần xem còn nháy; Esc đóng đúng; nút đổi trạng thái ở cả hai
 máy; thời gian từ bấm Kết nối tới khi thấy hình.
+
+## D033 — Sửa "khung ô màu đen nhỏ" ở con trỏ khi đưa vào ô nhập chữ
+
+**Bối cảnh:** người dùng báo khi đưa con trỏ vào ô nhập chữ, quanh con trỏ hiện một khung ô màu
+đen nhỏ. Đo thật bằng test chẩn đoán mới `diag_cursor_alpha_stats` (trích con trỏ hệ thống qua
+`GetCursorInfo`/`CopyIcon`/`GetIconInfo`/`GetDIBits`):
+
+| Con trỏ | alpha = 0 | alpha = 255 | alpha trung gian | điểm ảnh khác 0 |
+| --- | --- | --- | --- | --- |
+| ARROW | 919 | 0 | 105 | 72 |
+| **IBEAM (ô nhập chữ)** | **1024 (toàn bộ)** | **0** | **0** | **22** |
+| HAND | 785 | 0 | 239 | 176 |
+| SIZEWE | 944 | 0 | 80 | 38 |
+
+**Nguyên nhân:** con trỏ I-beam của ô nhập chữ là cursor 32bpp **không có kênh alpha** (toàn bộ
+alpha = 0) và mặt nạ AND cũng toàn 1 (trong suốt). Ảnh gửi sang máy nhận vì thế là một khối
+alpha = 0; khi dựng `HCURSOR` rồi Windows vẽ, vùng "trong suốt" bị hiển thị thành hình chữ nhật
+đen bao quanh con trỏ. Các con trỏ khác (mũi tên, bàn tay) có alpha nên không bị.
+
+**Quyết định:**
+- `extract_cursor_image` (`crates/app/src/main.rs`): khi ảnh không có alpha nào, tự dựng alpha
+  từ dữ liệu còn lại — ưu tiên mặt nạ AND (bit 0 = vẽ); nếu mặt nạ rỗng/toàn trong suốt thì lấy
+  các điểm ảnh có RGB khác 0 làm hình, và đổi độ sáng cực trị sang màu tương phản (đen/trắng) để
+  nhìn rõ trên cả nền sáng lẫn nền tối. Mọi điểm còn lại đặt alpha = 0.
+- `build_cursor` (`crates/app/src/display.rs`): mặt nạ AND đi kèm `HCURSOR` được dựng từ alpha
+  (bit 1 ở điểm alpha = 0), nên kể cả đường vẽ bỏ qua kênh alpha vẫn không lộ hình chữ nhật đen.
+- Test chạy trong gate: `ibeam_cursor_has_visible_glyph` (I-beam phải có điểm hiển thị nhưng
+  không được đục kín cả khung) và `cursor_icon_keeps_transparency` (vẽ `HCURSOR` lên nền trắng,
+  góc ngoài phải vẫn trắng).
+
+**Kết quả đo trên máy phát triển:** I-beam sau khi sửa: 1024 điểm, 22 điểm hiển thị (đúng phần
+nét chữ), 1002 điểm trong suốt; trước khi sửa là 1024 điểm alpha 0 (khối đen). Test vẽ lên nền
+trắng cho góc (0,0) = 255 (không bị tô đè).
+[CẦN NGƯỜI TEST] hai máy: đưa chuột vào ô nhập chữ (Chrome, Notepad, Explorer), xem còn khung đen
+không; kiểm tra cả I-beam dọc và I-beam ngang.
+
+## D034 — Tối ưu CPU/RAM máy chính: đọc texture nhanh hơn và nén bằng phần cứng
+
+**Bối cảnh:** khi mở rộng màn hình, máy chính vừa chụp vừa nén H.264. Đo thật trên máy phát triển
+(i5-1135G7, Iris Xe, 1920x1080, Windows 11) bằng các bench mới trong repo:
+
+| Đường | Trước | Sau |
+| --- | --- | --- |
+| `read_texture_nv12` 1080p (GPU → NV12) | **9,78 ms/khung** | **4,83 ms/khung** (dùng lại texture staging) |
+| Nén phần mềm MFT 1080p | 8,51 ms tường, **32,81 ms CPU/khung** (~3,9 luồng) | — |
+| Nén phần cứng QuickSync 1080p60 | không dùng | **3,47 ms CPU/khung**, giữ 60 khung/giây (180/180 gói) |
+| Tổng CPU chụp + nén mỗi khung | ~37,6 ms | **~8,3 ms** (giảm khoảng 4,5 lần) |
+
+Điều kiện đo: ảnh tổng hợp (texture D3D tự tạo / NV12 tự tạo), cùng một lần chạy, `--release`;
+CPU là thời gian CPU của cả tiến trình qua `GetProcessTimes`, không phải %CPU của Task Manager.
+Chưa đo được với DDA thật trong phiên này (`DuplicateOutput: Access is denied`).
+
+**Quyết định:**
+1. `pipeline::Nv12Reader`: giữ lại texture staging D3D11 và bộ đệm đích giữa các khung, không tạo
+   texture staging mới mỗi khung; `DxgiCapture::read_nv12_into` dùng nó. Chuyển BGRA → NV12 bằng
+   SSE2 cho mặt phẳng Y (`pmaddwd`, 4 điểm ảnh mỗi vòng, không tràn 16 bit), U/V giữ nguyên cách
+   lấy mẫu cũ để màu không đổi. Có test đối chiếu từng byte với bản scalar tham chiếu, kể cả khi
+   hàng có `pitch` lớn hơn chiều rộng.
+2. `encode::HwH264Encoder`: MFT mã hoá **phần cứng bất đồng bộ** (QuickSync/NVENC/AMF), mở khoá
+   `MF_TRANSFORM_ASYNC_UNLOCK`, đặt `CODECAPI_AVEncCommonLowLatency`, 0 B-frame, 1 khung tham
+   chiếu, GlobalLowDelayVBR. Điều khiển bằng sự kiện `METransformNeedInput`/`METransformHaveOutput`
+   qua `GetEvent(MF_EVENT_FLAG_NO_WAIT)` (không bao giờ chặn vô hạn), xử lý
+   `MF_E_TRANSFORM_STREAM_CHANGE`.
+3. `encode::HwEncodeWorker`: bộ nén phần cứng chạy ở luồng riêng; luồng gửi chỉ đẩy khung mới nhất
+   (hàng đợi 2 khung, khung cũ bị bỏ) và lấy gói đã nén, nên **không cộng độ trễ nén vào luồng
+   gửi**. Có bể đệm NV12 tái sử dụng (không cấp phát 3 MB mỗi khung).
+4. Nếu không có bộ nén phần cứng hoặc khởi tạo quá 5 giây: quay lại `MfH264Encoder` phần mềm như
+   trước. Lý do chọn bộ nén được ghi vào `%TEMP%\TwinScreen-encoder.log`.
+5. `send_encoded_packet` dùng chung cho hai đường; giảm cấp phát header bằng `Vec::with_capacity`.
+
+**Kiểm chứng:** `hw_encode_worker_encodes_synthetic_frames` chạy trong gate: 40/40 gói do QuickSync
+tạo ra được bộ giải mã độ trễ thấp OpenH264 của máy nhận giải mã thành công (dòng bit có SPS/PPS
+kèm IDR), và không có gói nào bị chặn.
+[CẦN NGƯỜI TEST] hai máy: CPU/RAM thật trong Task Manager khi xem video 1080p60 ở máy phụ; nhiệt
+độ/quạt máy chính; hình có bị giật khi mạng yếu không; log `%TEMP%\TwinScreen-encoder.log` xem có
+dòng "khong dung bo nen phan cung" không.

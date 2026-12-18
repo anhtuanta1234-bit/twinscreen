@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Interface;
 
+use crate::pipeline::Nv12Reader;
 use crate::traits::{
     BackendError, BackendResult, CaptureBackend, FrameMeta, FramePayload, VideoFrame,
 };
@@ -25,6 +26,7 @@ pub struct DxgiCapture {
     height: u32,
     origin_x: i32,
     origin_y: i32,
+    nv12_reader: Nv12Reader,
 }
 
 impl DxgiCapture {
@@ -158,7 +160,19 @@ impl DxgiCapture {
             height,
             origin_x,
             origin_y,
+            nv12_reader: Nv12Reader::new(),
         })
+    }
+
+    /// Đọc texture chụp được sang NV12, dùng lại texture staging đã cấp.
+    /// `out` được giữ dung lượng giữa các khung để không cấp phát 3 MB mỗi khung.
+    pub fn read_nv12_into(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        out: &mut Vec<u8>,
+    ) -> BackendResult<(u32, u32)> {
+        self.nv12_reader
+            .read_into(&self.device, &self.context, texture, out)
     }
 
     fn copy_to_owned_texture(&self, resource: IDXGIResource) -> BackendResult<ID3D11Texture2D> {
