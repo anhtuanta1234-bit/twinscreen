@@ -14,7 +14,7 @@ pub mod traits;
 /// HWND của phiên bản crate `windows` mà platform dùng (app dùng bản khác nên cần kiểu này để đổi).
 pub type PlatformHwnd = windows::Win32::Foundation::HWND;
 
-pub use capture::DxgiCapture;
+pub use capture::{DxgiCapture, is_lost_error};
 pub use decode::{H264Decoder, MfH264Decoder, OpenH264Decoder};
 pub use encode::{HwEncodeWorker, HwH264Encoder, MfH264Encoder};
 pub use pipeline::{

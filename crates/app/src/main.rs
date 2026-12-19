@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use twinscreen_platform::{
     CaptureBackend, DxgiCapture, EncodeBackend, EncodedPacket, FrameMeta, FramePayload,
-    H264Decoder, HwEncodeWorker, MfH264Encoder, VideoFrame, bgra_to_nv12, read_texture_bgra,
-    run_local_loop_baseline,
+    H264Decoder, HwEncodeWorker, MfH264Encoder, VideoFrame, bgra_to_nv12, is_lost_error,
+    read_texture_bgra, run_local_loop_baseline,
 };
 use twinscreen_proto::reassembly::Reassembler;
 use twinscreen_proto::udp::{
@@ -2016,36 +2016,51 @@ pub(crate) fn run_net_send_capture(
             Err(_) => std::thread::sleep(Duration::from_millis(150)),
         }
     }
-    let mut capture = match capture_opt {
+    let first_capture = match capture_opt {
         Some(c) => c,
         None => DxgiCapture::new().map_err(|e| e.to_string())?,
     };
-    let (cap_w, cap_h) = capture.size();
-    let scale = (max_long_edge as f32 / cap_w.max(cap_h) as f32).min(1.0);
-    let w = (((cap_w as f32 * scale) as u32) & !1).max(2);
-    let h = (((cap_h as f32 * scale) as u32) & !1).max(2);
-    // Ưu tiên bộ nén phần cứng (QuickSync/NVENC/AMF): đo trên máy phát triển,
-    // 1080p60 tốn 3,5 ms CPU/khung so với 32,8 ms của bộ nén phần mềm. Bộ nén
-    // phần cứng chạy ở luồng riêng nên không cộng độ trễ vào luồng gửi.
-    // Không có phần cứng thì quay lại bộ nén phần mềm của Windows.
-    let mut hw_encoder = match HwEncodeWorker::start(w, h, fps.max(1), bitrate_bps) {
-        Ok(worker) => Some(worker),
-        Err(e) => {
-            write_encoder_note(&format!("khong dung bo nen phan cung: {e}"));
-            None
-        }
+    let (mut cap_w, mut cap_h) = first_capture.size();
+    let dims_for = |cw: u32, ch: u32| -> (u32, u32) {
+        let scale = (max_long_edge as f32 / cw.max(ch) as f32).min(1.0);
+        (
+            (((cw as f32 * scale) as u32) & !1).max(2),
+            (((ch as f32 * scale) as u32) & !1).max(2),
+        )
     };
-    let mut encoder = if hw_encoder.is_some() {
-        None
-    } else {
-        Some(MfH264Encoder::new(w, h, fps.max(1), bitrate_bps).map_err(|e| e.to_string())?)
-    };
+    let (mut w, mut h) = dims_for(cap_w, cap_h);
+    // Tạo bộ nén cho kích thước đầu ra. Ưu tiên bộ nén phần cứng
+    // (QuickSync/NVENC/AMF): đo trên máy phát triển, 1080p60 tốn 3,5 ms
+    // CPU/khung so với 32,8 ms của bộ nén phần mềm. Bộ nén phần cứng chạy ở
+    // luồng riêng nên không cộng độ trễ vào luồng gửi; không có phần cứng thì
+    // quay lại bộ nén phần mềm của Windows.
+    let start_encoders =
+        |ew: u32, eh: u32| -> Result<(Option<HwEncodeWorker>, Option<MfH264Encoder>), String> {
+            match HwEncodeWorker::start(ew, eh, fps.max(1), bitrate_bps) {
+                Ok(worker) => Ok((Some(worker), None)),
+                Err(e) => {
+                    write_encoder_note(&format!("khong dung bo nen phan cung: {e}"));
+                    Ok((
+                        None,
+                        Some(
+                            MfH264Encoder::new(ew, eh, fps.max(1), bitrate_bps)
+                                .map_err(|e| e.to_string())?,
+                        ),
+                    ))
+                }
+            }
+        };
+    let (mut hw_encoder, mut encoder) = start_encoders(w, h)?;
+    let mut capture: Option<DxgiCapture> = Some(first_capture);
+    let mut capture_created_at = std::time::Instant::now();
+    let mut next_capture_retry = std::time::Instant::now();
+    let mut capture_backoff_ms: u64 = 50;
+    let mut huge_log_at = std::time::Instant::now() - Duration::from_secs(10);
     let mut sent_frames: u32 = 0;
     let mut sent_packets: u32 = 0;
     let max_payload = UDP_MAX_TOTAL - 27 - 16;
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
-    let mut capture_retries: u32 = 0;
     let mut org_x: i32 = 0;
     let mut org_y: i32 = 0;
     let origin_state = std::sync::Arc::new(std::sync::Mutex::new((
@@ -2079,6 +2094,7 @@ pub(crate) fn run_net_send_capture(
     let mut win_start = std::time::Instant::now();
     let mut win_sent_base: u32 = 0;
     let mut win_captured: u32 = 0;
+    let mut solid_sent = false;
     while sent_frames < max_frames
         && !cancel.load(std::sync::atomic::Ordering::Relaxed)
         && (seconds == 0 || std::time::Instant::now() < deadline)
@@ -2095,72 +2111,150 @@ pub(crate) fn run_net_send_capture(
         }
         // Không chờ nhịp cố định: AcquireNextFrame đã chờ tới khung kế tiếp của
         // màn hình (tối đa 16 ms), nên gửi ngay khi có khung.
-        let frame_opt = match capture.next_frame() {
-            Ok(f) => f,
-            Err(e) => {
-                // Mất quyền chụp (thường do driver nạp lại màn hình ảo): tạo lại capture rồi đi tiếp.
-                if e.to_string().contains("TS-CAP-008") && capture_retries < 6 {
-                    capture_retries += 1;
-                    std::thread::sleep(Duration::from_millis(400));
-                    if let Ok(c) = DxgiCapture::new_virtual_output() {
-                        capture = c;
-                    } else if let Ok(c) = DxgiCapture::new() {
-                        capture = c;
+        let mut frame_opt: Option<VideoFrame> = None;
+        if capture.is_some() {
+            let res = match capture.as_mut() {
+                Some(cap) => cap.next_frame(),
+                None => Ok(None),
+            };
+            match res {
+                Ok(f) => frame_opt = f,
+                Err(e) if is_lost_error(&e) => {
+                    // Mất quyền chụp (driver màn hình ảo nạp lại, đổi độ phân giải,
+                    // keyed mutex bị bỏ): NHẢ NGAY đối tượng cũ trước khi tạo lại —
+                    // giữ nó sống trong lúc tạo cái mới có thể khiến Desktop
+                    // Duplication mới cũng lỗi ACCESS_LOST. Không giới hạn số lần
+                    // thử: phiên chỉ dừng khi người dùng bấm dừng hoặc Esc.
+                    if huge_log_at.elapsed() >= Duration::from_secs(1) {
+                        write_encoder_note(&format!("mat quyen chup - tao lai: {e}"));
+                        huge_log_at = std::time::Instant::now();
                     }
-                    continue;
+                    capture = None;
+                    // Nếu capture vừa tạo xong đã mất quyền ngay (topology chưa
+                    // ổn định) thì lùi nhịp tăng dần thay vì tạo/huỷ thiết bị D3D
+                    // liên tục gây quay CPU và giật cục.
+                    if capture_created_at.elapsed() < Duration::from_secs(1) {
+                        next_capture_retry =
+                            std::time::Instant::now() + Duration::from_millis(capture_backoff_ms);
+                        capture_backoff_ms = (capture_backoff_ms * 2).min(1000);
+                    } else {
+                        next_capture_retry = std::time::Instant::now();
+                        capture_backoff_ms = 50;
+                    }
+                    frame_opt = None;
                 }
-                return Err(e.to_string());
+                Err(e) => return Err(e.to_string()),
             }
-        };
+        } else if std::time::Instant::now() >= next_capture_retry {
+            match DxgiCapture::new_virtual_output().or_else(|_| DxgiCapture::new()) {
+                Ok(c) => {
+                    let (nw, nh) = c.size();
+                    if nw != cap_w || nh != cap_h {
+                        cap_w = nw;
+                        cap_h = nh;
+                        let (nw_out, nh_out) = dims_for(nw, nh);
+                        if nw_out != w || nh_out != h {
+                            let (new_hw, new_soft) = start_encoders(nw_out, nh_out)?;
+                            hw_encoder = new_hw;
+                            encoder = new_soft;
+                            w = nw_out;
+                            h = nh_out;
+                            last_nv12 = None;
+                            nv12_buf.clear();
+                        }
+                    }
+                    write_encoder_note(&format!(
+                        "da tao lai capture sau mat quyen ({cap_w}x{cap_h}, gui {w}x{h})"
+                    ));
+                    force_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
+                    capture = Some(c);
+                    capture_created_at = std::time::Instant::now();
+                }
+                Err(_) => {
+                    next_capture_retry =
+                        std::time::Instant::now() + Duration::from_millis(capture_backoff_ms);
+                    capture_backoff_ms = (capture_backoff_ms * 2).min(400);
+                }
+            }
+        } else {
+            // Đang chờ màn hình ảo ổn định lại: ngủ ngắn, không quay vòng CPU.
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let nv12 = match frame_opt {
             Some(frame) => {
                 idle_since = std::time::Instant::now();
                 win_captured += 1;
                 org_x = frame.meta.output_origin_x;
                 org_y = frame.meta.output_origin_y;
-                if w == cap_w && h == cap_h {
-                    match &frame.payload {
-                        FramePayload::GpuTexture(tex) => {
-                            capture
-                                .read_nv12_into(tex, &mut nv12_buf)
-                                .map_err(|e| e.to_string())?;
-                            std::mem::take(&mut nv12_buf)
+                let read: Result<Vec<u8>, String> = match (capture.as_mut(), &frame.payload) {
+                    (Some(cap), FramePayload::GpuTexture(tex)) => {
+                        if w == cap_w && h == cap_h {
+                            cap.read_nv12_into(tex, &mut nv12_buf)
+                                .map(|_| std::mem::take(&mut nv12_buf))
+                                .map_err(|e| e.to_string())
+                        } else {
+                            match read_texture_bgra(cap.device(), cap.context(), tex) {
+                                Ok((bgra, _, _)) => {
+                                    let bgra = scale_bgra(&bgra, cap_w, cap_h, w, h);
+                                    bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
                         }
-                        FramePayload::Cpu(b) => bgra_to_nv12(b, w, h).map_err(|e| e.to_string())?,
                     }
-                } else {
-                    let bgra = match &frame.payload {
-                        FramePayload::GpuTexture(tex) => {
-                            read_texture_bgra(capture.device(), capture.context(), tex)
-                                .map_err(|e| e.to_string())?
-                                .0
+                    (_, FramePayload::Cpu(b)) => {
+                        if w == cap_w && h == cap_h {
+                            bgra_to_nv12(b, w, h).map_err(|e| e.to_string())
+                        } else {
+                            let bgra = scale_bgra(b, cap_w, cap_h, w, h);
+                            bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())
                         }
-                        FramePayload::Cpu(b) => b.clone(),
-                    };
-                    let bgra = scale_bgra(&bgra, cap_w, cap_h, w, h);
-                    bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())?
+                    }
+                    (None, _) => Err("TS-CAP-008 capture vừa mất".to_string()),
+                };
+                match read {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Thiết bị D3D bị gỡ/đặt lại giữa chừng: tạo lại capture
+                        // thay vì kết thúc cả phiên.
+                        if capture.take().is_some() {
+                            if huge_log_at.elapsed() >= Duration::from_secs(1) {
+                                write_encoder_note(&format!(
+                                    "doc khung loi - tao lai capture: {e}"
+                                ));
+                                huge_log_at = std::time::Instant::now();
+                            }
+                            next_capture_retry = std::time::Instant::now();
+                            capture_backoff_ms = 50;
+                            continue;
+                        }
+                        return Err(e);
+                    }
                 }
             }
             None => {
                 if let Some(prev) = &last_nv12
                     && last_sent_at.elapsed() >= Duration::from_secs(2)
                 {
-                    // Màn hình đứng yên: phát lại khung tĩnh để giữ phiên sống ở máy nhận.
+                    // Màn hình đứng yên (hoặc đang tạo lại capture): phát lại khung
+                    // tĩnh để giữ phiên sống ở máy nhận.
                     prev.clone()
                 } else if last_nv12.is_none()
+                    && capture.is_some()
                     && idle_since.elapsed() > Duration::from_secs(3)
-                    && capture_retries < 6
                 {
-                    capture_retries += 1;
+                    // Màn hình ảo chưa gửi khung khởi tạo nào: tạo lại capture.
                     idle_since = std::time::Instant::now();
-                    if let Ok(c) = DxgiCapture::new_virtual_output() {
-                        capture = c;
-                    } else if let Ok(c) = DxgiCapture::new() {
-                        capture = c;
-                    }
+                    capture = None;
+                    next_capture_retry = std::time::Instant::now();
+                    capture_backoff_ms = 50;
                     continue;
-                } else if last_nv12.is_none() && capture_retries >= 6 {
+                } else if last_nv12.is_none()
+                    && !solid_sent
+                    && idle_since.elapsed() > Duration::from_secs(8)
+                {
                     // Màn hình ảo không gửi frame khởi tạo: tự tạo khung nền tối để có hình ngay.
+                    solid_sent = true;
                     let mut solid = vec![128u8; (w * h * 3 / 2) as usize];
                     solid[..(w * h) as usize].fill(32);
                     solid
@@ -2190,6 +2284,16 @@ pub(crate) fn run_net_send_capture(
             keyframe: force_keyframe.swap(false, std::sync::atomic::Ordering::Relaxed)
                 || sent_frames.is_multiple_of(120),
         };
+        if hw_encoder.as_ref().is_some_and(|worker| !worker.alive()) {
+            // Luồng nén phần cứng đã thoát (panic): khởi tạo lại cả hai bộ
+            // nén cho kích thước hiện tại thay vì gửi khung vào khoảng không.
+            write_encoder_note("luong nen phan cung da dung - khoi tao lai");
+            let (new_hw, new_soft) = start_encoders(w, h)?;
+            hw_encoder = new_hw;
+            encoder = new_soft;
+            nv12_buf = nv12;
+            continue;
+        }
         if let Some(worker) = &mut hw_encoder {
             // Chỉ đưa khung mới nhất vào bộ nén; khung đang chờ bị thay thế nếu
             // bộ nén chậm hơn nhịp chụp, nhờ vậy độ trễ không tăng.

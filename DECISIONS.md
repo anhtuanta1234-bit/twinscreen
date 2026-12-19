@@ -1008,3 +1008,57 @@ sang bên máy phụ thì còn bị ẩn nhẹ xuống dưới màn hình sau đ
   có `fit window 0,0 1920x1080`, vẽ khung NV12 64×64 bằng GPU, `rendered=true`.
 - Cảm giác mượt/độ trễ con trỏ, việc kéo cửa sổ sang máy phụ trên hai laptop WiFi thật:
   **[CẦN NGƯỜI TEST]**.
+
+## D048 — Hết lỗi TS-CAP-008 kết thúc phiên, đường chụp nhẹ hơn một nửa
+
+**Yêu cầu:** "XONG (lỗi): lỗi backend: TS-CAP-008 access lost: The keyed mutex was abandoned.
+(0x887A0026)" — fix triệt để sạch lỗi; cải thiện lần cuối thật mượt, phản hồi màn hình cực nhạy;
+fix từng ít một, test đi test lại.
+
+**Nguyên nhân tìm thấy trong mã:**
+1. `run_net_send_capture` chỉ thử tạo lại capture tối đa 6 lần rồi **kết thúc cả phiên** khi gặp
+   `TS-CAP-008` (lỗi này là trạng thái bình thường của Desktop Duplication khi driver màn hình ảo
+   nạp lại, đổi độ phân giải/topology, hoặc keyed mutex bị bỏ — không phải lỗi chí mạng).
+2. Khi tạo lại, đối tượng `DxgiCapture` cũ vẫn còn sống tới khi phép gán xong (`capture = c` gán
+   sau khi tạo mới xong): hai đối tượng cùng giữ quyền duplication trên một đầu ra có thể khiến
+   cái mới cũng lỗi `ACCESS_LOST` ngay.
+3. Sau hết 6 lần thử, mã cũ tự tạo khung nền tối và coi như "có hình" — che mất lỗi thật.
+4. `ReleaseFrame()` lỗi (kể cả mất quyền lúc nhả) bị báo mã khác và làm chết vòng gửi.
+5. Mỗi khung, `copy_to_owned_texture` lại gọi `CreateTexture2D` mới trên GPU rồi mới copy —
+   cấp phát GPU liên tục mỗi khung.
+6. Nếu kích thước màn hình ảo đổi sau khi mất quyền, bộ nén vẫn giữ kích thước cũ (khung bị
+   cắt/sai tỉ lệ hoặc đứng hình).
+7. Bộ nén phần cứng: lỗi `poll` chỉ ngủ 5 ms rồi lặp lại trên cùng đối tượng MFT đã chết —
+   hình đứng im lặng; luồng nén chết (panic) cũng không ai phát hiện.
+8. Đường đổi màu BGRA→NV12 trên CPU tốn ~5,9 ms/khung 1080p (UV scalar + Y SSE2 4 điểm/vòng),
+   chiếm hơn 1/3 ngân sách 16,7 ms của 60 fps — đo breakdown bằng test mới trước khi sửa.
+
+**Quyết định:**
+1. Capture thành `Option<DxgiCapture>`: gặp `TS-CAP-008` (kể cả `DEVICE_REMOVED`/`DEVICE_RESET`)
+   thì **nhả ngay đối tượng cũ**, thử tạo lại không giới hạn số lần với nhịp lùi tăng dần
+   (50→1000 ms khi hỏng liên tiếp trong 1 giây đầu, tránh quay CPU); phiên chỉ dừng khi người
+   dùng bấm dừng/Esc. Trong lúc chờ tạo lại vẫn phát khung tĩnh cuối để hình không nháy đen.
+2. `ReleaseFrame()` lỗi mất quyền cũng quy về `TS-CAP-008` để đi cùng đường phục hồi.
+3. Texture đích để copy khung dùng lại giữa các khung cùng kích thước/định dạng.
+4. Capture mới có kích thước khác: tính lại kích thước gửi, khởi tạo lại bộ nén cho đúng cỡ,
+   xoá khung tĩnh cũ, ép IDR cho khung đầu.
+5. Khung nền tối chỉ tự tạo sau 8 giây không có khung nào (một lần duy nhất), không còn dùng
+   để che lỗi lặp lại.
+6. Bộ nén phần cứng (`HwEncodeWorker`): vòng ngoài tự tạo lại MFT khi `poll` lỗi, ép IDR cho
+   khung đầu qua bộ nén mới; thêm cờ `alive()` để vòng gửi khởi tạo lại nếu luồng chết.
+7. Tối ưu đổi màu: UV bằng SSE2 (8 điểm ảnh/vòng), Y bằng AVX2 khi CPU hỗ trợ (16 điểm/vòng,
+   rơi về SSE2/scalar) — cả hai trùng từng byte với bản tham chiếu scalar (test hiện có).
+   `bgra_to_nv12` (đường dự phòng CPU) dùng chung đường SSE2/AVX2 này thay vì vòng scalar riêng.
+
+**Kiểm chứng trên máy phát triển (i5-1135G7, Iris Xe, release):**
+- Breakdown trước khi tối ưu UV/Y: chuyển đổi 5,89 ms (Y 3,86 + UV 1,28), toàn bộ đọc
+  texture→NV12 7,79–7,90 ms/khung.
+- Sau tối ưu: chuyển đổi **1,87 ms**, toàn bộ đọc texture→NV12 **3,77 ms/khung** (đo 3 lần,
+  copy+map GPU/CPU còn ~2,0–2,6 ms là phần không tránh được của đường đọc về RAM).
+- Bench bộ nén phần cứng 1080p: 178 gói / 2,99 s (~60 fps), 3,82 ms CPU/khung.
+- Test cửa sổ thật `display_renders_synthetic_frames` qua; log `fit window 0,0 1920x1080`,
+  `rendered=true`.
+- Toàn bộ test + clippy + fmt + release + kiểm `.exe` một file: xanh.
+- Chạy thật hai laptop WiFi khi driver màn hình ảo nạp lại/đổi độ phân giải giữa phiên
+  (đúng kịch bản gây TS-CAP-008): **[CẦN NGƯỜI TEST]** — máy dev bị phiên desktop từ chối
+  DuplicateOutput nên không tự đo được vòng tạo-lại-capture thật.

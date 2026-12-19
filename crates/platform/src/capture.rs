@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice,
-    IDXGIOutput1, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1, IDXGIResource,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Interface;
@@ -17,6 +17,33 @@ use crate::pipeline::Nv12Reader;
 use crate::traits::{
     BackendError, BackendResult, CaptureBackend, FrameMeta, FramePayload, VideoFrame,
 };
+
+/// Ghi chú chẩn đoán của đường chụp vào `%TEMP%\TwinScreen-capture.log`.
+fn cap_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("TwinScreen-capture.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Lỗi này có nghĩa Desktop Duplication đã mất quyền (đổi độ phân giải, đổi
+/// topology, driver màn hình ảo nạp lại, keyed mutex bị bỏ) và phải TẠO LẠI
+/// đối tượng capture thay vì kết thúc phiên.
+fn is_lost_code(code: windows::core::HRESULT) -> bool {
+    code == DXGI_ERROR_ACCESS_LOST
+        || code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+}
+
+/// Lỗi chụp có thể phục hồi bằng cách tạo lại `DxgiCapture` (giữ phiên sống).
+pub fn is_lost_error(e: &BackendError) -> bool {
+    e.to_string().contains("TS-CAP-008")
+}
 
 pub struct DxgiCapture {
     dup: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
@@ -27,6 +54,10 @@ pub struct DxgiCapture {
     origin_x: i32,
     origin_y: i32,
     nv12_reader: Nv12Reader,
+    /// Texture đích dùng lại giữa các khung: trước đây mỗi khung lại gọi
+    /// `CreateTexture2D` (cấp phát GPU mới) rồi mới copy, tốn thêm thời gian
+    /// và tạo rác GPU đều đặn. `(texture, (rộng, cao, định dạng))`.
+    owned: Option<(ID3D11Texture2D, (u32, u32, u32))>,
 }
 
 impl DxgiCapture {
@@ -49,18 +80,7 @@ impl DxgiCapture {
     // mode: 0 = đầu ra đầu của adapter mặc định, 1 = đầu ra cuối của adapter mặc định,
     //       2 = đầu ra màn hình ảo trên mọi adapter (rơi về đầu ra đầu khi không thấy).
     fn new_inner(mode: u8) -> BackendResult<Self> {
-        let caplog = |msg: &str| {
-            use std::io::Write;
-            let path = std::env::temp_dir().join("TwinScreen-capture.log");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(path)
-            {
-                let _ = writeln!(f, "{msg}");
-            }
-        };
-        caplog(&format!("new_inner mode={mode}"));
+        cap_log(&format!("new_inner mode={mode}"));
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .map_err(|e| BackendError::Message(format!("TS-CAP-001 COM init: {e}")))?;
@@ -102,7 +122,7 @@ impl DxgiCapture {
                 Err(_) => break,
             }
         }
-        caplog(&format!("default adapter outputs={}", outputs.len()));
+        cap_log(&format!("default adapter outputs={}", outputs.len()));
         if outputs.is_empty() {
             return Err(BackendError::Message(
                 "TS-CAP-003 không có output nào".into(),
@@ -110,7 +130,7 @@ impl DxgiCapture {
         }
         for o in &outputs {
             if let Ok(d) = unsafe { o.GetDesc() } {
-                caplog(&format!(
+                cap_log(&format!(
                     "output coords=({},{})-({},{}) attached={}",
                     d.DesktopCoordinates.left,
                     d.DesktopCoordinates.top,
@@ -161,6 +181,7 @@ impl DxgiCapture {
             origin_x,
             origin_y,
             nv12_reader: Nv12Reader::new(),
+            owned: None,
         })
     }
 
@@ -175,24 +196,54 @@ impl DxgiCapture {
             .read_into(&self.device, &self.context, texture, out)
     }
 
-    fn copy_to_owned_texture(&self, resource: IDXGIResource) -> BackendResult<ID3D11Texture2D> {
+    /// Sao chép khung đang giữ sang texture riêng để `ReleaseFrame()` được gọi
+    /// ngay (không giữ khóa của Desktop Duplication). Texture đích được dùng
+    /// lại giữa các khung cùng kích thước/định dạng.
+    fn copy_to_owned_texture(&mut self, resource: IDXGIResource) -> BackendResult<ID3D11Texture2D> {
         let src: ID3D11Texture2D = resource
             .cast()
             .map_err(|e| BackendError::Message(format!("TS-CAP-006 cast texture: {e}")))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src.GetDesc(&mut desc) };
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = Default::default();
-        desc.CPUAccessFlags = Default::default();
-        desc.MiscFlags = Default::default();
+        let key = (desc.Width, desc.Height, desc.Format.0 as u32);
+        let reuse = self.owned.as_ref().is_some_and(|(_, k)| *k == key);
+        if !reuse {
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = Default::default();
+            desc.CPUAccessFlags = Default::default();
+            desc.MiscFlags = Default::default();
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
 
-        let mut dst: Option<ID3D11Texture2D> = None;
-        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut dst)) }
-            .map_err(|e| BackendError::Message(format!("TS-CAP-006 CreateTexture2D: {e}")))?;
-        let dst =
-            dst.ok_or_else(|| BackendError::Message("TS-CAP-006 missing dst texture".into()))?;
+            let mut dst: Option<ID3D11Texture2D> = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut dst)) }
+                .map_err(|e| BackendError::Message(format!("TS-CAP-006 CreateTexture2D: {e}")))?;
+            let dst =
+                dst.ok_or_else(|| BackendError::Message("TS-CAP-006 missing dst texture".into()))?;
+            self.owned = Some((dst, key));
+        }
+        let dst = self
+            .owned
+            .as_ref()
+            .map(|(t, _)| t.clone())
+            .ok_or_else(|| BackendError::Message("TS-CAP-006 missing dst texture".into()))?;
         unsafe { self.context.CopyResource(&dst, &src) };
         Ok(dst)
+    }
+
+    /// Nhả frame đang giữ. Lỗi mất quyền khi nhả cũng là `TS-CAP-008` để vòng
+    /// gửi tạo lại capture thay vì kết thúc phiên.
+    fn release_frame(&self) -> BackendResult<()> {
+        match unsafe { self.dup.ReleaseFrame() } {
+            Ok(()) => Ok(()),
+            Err(e) if is_lost_code(e.code()) => {
+                cap_log(&format!("release access lost: {e}"));
+                Err(BackendError::Message(format!(
+                    "TS-CAP-008 access lost (release): {e}"
+                )))
+            }
+            Err(e) => Err(BackendError::Message(format!("TS-CAP-007 release: {e}"))),
+        }
     }
 }
 
@@ -205,7 +256,11 @@ impl CaptureBackend for DxgiCapture {
             if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 return Ok(None);
             }
-            if e.code() == DXGI_ERROR_ACCESS_LOST {
+            // Mất quyền chụp (đổi độ phân giải/topology, driver màn hình ảo nạp
+            // lại, keyed mutex bị bỏ) hoặc thiết bị bị gỡ/đặt lại: báo mã phục
+            // hồi được để vòng gửi tạo lại capture và tiếp tục phiên.
+            if is_lost_code(e.code()) {
+                cap_log(&format!("acquire access lost: {e}"));
                 return Err(BackendError::Message(format!(
                     "TS-CAP-008 access lost: {e}"
                 )));
@@ -214,8 +269,7 @@ impl CaptureBackend for DxgiCapture {
         }
 
         let Some(resource) = resource else {
-            unsafe { self.dup.ReleaseFrame() }
-                .map_err(|e| BackendError::Message(format!("TS-CAP-007 release: {e}")))?;
+            self.release_frame()?;
             return Ok(None);
         };
 
@@ -226,8 +280,7 @@ impl CaptureBackend for DxgiCapture {
                 return Err(e);
             }
         };
-        unsafe { self.dup.ReleaseFrame() }
-            .map_err(|e| BackendError::Message(format!("TS-CAP-007 release: {e}")))?;
+        self.release_frame()?;
 
         let ts = info.LastPresentTime;
         let pp = info.PointerPosition;

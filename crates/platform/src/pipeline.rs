@@ -57,30 +57,9 @@ pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32) -> BackendResult<Vec<u
         )));
     }
     let mut out = vec![0u8; w * h * 3 / 2];
-    let (y_plane, uv_plane) = out.split_at_mut(w * h);
-    for row in 0..h {
-        for col in 0..w {
-            let i = (row * w + col) * 4;
-            let b = bgra[i] as i32;
-            let g = bgra[i + 1] as i32;
-            let r = bgra[i + 2] as i32;
-            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_plane[row * w + col] = y.clamp(0, 255) as u8;
-        }
-    }
-    for row in (0..h).step_by(2) {
-        for col in (0..w).step_by(2) {
-            let i = (row * w + col) * 4;
-            let b = bgra[i] as i32;
-            let g = bgra[i + 1] as i32;
-            let r = bgra[i + 2] as i32;
-            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            let uv = (row / 2) * w + col;
-            uv_plane[uv] = u.clamp(0, 255) as u8;
-            uv_plane[uv + 1] = v.clamp(0, 255) as u8;
-        }
-    }
+    // Dùng chung đường SSE2 với `Nv12Reader` (đã được test trùng từng byte với
+    // bản tham chiếu scalar). Đường CPU chỉ còn là dự phòng nhưng vẫn nhanh.
+    unsafe { bgra_pitch_to_nv12_into(bgra.as_ptr(), w * 4, w, h, &mut out) };
     Ok(out)
 }
 
@@ -374,15 +353,77 @@ pub unsafe fn bgra_pitch_to_nv12_into(
 #[inline]
 unsafe fn y_row(src: *const u8, dst: *mut u8, w: usize) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("sse2") {
-        unsafe { y_row_sse2(src, dst, w) };
-        return;
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { y_row_avx2(src, dst, w) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            unsafe { y_row_sse2(src, dst, w) };
+            return;
+        }
     }
     unsafe { y_row_scalar(src, dst, w) };
 }
 
+/// Hàng Y bằng AVX2: 16 điểm ảnh mỗi vòng (mỗi thanh ghi 256-bit giữ 8 điểm
+/// ảnh BGRA). Kết quả trùng từng byte với `y_row_scalar`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn y_row_avx2(src: *const u8, dst: *mut u8, w: usize) {
+    use core::arch::x86_64::*;
+    let mask = _mm256_set1_epi32(0xff);
+    let cb = _mm256_set1_epi32(25);
+    let cg = _mm256_set1_epi32(129);
+    let cr = _mm256_set1_epi32(66);
+    let round = _mm256_set1_epi32(128);
+    let sixteen = _mm256_set1_epi32(16);
+    let y8 = |p: __m256i| -> __m256i {
+        let b = _mm256_and_si256(p, mask);
+        let g = _mm256_and_si256(_mm256_srli_epi32(p, 8), mask);
+        let r = _mm256_and_si256(_mm256_srli_epi32(p, 16), mask);
+        let sum = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(b, cb), _mm256_madd_epi16(g, cg)),
+            _mm256_add_epi32(_mm256_madd_epi16(r, cr), round),
+        );
+        _mm256_add_epi32(_mm256_srli_epi32(sum, 8), sixteen)
+    };
+    let mut col = 0usize;
+    while col + 16 <= w {
+        let p0 = unsafe { _mm256_loadu_si256(src.add(col * 4).cast()) };
+        let p1 = unsafe { _mm256_loadu_si256(src.add(col * 4 + 32).cast()) };
+        let ya = y8(p0);
+        let yb = y8(p1);
+        // Gộp theo đúng thứ tự điểm ảnh (pack 256-bit làm theo từng làn 128-bit
+        // nên phải tách làn trước khi pack 128-bit).
+        let ya16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(ya),
+            _mm256_extracti128_si256::<1>(ya),
+        );
+        let yb16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(yb),
+            _mm256_extracti128_si256::<1>(yb),
+        );
+        let y8b = _mm_packus_epi16(ya16, yb16);
+        unsafe { _mm_storeu_si128(dst.add(col).cast(), y8b) };
+        col += 16;
+    }
+    if col < w {
+        unsafe { y_row_sse2(src.add(col * 4), dst.add(col), w - col) };
+    }
+}
+
 #[inline]
 unsafe fn uv_row(src: *const u8, dst: *mut u8, w: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        unsafe { uv_row_sse2(src, dst, w) };
+        return;
+    }
+    unsafe { uv_row_scalar(src, dst, w) };
+}
+
+unsafe fn uv_row_scalar(src: *const u8, dst: *mut u8, w: usize) {
     let mut col = 0usize;
     while col + 2 <= w {
         let p = unsafe { std::ptr::read_unaligned(src.add(col * 4).cast::<u32>()) };
@@ -396,6 +437,61 @@ unsafe fn uv_row(src: *const u8, dst: *mut u8, w: usize) {
             *dst.add(col + 1) = v.clamp(0, 255) as u8;
         }
         col += 2;
+    }
+}
+
+/// Hàng sắc U/V bằng SSE2: mỗi lần 8 điểm ảnh nguồn (4 cặp U,V, 8 byte ra).
+/// Trước đây vòng scalar xử lý từng cặp: đo thật 1080p tốn ~6,2 ms/khung đổi
+/// màu, chiếm gần nửa ngân sách 16,7 ms của 60 fps. Kết quả trùng từng byte
+/// với `uv_row_scalar` (test `bgra_pitch_to_nv12_matches_scalar_reference`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn uv_row_sse2(src: *const u8, dst: *mut u8, w: usize) {
+    use core::arch::x86_64::*;
+    // [cb, cg, cr, ca] lặp lại cho 2 điểm ảnh trong một thanh ghi.
+    let cu = _mm_setr_epi16(112, -74, -38, 0, 112, -74, -38, 0);
+    let cv = _mm_setr_epi16(-18, -94, 112, 0, -18, -94, 112, 0);
+    let zero = _mm_setzero_si128();
+    let bias = _mm_set1_epi32(128);
+    let mut col = 0usize;
+    while col + 8 <= w {
+        // Lấy 4 điểm ảnh CHẴN (0,2,4,6) từ 8 điểm ảnh nguồn.
+        let a = unsafe { _mm_loadu_si128(src.add(col * 4).cast()) };
+        let b = unsafe { _mm_loadu_si128(src.add(col * 4 + 16).cast()) };
+        let even_a = _mm_unpacklo_epi32(a, _mm_srli_si128(a, 8)); // [p0, p2, p1, p3]
+        let even_b = _mm_unpacklo_epi32(b, _mm_srli_si128(b, 8)); // [p4, p6, p5, p7]
+        let even = _mm_unpacklo_epi64(even_a, even_b); // [p0, p2, p4, p6]
+        let lo = _mm_unpacklo_epi8(even, zero); // 16-bit: p0,p2
+        let hi = _mm_unpackhi_epi8(even, zero); // 16-bit: p4,p6
+
+        // U: (112B - 74G - 38R + 128) >> 8 + 128
+        let mu_lo = _mm_madd_epi16(lo, cu);
+        let mu_hi = _mm_madd_epi16(hi, cu);
+        // V: (-18B - 94G + 112R + 128) >> 8 + 128
+        let mv_lo = _mm_madd_epi16(lo, cv);
+        let mv_hi = _mm_madd_epi16(hi, cv);
+
+        let sum_pairs = |m_lo: __m128i, m_hi: __m128i| -> __m128i {
+            let s_lo = _mm_add_epi32(m_lo, _mm_srli_si128(m_lo, 4));
+            let s_hi = _mm_add_epi32(m_hi, _mm_srli_si128(m_hi, 4));
+            // Lấy dword 0 và 2 của mỗi thanh ghi: [p0, p2, p4, p6].
+            let g_lo = _mm_shuffle_epi32::<0b10_00>(s_lo);
+            let g_hi = _mm_shuffle_epi32::<0b10_00>(s_hi);
+            _mm_unpacklo_epi64(g_lo, g_hi)
+        };
+        let u32v = _mm_srai_epi32::<8>(_mm_add_epi32(sum_pairs(mu_lo, mu_hi), bias));
+        let v32v = _mm_srai_epi32::<8>(_mm_add_epi32(sum_pairs(mv_lo, mv_hi), bias));
+        let u32v = _mm_add_epi32(u32v, bias);
+        let v32v = _mm_add_epi32(v32v, bias);
+        // 32-bit -> 16-bit -> byte (bão hòa 0..255) rồi xen kẽ U,V.
+        let u8v = _mm_packus_epi16(_mm_packs_epi32(u32v, zero), zero);
+        let v8v = _mm_packus_epi16(_mm_packs_epi32(v32v, zero), zero);
+        let uv = _mm_unpacklo_epi8(u8v, v8v);
+        unsafe { _mm_storel_epi64(dst.add(col).cast(), uv) };
+        col += 8;
+    }
+    if col < w {
+        unsafe { uv_row_scalar(src.add(col * 4), dst.add(col), w - col) };
     }
 }
 
@@ -420,9 +516,7 @@ unsafe fn y_row_sse2(src: *const u8, dst: *mut u8, w: usize) {
     let cr = _mm_set1_epi32(66);
     let round = _mm_set1_epi32(128);
     let sixteen = _mm_set1_epi32(16);
-    let mut col = 0usize;
-    while col + 4 <= w {
-        let p = unsafe { _mm_loadu_si128(src.add(col * 4).cast()) };
+    let y4 = |p: __m128i| -> __m128i {
         let b = _mm_and_si128(p, mask);
         let g = _mm_and_si128(_mm_srli_epi32(p, 8), mask);
         let r = _mm_and_si128(_mm_srli_epi32(p, 16), mask);
@@ -430,7 +524,21 @@ unsafe fn y_row_sse2(src: *const u8, dst: *mut u8, w: usize) {
             _mm_add_epi32(_mm_madd_epi16(b, cb), _mm_madd_epi16(g, cg)),
             _mm_add_epi32(_mm_madd_epi16(r, cr), round),
         );
-        let y32 = _mm_add_epi32(_mm_srli_epi32(sum, 8), sixteen);
+        _mm_add_epi32(_mm_srli_epi32(sum, 8), sixteen)
+    };
+    let mut col = 0usize;
+    // 8 điểm ảnh mỗi vòng: giảm một nửa số vòng lặp và ghi 8 byte một lần.
+    while col + 8 <= w {
+        let p0 = unsafe { _mm_loadu_si128(src.add(col * 4).cast()) };
+        let p1 = unsafe { _mm_loadu_si128(src.add(col * 4 + 16).cast()) };
+        let y16 = _mm_packs_epi32(y4(p0), y4(p1));
+        let y8 = _mm_packus_epi16(y16, y16);
+        unsafe { _mm_storel_epi64(dst.add(col).cast(), y8) };
+        col += 8;
+    }
+    while col + 4 <= w {
+        let p = unsafe { _mm_loadu_si128(src.add(col * 4).cast()) };
+        let y32 = y4(p);
         let y16 = _mm_packs_epi32(y32, y32);
         let y8 = _mm_packus_epi16(y16, y16);
         let value = _mm_cvtsi128_si32(y8) as u32;
@@ -678,6 +786,176 @@ mod tests {
         let ms2 = t2.elapsed().as_secs_f64() * 1000.0 / 5.0;
         eprintln!("BENCH read_texture_nv12 (tao moi) 1080p: {ms2:.2} ms/khung");
         assert!(ms < 500.0);
+    }
+
+    /// Tách thời gian đường đọc texture GPU->NV12 1080p thành ba phần: (1) sao
+    /// chép bằng CopyResource kèm Map/Unmap về CPU, (2) đổi BGRA->NV12 trên CPU,
+    /// (3) cả hai. Dùng để biết nút thắt thật thay vì đoán.
+    #[test]
+    #[ignore = "bench: tach thoi gian doc texture GPU -> NV12 1080p"]
+    fn bench_read_texture_breakdown_1080p() {
+        use std::hint::black_box;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+            D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+            ID3D11Texture2D,
+        };
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let (w, h) = (1920u32, 1080u32);
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .expect("D3D11CreateDevice");
+        let device = device.expect("device");
+        let context = context.expect("context");
+        let mut bg = vec![0u8; (w * h * 4) as usize];
+        for (i, b) in bg.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(2654435761) >> 13) as u8;
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bg.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }
+            .expect("CreateTexture2D");
+        let tex = tex.expect("texture");
+
+        let sdesc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&sdesc, None, Some(&mut staging)) }
+            .expect("CreateTexture2D staging");
+        let staging = staging.expect("staging");
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        const N: u32 = 20;
+        for _ in 0..3 {
+            unsafe {
+                context.CopyResource(&staging, &tex);
+                context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .unwrap();
+                context.Unmap(&staging, 0);
+            }
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..N {
+            unsafe {
+                context.CopyResource(&staging, &tex);
+                context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .unwrap();
+                black_box(mapped.pData);
+                context.Unmap(&staging, 0);
+            }
+        }
+        let copy_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+
+        let pitch = mapped.RowPitch as usize;
+        let mut src = vec![0u8; pitch * h as usize];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) & 0xff) as u8;
+        }
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            unsafe {
+                bgra_pitch_to_nv12_into(src.as_ptr(), pitch, w as usize, h as usize, &mut out)
+            };
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..N {
+            unsafe {
+                bgra_pitch_to_nv12_into(src.as_ptr(), pitch, w as usize, h as usize, &mut out)
+            };
+            black_box(&out);
+        }
+        let conv_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+
+        let mut y_plane = vec![0u8; w as usize * h as usize];
+        let t = std::time::Instant::now();
+        for _ in 0..N {
+            for row in 0..h as usize {
+                unsafe {
+                    y_row(
+                        src.as_ptr().add(row * pitch),
+                        y_plane.as_mut_ptr().add(row * w as usize),
+                        w as usize,
+                    )
+                };
+            }
+            black_box(&y_plane);
+        }
+        let y_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+
+        let mut uv_plane = vec![0u8; w as usize * h as usize / 2];
+        let t = std::time::Instant::now();
+        for _ in 0..N {
+            for row in (0..h as usize).step_by(2) {
+                unsafe {
+                    uv_row(
+                        src.as_ptr().add(row * pitch),
+                        uv_plane.as_mut_ptr().add((row / 2) * w as usize),
+                        w as usize,
+                    )
+                };
+            }
+            black_box(&uv_plane);
+        }
+        let uv_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+        eprintln!("BENCH breakdown convert: y={y_ms:.2} ms, uv={uv_ms:.2} ms");
+
+        let mut reader = Nv12Reader::new();
+        for _ in 0..3 {
+            reader.read_into(&device, &context, &tex, &mut out).unwrap();
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..N {
+            reader.read_into(&device, &context, &tex, &mut out).unwrap();
+            black_box(&out);
+        }
+        let full_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+        eprintln!(
+            "BENCH breakdown 1080p: copy+map={copy_ms:.2} ms, convert={conv_ms:.2} ms, full={full_ms:.2} ms"
+        );
+        assert!(full_ms < 500.0);
     }
 
     /// Kết quả SSE2 phải trùng từng byte với bản tham chiếu scalar, kể cả khi

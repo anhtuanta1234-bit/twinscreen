@@ -670,6 +670,7 @@ pub struct HwEncodeWorker {
     /// để khung kế tiếp phát IDR thay vì mất yêu cầu.
     pending_keyframe: bool,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -685,55 +686,91 @@ impl HwEncodeWorker {
         let (init_tx, init_rx) = sync_channel::<Result<(), String>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_thread = Arc::clone(&alive);
 
         let handle = std::thread::Builder::new()
             .name("ts-hwenc".into())
             .spawn(move || {
-                let mut enc = match HwH264Encoder::new(width, height, fps, bitrate_bps) {
-                    Ok(e) => {
-                        let _ = init_tx.send(Ok(()));
-                        e
+                struct AliveGuard(std::sync::Arc<AtomicBool>);
+                impl Drop for AliveGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Relaxed);
                     }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
+                }
+                let _alive_guard = AliveGuard(alive_thread);
+                let mut signed_in = false;
                 let mut pending: Option<(FrameMeta, Vec<u8>)> = None;
+                // Vòng ngoài: (tái) tạo bộ nén. Trước đây lỗi `poll` chỉ ngủ 5 ms
+                // rồi lặp lại trên cùng đối tượng đã chết — hình đứng im lặng tới
+                // khi người dùng dừng kết nối. Giờ tạo lại bộ nén và ép IDR cho
+                // khung đầu tiên đi qua bộ nén mới.
                 while !stop_thread.load(Ordering::Relaxed) {
-                    // Chờ 1 ms thay vì 2 ms: bộ nén phần cứng thường xong trong 2–4 ms,
-                    // nên giảm nhịp chờ là giảm thẳng độ trễ đầu ra của từng khung.
-                    if let Err(e) = enc.poll(1) {
-                        let _ = e;
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        continue;
-                    }
-                    while let Some(pkt) = enc.take_output() {
-                        if pkt_tx.try_send(pkt).is_err() {
+                    let mut enc = match HwH264Encoder::new(width, height, fps, bitrate_bps) {
+                        Ok(e) => {
+                            if !signed_in {
+                                let _ = init_tx.send(Ok(()));
+                                signed_in = true;
+                            }
+                            e
+                        }
+                        Err(e) => {
+                            if !signed_in {
+                                let _ = init_tx.send(Err(e.to_string()));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            continue;
+                        }
+                    };
+                    let mut force_idr_next = true;
+                    let mut recreate = false;
+                    while !stop_thread.load(Ordering::Relaxed) {
+                        // Chờ 1 ms thay vì 2 ms: bộ nén phần cứng thường xong trong 2–4 ms,
+                        // nên giảm nhịp chờ là giảm thẳng độ trễ đầu ra của từng khung.
+                        if enc.poll(1).is_err() {
+                            recreate = true;
                             break;
                         }
-                    }
-                    if enc.wants_input() {
-                        // Chỉ giữ khung mới nhất: bỏ khung cũ nếu luồng gửi nhanh hơn.
-                        // Cờ keyframe của khung bị bỏ phải chuyển sang khung thay thế,
-                        // nếu không yêu cầu IDR (TKRQ) của máy nhận bị mất và hình
-                        // đứng tới hết GOP.
-                        while let Ok((mut meta, buf)) = frame_rx.try_recv() {
-                            if pending.as_ref().is_some_and(|(m, _)| m.keyframe) {
-                                meta.keyframe = true;
-                            }
-                            if let Some((_, old_buf)) = pending.replace((meta, buf)) {
-                                let _ = recycle_tx.try_send(old_buf);
+                        while let Some(pkt) = enc.take_output() {
+                            if pkt_tx.try_send(pkt).is_err() {
+                                break;
                             }
                         }
-                        if let Some((meta, nv12)) = pending.take() {
-                            let r = enc.submit(meta, &nv12);
-                            let _ = recycle_tx.try_send(nv12);
-                            if r.is_err() {
-                                std::thread::sleep(std::time::Duration::from_millis(2));
+                        if enc.wants_input() {
+                            // Chỉ giữ khung mới nhất: bỏ khung cũ nếu luồng gửi nhanh hơn.
+                            // Cờ keyframe của khung bị bỏ phải chuyển sang khung thay thế,
+                            // nếu không yêu cầu IDR (TKRQ) của máy nhận bị mất và hình
+                            // đứng tới hết GOP.
+                            while let Ok((mut meta, buf)) = frame_rx.try_recv() {
+                                if force_idr_next
+                                    || pending.as_ref().is_some_and(|(m, _)| m.keyframe)
+                                {
+                                    meta.keyframe = true;
+                                }
+                                if let Some((_, old_buf)) = pending.replace((meta, buf)) {
+                                    let _ = recycle_tx.try_send(old_buf);
+                                }
+                            }
+                            if let Some((meta, nv12)) = pending.take() {
+                                let submit_keyframe = meta.keyframe;
+                                match enc.submit(meta, &nv12) {
+                                    Ok(()) => force_idr_next = false,
+                                    Err(_) => {
+                                        // Đầu vào bị từ chối: nếu đó cũng là lỗi IDR
+                                        // ép buộc thì giữ cờ cho attempt kế tiếp.
+                                        let _ = submit_keyframe;
+                                        std::thread::sleep(std::time::Duration::from_millis(2));
+                                    }
+                                }
+                                let _ = recycle_tx.try_send(nv12);
                             }
                         }
                     }
+                    if !recreate {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             })
             .map_err(|e| BackendError::Message(format!("TS-ENC-160 thread: {e}")))?;
@@ -746,6 +783,7 @@ impl HwEncodeWorker {
                 free: Vec::new(),
                 pending_keyframe: false,
                 stop,
+                alive,
                 handle: Some(handle),
             }),
             Ok(Err(msg)) => {
@@ -788,6 +826,12 @@ impl HwEncodeWorker {
 
     pub fn try_recv(&self) -> Option<EncodedPacket> {
         self.rx.try_recv().ok()
+    }
+
+    /// Luồng nén còn sống hay không. `false` chỉ khi luồng đã thoát (panic hoặc
+    /// dừng) — vòng gửi dùng để khởi tạo lại bộ nén thay vì đứng hình im lặng.
+    pub fn alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
