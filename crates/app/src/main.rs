@@ -681,9 +681,10 @@ fn set_send_buffer(sock: &UdpSocket) {
     }
 }
 
-/// Đọc gói vị trí con trỏ `TSC1`: (fx, fy, hiện/ẩn, shape_id, hệ số phóng con trỏ).
-/// Gói cũ (17 byte) không có hệ số phóng thì mặc định 1.0.
-fn parse_cursor_packet(buf: &[u8]) -> Option<(f32, f32, bool, u32, f32)> {
+/// Đọc gói vị trí con trỏ `TSC1`: (fx, fy, hiện/ẩn, shape_id, hệ số phóng con trỏ,
+/// số thứ tự). Gói cũ (17/21 byte) không có hệ số phóng/số thứ tự thì lần lượt
+/// mặc định 1.0 / `None`.
+fn parse_cursor_packet(buf: &[u8]) -> Option<(f32, f32, bool, u32, f32, Option<u32>)> {
     if buf.len() < 13 || &buf[..4] != b"TSC1" {
         return None;
     }
@@ -700,7 +701,38 @@ fn parse_cursor_packet(buf: &[u8]) -> Option<(f32, f32, bool, u32, f32)> {
     } else {
         1.0
     };
-    Some((fx, fy, vis, shape, scale))
+    let seq = if buf.len() >= 25 {
+        Some(u32::from_le_bytes(buf[21..25].try_into().ok()?))
+    } else {
+        None
+    };
+    Some((fx, fy, vis, shape, scale, seq))
+}
+
+/// Lọc gói `TSC1` cũ. Máy chính gửi mỗi gói kèm số thứ tự tăng dần và gửi cùng
+/// lúc qua hai đường (cổng con trỏ riêng + cổng hình). Gói đi cổng hình có thể
+/// tới muộn sau gói mới hơn ở cổng con trỏ; nếu vẫn ghi vào trạng thái thì con
+/// trỏ nhảy lùi, nhấp nháy rồi kéo chuột chạy loạn. Chỉ nhận số thứ tự MỚI HƠN.
+/// Gói cũ không có số thứ tự (21 byte trở xuống) vẫn được nhận như trước.
+#[derive(Default)]
+struct CursorSeqGate {
+    last: std::sync::Mutex<Option<u32>>,
+}
+
+impl CursorSeqGate {
+    fn accept(&self, seq: Option<u32>) -> bool {
+        let Some(seq) = seq else {
+            return true;
+        };
+        let mut g = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        match *g {
+            Some(last) if (seq.wrapping_sub(last) as i32) <= 0 => false,
+            _ => {
+                *g = Some(seq);
+                true
+            }
+        }
+    }
 }
 
 type ShapeFrags = std::collections::HashMap<u32, Vec<Option<Vec<u8>>>>;
@@ -735,6 +767,7 @@ fn consume_cursor_datagram(
     cursor_state: &display::CursorState,
     cursor_shapes: &display::CursorShapes,
     shape_frags: &mut ShapeFrags,
+    seq_gate: &CursorSeqGate,
 ) -> bool {
     let n = data.len();
     if n >= 20 && &data[..4] == b"TSC2" {
@@ -787,10 +820,14 @@ fn consume_cursor_datagram(
         }
         return true;
     }
-    if let Some((fx, fy, vis, shape, _cursor_scale)) = parse_cursor_packet(data) {
+    if let Some((fx, fy, vis, shape, _cursor_scale, seq)) = parse_cursor_packet(data) {
         // `cursor_scale` (DPI/96 của máy chính) vẫn nằm trong gói để tương thích
         // giao thức, nhưng KHÔNG dùng để phóng con trỏ: hình con trỏ đã là điểm
         // ảnh vật lý, nhân thêm DPI là làm nó sai cỡ (xem DECISIONS D039).
+        // Gói cũ/muộn (số thứ tự ≤ gói đã nhận) bị bỏ hẳn, không ghi đè trạng thái.
+        if !seq_gate.accept(seq) {
+            return true;
+        }
         if let Ok(mut st) = cursor_state.lock() {
             *st = Some((fx, fy, vis, shape));
         }
@@ -808,6 +845,7 @@ fn spawn_cursor_receiver(
     sock: UdpSocket,
     cursor_state: display::CursorState,
     cursor_shapes: display::CursorShapes,
+    seq_gate: std::sync::Arc<CursorSeqGate>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     display_closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -829,6 +867,7 @@ fn spawn_cursor_receiver(
                         &cursor_state,
                         &cursor_shapes,
                         &mut shape_frags,
+                        &seq_gate,
                     );
                 }
                 Ok(_) => {}
@@ -942,6 +981,9 @@ pub(crate) fn run_net_recv_on_socket(
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     DISPLAY_CONNECTED.store(false, Ordering::Relaxed);
     let display = display::spawn_display(cursor_state.clone(), cursor_shapes.clone());
+    // Dùng chung cho cả hai đường nhận con trỏ (cổng con trỏ và cổng hình) để
+    // gói cũ tới muộn không ghi đè vị trí mới hơn.
+    let cursor_seq_gate = std::sync::Arc::new(CursorSeqGate::default());
     // Cổng con trỏ RIÊNG (`port+1`): gói vị trí/hình con trỏ không còn xếp hàng
     // sau hàng trăm gói hình. Không mở được thì vẫn dùng đường cũ trên cổng hình.
     let cursor_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -952,6 +994,7 @@ pub(crate) fn run_net_recv_on_socket(
                 cs,
                 cursor_state.clone(),
                 cursor_shapes.clone(),
+                std::sync::Arc::clone(&cursor_seq_gate),
                 std::sync::Arc::clone(&cursor_cancel),
                 std::sync::Arc::clone(&display.closed),
             ))
@@ -1166,6 +1209,7 @@ pub(crate) fn run_net_recv_on_socket(
                     &cursor_state,
                     &cursor_shapes,
                     &mut shape_frags,
+                    &cursor_seq_gate,
                 ) {
                     continue;
                 }
@@ -1762,6 +1806,12 @@ fn spawn_cursor_sender(
             if dpi == 0 { 1.0f32 } else { dpi as f32 / 96.0 }
         };
         let mut last: Option<(f32, f32, bool, u32)> = None;
+        // Số thứ tự gói TSC1: tăng dần, bắt đầu từ mốc thời gian thực để phiên
+        // sau (khởi động lại máy chính) không bị coi là gói cũ của phiên trước.
+        let mut seq: u32 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u32)
+            .unwrap_or(1);
         let mut last_hcursor: usize = 0;
         let mut shape_id: u32 = 0;
         let mut last_send_at = std::time::Instant::now() - Duration::from_millis(80);
@@ -1844,18 +1894,19 @@ fn spawn_cursor_sender(
             // cổng con trỏ riêng — tổng 63 byte/lần, không đáng kể.
             let keepalive = last_send_at.elapsed() >= Duration::from_millis(40);
             if changed || keepalive {
-                let mut cp = Vec::with_capacity(21);
+                seq = seq.wrapping_add(1);
+                let mut cp = Vec::with_capacity(25);
                 cp.extend_from_slice(b"TSC1");
                 cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
                 cp.extend_from_slice(&fy.clamp(0.0, 1.0).to_bits().to_le_bytes());
                 cp.push(if vis { 1 } else { 0 });
                 cp.extend_from_slice(&shape_id.to_le_bytes());
                 cp.extend_from_slice(&cursor_scale.to_le_bytes());
+                cp.extend_from_slice(&seq.to_le_bytes());
+                // Mỗi đích (cổng con trỏ riêng, cổng hình) nhận đúng một bản;
+                // bản trùng cũ chỉ làm tăng gói chứ không thêm thông tin.
                 for t in &targets {
                     let _ = sock.send_to(&cp, t);
-                }
-                if changed {
-                    let _ = sock.send_to(&cp, &cursor_target);
                 }
                 last = Some(cur);
                 last_send_at = std::time::Instant::now();
@@ -2021,6 +2072,7 @@ pub(crate) fn run_net_send_capture(
         None => DxgiCapture::new().map_err(|e| e.to_string())?,
     };
     let (mut cap_w, mut cap_h) = first_capture.size();
+    let (first_ox, first_oy) = first_capture.origin();
     let dims_for = |cw: u32, ch: u32| -> (u32, u32) {
         let scale = (max_long_edge as f32 / cw.max(ch) as f32).min(1.0);
         (
@@ -2061,11 +2113,14 @@ pub(crate) fn run_net_send_capture(
     let max_payload = UDP_MAX_TOTAL - 27 - 16;
     let mut frame_id: u32 = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
-    let mut org_x: i32 = 0;
-    let mut org_y: i32 = 0;
+    let mut org_x: i32 = first_ox;
+    let mut org_y: i32 = first_oy;
+    // Gốc thật của màn hình đang chụp (màn hình ảo nằm ở 1920,0 chứ không phải
+    // 0,0). Trước đây khởi tạo (0,0) nên tới khi có khung đầu tiên mọi gói con
+    // trỏ đều bị coi là ngoài vùng (ẩn con trỏ) và cú bấm rơi lệch.
     let origin_state = std::sync::Arc::new(std::sync::Mutex::new((
-        0i32,
-        0i32,
+        first_ox,
+        first_oy,
         cap_w as f32,
         cap_h as f32,
     )));
@@ -2162,6 +2217,12 @@ pub(crate) fn run_net_send_capture(
                             last_nv12 = None;
                             nv12_buf.clear();
                         }
+                    }
+                    let (nox, noy) = c.origin();
+                    org_x = nox;
+                    org_y = noy;
+                    if let Ok(mut st) = origin_state.lock() {
+                        *st = (org_x, org_y, cap_w as f32, cap_h as f32);
                     }
                     write_encoder_note(&format!(
                         "da tao lai capture sau mat quyen ({cap_w}x{cap_h}, gui {w}x{h})"
@@ -2625,6 +2686,17 @@ mod link_tests {
     use super::*;
 
     fn cursor_packet(fx: f32, fy: f32, vis: bool, shape: u32, scale: Option<f32>) -> Vec<u8> {
+        cursor_packet_seq(fx, fy, vis, shape, scale, None)
+    }
+
+    fn cursor_packet_seq(
+        fx: f32,
+        fy: f32,
+        vis: bool,
+        shape: u32,
+        scale: Option<f32>,
+        seq: Option<u32>,
+    ) -> Vec<u8> {
         let mut p = Vec::new();
         p.extend_from_slice(b"TSC1");
         p.extend_from_slice(&fx.to_bits().to_le_bytes());
@@ -2633,6 +2705,12 @@ mod link_tests {
         p.extend_from_slice(&shape.to_le_bytes());
         if let Some(s) = scale {
             p.extend_from_slice(&s.to_le_bytes());
+        }
+        if let Some(q) = seq {
+            if scale.is_none() {
+                p.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            p.extend_from_slice(&q.to_le_bytes());
         }
         p
     }
@@ -2647,6 +2725,7 @@ mod link_tests {
         assert!(parsed.2);
         assert_eq!(parsed.3, 7);
         assert!((parsed.4 - 1.25).abs() < 1e-5);
+        assert!(parsed.5.is_none());
     }
 
     /// Gói cũ 17 byte (chưa có hệ số phóng) vẫn phải đọc được, mặc định 1.0.
@@ -2657,6 +2736,44 @@ mod link_tests {
         let parsed = parse_cursor_packet(&p).expect("đọc được gói TSC1 cũ");
         assert!((parsed.4 - 1.0).abs() < 1e-6);
         assert_eq!(parsed.3, 3);
+        assert!(parsed.5.is_none());
+    }
+
+    /// Gói 25 byte mang số thứ tự; bộ lọc chỉ nhận gói mới hơn (kể cả khi số
+    /// thứ tự quay vòng 32-bit) và luôn nhận gói cũ không có số thứ tự.
+    #[test]
+    fn cursor_packet_seq_is_parsed_and_stale_packets_are_dropped() {
+        let p = cursor_packet_seq(0.4, 0.6, true, 5, Some(1.25), Some(100));
+        assert_eq!(p.len(), 25);
+        let parsed = parse_cursor_packet(&p).expect("đọc được gói TSC1 có số thứ tự");
+        assert_eq!(parsed.5, Some(100));
+        let gate = CursorSeqGate::default();
+        assert!(gate.accept(Some(100)));
+        assert!(!gate.accept(Some(100)), "bản trùng phải bị bỏ");
+        assert!(!gate.accept(Some(99)), "gói cũ tới muộn phải bị bỏ");
+        assert!(gate.accept(Some(101)));
+        let state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let shapes: display::CursorShapes =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut frags = ShapeFrags::new();
+        let newer = cursor_packet_seq(0.9, 0.1, true, 6, Some(1.0), Some(102));
+        let older = cursor_packet_seq(0.1, 0.1, true, 5, Some(1.0), Some(101));
+        assert!(consume_cursor_datagram(
+            &newer, &state, &shapes, &mut frags, &gate
+        ));
+        assert!(consume_cursor_datagram(
+            &older, &state, &shapes, &mut frags, &gate
+        ));
+        let got = state.lock().expect("khoá").expect("có trạng thái");
+        assert!((got.0 - 0.9).abs() < 1e-5, "gói cũ không được ghi đè");
+        assert_eq!(got.3, 6);
+        // Gói không có số thứ tự (bản cũ) vẫn được nhận.
+        assert!(gate.accept(None));
+        // Quay vòng u32: 0xFFFF_FFFF -> 0 là mới hơn.
+        let wrap_gate = CursorSeqGate::default();
+        assert!(wrap_gate.accept(Some(u32::MAX)));
+        assert!(wrap_gate.accept(Some(0)));
+        assert!(!wrap_gate.accept(Some(u32::MAX)));
     }
 
     #[test]
@@ -2689,9 +2806,12 @@ mod link_tests {
         let state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
         let shapes: display::CursorShapes =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let gate = CursorSeqGate::default();
         let mut frags = ShapeFrags::new();
         let p = cursor_packet(0.125, 0.25, true, 9, Some(1.5));
-        assert!(consume_cursor_datagram(&p, &state, &shapes, &mut frags));
+        assert!(consume_cursor_datagram(
+            &p, &state, &shapes, &mut frags, &gate
+        ));
         let got = state
             .lock()
             .expect("khoá trạng thái con trỏ")
@@ -2701,7 +2821,7 @@ mod link_tests {
         assert!(got.2);
         assert_eq!(got.3, 9);
         assert!(!consume_cursor_datagram(
-            b"TSAK", &state, &shapes, &mut frags
+            b"TSAK", &state, &shapes, &mut frags, &gate
         ));
     }
 
@@ -2720,6 +2840,7 @@ mod link_tests {
             recv,
             std::sync::Arc::clone(&state),
             shapes,
+            std::sync::Arc::new(CursorSeqGate::default()),
             std::sync::Arc::clone(&cancel),
             closed,
         );

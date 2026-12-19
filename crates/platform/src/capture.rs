@@ -306,6 +306,11 @@ impl DxgiCapture {
         (self.width, self.height)
     }
 
+    /// Gốc toạ độ desktop của output đang chụp (màn hình ảo thường ở (1920, 0)).
+    pub fn origin(&self) -> (i32, i32) {
+        (self.origin_x, self.origin_y)
+    }
+
     pub fn device(&self) -> &ID3D11Device {
         &self.device
     }

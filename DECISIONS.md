@@ -1062,3 +1062,75 @@ fix từng ít một, test đi test lại.
 - Chạy thật hai laptop WiFi khi driver màn hình ảo nạp lại/đổi độ phân giải giữa phiên
   (đúng kịch bản gây TS-CAP-008): **[CẦN NGƯỜI TEST]** — máy dev bị phiên desktop từ chối
   DuplicateOutput nên không tự đo được vòng tạo-lại-capture thật.
+
+## D049 — Con trỏ hết nhảy lùi/nhấp nháy, IDR thật qua TKRQ, không tự tắt cửa sổ hình
+
+**Yêu cầu:** "kiểm tra lại app cho tôi hiện tượng tự mất chuột nhảy lưng tung chuột, nhấp nháy,
+chuột tự chạy lung tung khắp màn, vẫn còn hiện tượng tự tắt mở app sau đó lại bật lại" (trên
+v0.2.43).
+
+**Nguyên nhân tìm thấy trong mã và đo thật:**
+1. **Bão `TKRQ` do xin IDR không có tác dụng:** cả `MfH264Encoder::force_keyframe` lẫn
+   `HwH264Encoder::force_keyframe` truyền `VARIANT::default()` (`VT_EMPTY`) vào
+   `CODECAPI_AVEncVideoForceKeyFrame`; MFT trả `E_INVALIDARG` (0x80070057), máy chính không bao
+   giờ phát IDR theo yêu cầu. Hệ quả: máy nhận tràn hàng đợi một lần là `need_keyframe` kẹt mãi,
+   bỏ mọi P-frame, xin `TKRQ` 4 lần/giây suốt phiên (log đo được 1968 lần), hình đứng và mạng bị
+   bão gói. Đo thật trên QuickSync (Iris Xe, Win11): `VT_BOOL = 1` trả `Ok` nhưng **không** phát
+   IDR; `VT_UI4 = 1` mới phát IDR ở gói kế tiếp (`nals=[9,7,8,6,5]`).
+2. **Gói `TSC1` không có số thứ tự, gửi kép:** máy chính gửi cùng một gói tới cả cổng con trỏ
+   riêng (`port+1`) lẫn cổng hình (còn gửi thêm bản dự phòng khi đổi), không có thứ tự. Gói đi
+   cổng hình (đệm lớn, xếp sau hàng loạt gói video) tới muộn hơn gói mới ở cổng con trỏ rồi ghi
+   đè vị trí/hình/ẩn-hiện cũ → con trỏ **nhảy lùi, nhấp nháy, chạy lung tung**.
+3. **`origin_state` khởi tạo (0,0):** màn hình ảo nằm ở `(1920,0)` nhưng `origin_state` (dùng cho
+   cả gửi con trỏ, ánh xạ `in_bounds`, và `inject_input`) khởi tạo `(0,0)` tới khi có khung đầu;
+   đầu phiên mọi gói con trỏ bị coi là ngoài vùng → ẩn con trỏ, cú bấm rơi lệch. Khi capture được
+   tạo lại với gốc mới thì `origin_state` không cập nhật ngay.
+4. **Vòng nhường chuột gây giật/snap-back:** hết 220–300 ms nhường quyền, luồng con trỏ lập tức
+   kéo con trỏ về đích cũ của máy chính dù máy chính chưa nhận được vị trí vừa gửi (`TSIN`), và
+   gói `TSC1` báo ẩn vài chục ms giữa lúc đang rê làm con trỏ nhấp nháy/mất.
+5. **Esc đọc toàn cục:** `GetAsyncKeyState(VK_ESCAPE)` trong `run_display_loop` đóng cửa sổ hình
+   khi bấm Esc ở **bất kỳ ứng dụng nào** trên máy nhận → màn hình mở rộng tự tắt.
+6. **HTTP nội bộ tự dừng:** `serve_http_loop` sau 30 giây không thấy cửa sổ tên `TwinScreen` thì
+   `break` (mất hết API nội bộ, giao diện như chết) và ngủ 400 ms mỗi vòng khi chờ kết nối (API
+   chậm tới 0,4 s).
+7. **Cửa sổ hình thoát sớm không đặt cờ `closed`/không log:** các nhánh lỗi tạo cửa sổ/bộ hiển
+   thị hoặc kênh hình đóng trước khung đầu làm luồng hiển thị biến mất lặng lẽ, phiên phía nhận
+   vẫn tưởng đang chạy.
+
+**Quyết định:**
+1. `force_keyframe` ở cả hai bộ nén dùng `VARIANT::from(1u32)` (`VT_UI4 = 1`), kèm giải thích và
+   số đo; bỏ test chẩn đoán tạm khỏi mã.
+2. `TSC1` nới lên **25 byte** thêm `seq: u32` (bắt đầu từ mili-giây đồng hồ hệ thống), tăng mỗi
+   gói. Máy nhận dùng chung một `CursorSeqGate` cho cả hai đường nhận (cổng con trỏ và cổng
+   hình): chỉ nhận `seq` mới hơn theo hiệu 32-bit (`wrapping_sub` dạng `i32`, chịu được quay
+   vòng); gói cũ/trùng bị bỏ hẳn. Gói 21 byte cũ (không có `seq`) vẫn được nhận như trước để
+   tương thích ngược. Bỏ lần gửi trùng: mỗi đích nhận đúng một bản mỗi lần gửi.
+3. `DxgiCapture::origin()` công khai; `origin_state` khởi tạo bằng gốc thật của capture đầu tiên
+   và cập nhật ngay khi tạo lại capture (cùng `cap_w/cap_h` mới).
+4. Luồng con trỏ máy nhận: nhường quyền 220 ms chỉ khi chưa ở chế độ nhường; neo đích cũ; khi
+   máy chính bám tới vị trí đang giữ (≤3 px) thì trả quyền ngay không nhảy; hết hạn mà máy chính
+   vẫn ở đích cũ thì giữ tại chỗ và bỏ qua đích cũ đó tới khi máy chính đổi đích thật sự (không
+   snap-back); khi gói `TSC1` báo ẩn tạm thời thì không xoá ngay quyền nhường (để tự hết hạn),
+   và trong lúc nhường quyền con trỏ luôn hiện (`cvis || local_control_active()`).
+5. Esc chỉ đóng cửa sổ hình khi cửa sổ đó đang foreground hoặc con trỏ đang nằm trên nó; Esc ở
+   ứng dụng khác không còn tác dụng.
+6. `serve_http_loop` không tự dừng nữa; vòng chờ kết nối ngủ 5 ms thay vì 400 ms.
+7. Mọi nhánh kết thúc sớm của `run_display_loop` đặt `closed = true` và ghi lý do vào
+   `TwinScreen-display.log`.
+8. Thêm `TwinScreen-app.log` (trong `%TEMP%`) ghi: khởi động (kèm PID), thoát do đã có tiến trình
+   khác giữ mutex, không tạo được cửa sổ native (dùng Edge dự phòng), nhận `CloseRequested`, cửa
+   sổ native đóng → tiến trình thoát. Đây là bằng chứng để lần sau xác định hiện tượng "app tự
+   tắt/mở lại" là do cửa sổ bị đóng, tiến trình khởi động lại hay tiến trình thứ hai.
+
+**Kiểm chứng trong gate:** thêm test `cursor_packet_seq_is_parsed_and_stale_packets_are_dropped`
+(gói 25 byte đọc đúng `seq`; lọc gói trùng/cũ; gói cũ không `seq` vẫn nhận; quay vòng u32
+`0xFFFF_FFFF → 0`); các test `TSC1` cũ vẫn qua. Test chẩn đoán `force_keyframe` trên QuickSync
+chạy tay (`--ignored --nocapture`): `VT_EMPTY` → `E_INVALIDARG`, `VT_BOOL=1` → `Ok` nhưng không
+IDR, `VT_UI4=1` → `idr=true` ở gói kế tiếp. `cargo fmt`, clippy `-D warnings`, toàn bộ test,
+release và kiểm `.exe` một file: xanh.
+
+**[CẦN NGƯỜI TEST] trên hai laptop WiFi/LAN thật:** con trỏ không mất/nhảy lùi/nhấp nháy/chạy
+lung tung khi rê nhanh, kéo cửa sổ, gõ phím; hình không đứng và log máy chính không còn bão
+`TKRQ`; bấm Esc ở ứng dụng khác trên máy nhận không làm cửa sổ hình tắt; app không còn tự
+tắt/mở lại (nếu có, gửi `%TEMP%\TwinScreen-app.log`, `TwinScreen-display.log`,
+`TwinScreen-capture.log`); không tự thoát 10–30 phút.

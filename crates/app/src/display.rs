@@ -30,12 +30,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetSystemMetrics, HCURSOR, HWND_TOPMOST, ICONINFO, IsWindowVisible, LoadCursorW,
-    MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetCursorPos, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_QUIT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, HCURSOR, HWND_TOPMOST, ICONINFO,
+    IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor,
+    SetCursorPos, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_QUIT, WM_SETCURSOR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -85,6 +85,12 @@ fn local_control_active() -> bool {
 fn set_local_control_for(d: Duration) {
     if let Ok(mut g) = LOCAL_UNTIL.lock() {
         *g = Some(Instant::now() + d);
+    }
+}
+
+fn clear_local_control() {
+    if let Ok(mut g) = LOCAL_UNTIL.lock() {
+        *g = None;
     }
 }
 
@@ -141,6 +147,13 @@ fn spawn_cursor_thread(
             *g = Some(wake_tx);
         }
         let mut last_applied: Option<(i32, i32)> = None;
+        // Khi bắt đầu nhường chuột cho người dùng máy nhận: đích xa của máy
+        // chính lúc đó, và vị trí chuột thật gần nhất.
+        let mut local_anchor: Option<(i32, i32)> = None;
+        let mut last_local_pt: Option<(i32, i32)> = None;
+        // Đích cũ của máy chính mà ta bỏ qua sau khi hết nhường quyền (máy chính
+        // chưa nhận/áp được vị trí gửi đi) — tránh cú giật "snap back".
+        let mut stale_remote: Option<(i32, i32)> = None;
         while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
             let Some((ox, oy, cw, ch)) = CURSOR_VIEW.lock().ok().and_then(|g| *g) else {
                 wait_cursor(&wake_rx, 2);
@@ -151,8 +164,17 @@ fn spawn_cursor_thread(
                 continue;
             };
             if !vis {
-                // Máy chính đang ẩn con trỏ: để nguyên, không kéo chuột đi đâu.
+                // Máy chính đang ẩn con trỏ (con trỏ bên đó đang ở màn hình
+                // khác): để nguyên vị trí chuột máy nhận, không kéo đi đâu.
+                // KHÔNG xoá ngay local control ở đây: khi người dùng máy nhận
+                // đang rê thì gói TSC1 của máy chính có thể báo ẩn vài chục ms
+                // trước khi kịp chạy theo vị trí TSIN vừa gửi; xoá ngay sẽ làm
+                // mất quyền điều khiển giữa lúc đang kéo chuột. Cứ để hết hạn
+                // 220 ms tự nhiên (và mốc neo được dựng lại khi vis trở lại).
                 last_applied = None;
+                local_anchor = None;
+                last_local_pt = None;
+                stale_remote = None;
                 wait_cursor(&wake_rx, 1);
                 continue;
             }
@@ -164,22 +186,70 @@ fn spawn_cursor_thread(
             if unsafe { WindowFromPoint(pt) } != hwnd {
                 // Con trỏ đang ở cửa sổ khác: trả quyền cho người dùng máy nhận.
                 last_applied = None;
+                local_anchor = None;
+                last_local_pt = None;
+                stale_remote = None;
+                clear_local_control();
                 wait_cursor(&wake_rx, 1);
                 continue;
             }
             let (tx, ty) = clamp_cursor_target(ox, oy, cw, ch, fx, fy);
-            // Tay người dùng máy nhận vừa rê chuột thật (lệch khỏi đích đã áp
-            // quá ngưỡng) → nhường quyền 300 ms. Ngưỡng 3 điểm ảnh để sai số
-            // làm tròn của SetCursorPos/DPI không bao giờ bị hiểu nhầm là người
-            // dùng đang cầm chuột (trước đây ngưỡng 2 làm con trỏ giật cục).
-            if let Some((lx, ly)) = last_applied
+            // 1. Phát hiện tay người dùng máy nhận vừa rê chuột thật (vị trí thật
+            // lệch khỏi đích ta đã đặt > 3 điểm ảnh — sai số làm tròn
+            // SetCursorPos/DPI không vượt quá ngưỡng này). KHÔNG áp đích cũ nữa,
+            // nhường quyền cho tới khi máy chính bám kịp vị trí vừa gửi.
+            if !local_control_active()
+                && let Some((lx, ly)) = last_applied
                 && manhattan(pt.x, pt.y, lx, ly) > 3
             {
-                set_local_control_for(Duration::from_millis(300));
+                set_local_control_for(Duration::from_millis(220));
+                local_anchor = Some((tx, ty));
+                last_local_pt = Some((pt.x, pt.y));
+                wait_cursor(&wake_rx, 1);
+                continue;
             }
             if local_control_active() {
-                last_applied = Some((pt.x, pt.y));
-            } else if last_applied != Some((tx, ty)) {
+                if local_anchor.is_none() {
+                    local_anchor = Some((tx, ty));
+                    last_local_pt = Some((pt.x, pt.y));
+                }
+                // Máy chính đã đưa con trỏ tới đúng vị trí người dùng máy nhận
+                // đang giữ (vòng TSIN → SetCursorPos → TSC1): trả quyền, không
+                // có cú nhảy nào.
+                if manhattan(pt.x, pt.y, tx, ty) <= 3 {
+                    clear_local_control();
+                    local_anchor = None;
+                    last_local_pt = None;
+                } else {
+                    // Còn di chuyển thì còn nhường (gia hạn nhẹ); dừng tay 220 ms
+                    // là hết hạn. Không gọi SetCursorPos trong lúc này.
+                    if last_local_pt != Some((pt.x, pt.y)) {
+                        last_local_pt = Some((pt.x, pt.y));
+                        set_local_control_for(Duration::from_millis(220));
+                    }
+                    wait_cursor(&wake_rx, 1);
+                    continue;
+                }
+            }
+            // 2. Vừa hết thời gian nhường quyền: nếu máy chính vẫn ở đích cũ (chưa
+            // áp vị trí nhận được) thì giữ con trỏ tại chỗ và bỏ qua đích cũ đó,
+            // chỉ bám lại khi máy chính thực sự di chuyển tới đích khác.
+            if let Some(anchor) = local_anchor.take() {
+                last_local_pt = None;
+                if manhattan(pt.x, pt.y, tx, ty) > 3 {
+                    stale_remote = Some(anchor);
+                    last_applied = Some((pt.x, pt.y));
+                }
+            }
+            if let Some(old) = stale_remote {
+                if (tx, ty) == old {
+                    wait_cursor(&wake_rx, 1);
+                    continue;
+                }
+                stale_remote = None;
+            }
+            // 3. Chế độ bình thường: bám vị trí máy chính gửi sang.
+            if last_applied != Some((tx, ty)) {
                 let _ = unsafe { SetCursorPos(tx, ty) };
                 last_applied = Some((tx, ty));
             }
@@ -547,7 +617,11 @@ fn run_display_loop(
     // Đợi frame đầu tiên để biết kích thước hình gửi tới.
     let first = match rx.recv() {
         Ok(f) => f,
-        Err(_) => return,
+        Err(_) => {
+            dlog("dong cua so hinh: kenh hinh da dong truoc khung dau");
+            closed.store(true, Ordering::Relaxed);
+            return;
+        }
     };
     let (mut frame_w, mut frame_h) = (first.1.max(2), first.2.max(2));
     let mut pending: Option<(Vec<u8>, u32, u32)> = Some(first);
@@ -555,7 +629,11 @@ fn run_display_loop(
     let hwnd = unsafe {
         let hinstance = match GetModuleHandleW(None) {
             Ok(h) => h,
-            Err(_) => return,
+            Err(e) => {
+                dlog(&format!("dong cua so hinh: GetModuleHandleW loi: {e}"));
+                closed.store(true, Ordering::Relaxed);
+                return;
+            }
         };
         let class_name = w!("TwinScreenDisplayWindow");
         let wc = WNDCLASSW {
@@ -593,7 +671,11 @@ fn run_display_loop(
             None,
         ) {
             Ok(h) => h,
-            Err(_) => return,
+            Err(e) => {
+                dlog(&format!("dong cua so hinh: CreateWindowExW loi: {e}"));
+                closed.store(true, Ordering::Relaxed);
+                return;
+            }
         }
     };
     PREV_DISPLAY_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
@@ -628,7 +710,8 @@ fn run_display_loop(
     let mut renderer = match D3D11Renderer::new(hwnd_init, client_w, client_h) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Lỗi tạo bộ hiển thị: {e}");
+            dlog(&format!("dong cua so hinh: tao bo hien thi loi: {e}"));
+            closed.store(true, Ordering::Relaxed);
             return;
         }
     };
@@ -686,9 +769,6 @@ fn run_display_loop(
         // phụ (toạ độ gốc khác 0), nên mọi phép đổi toạ độ phải trừ đi gốc này.
         let mut origin = POINT::default();
         let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
-        if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
-            let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
         if let Ok(addr) = addr_rx.try_recv()
             && let Some(s) = &input_sock
         {
@@ -735,9 +815,32 @@ fn run_display_loop(
             }
         }
 
+        // Esc chỉ thoát cửa sổ hình khi cửa sổ này đang được điều khiển (đang
+        // foreground hoặc con trỏ nằm trên nó). Trước đây đọc
+        // GetAsyncKeyState(VK_ESCAPE) toàn cục nên bấm Esc ở ứng dụng khác
+        // (đóng hộp thoại, huỷ tìm kiếm...) cũng làm cửa sổ hình tự tắt.
+        if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
+            let over_picture = client_w > 0
+                && client_h > 0
+                && cursor_pt.x >= origin.x
+                && cursor_pt.y >= origin.y
+                && cursor_pt.x < origin.x + client_w as i32
+                && cursor_pt.y < origin.y + client_h as i32
+                && unsafe { WindowFromPoint(cursor_pt) } == hwnd;
+            let focused = unsafe { GetForegroundWindow() } == hwnd;
+            if over_picture || focused {
+                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+
         // Đồng bộ HÌNH con trỏ với máy chính. Vị trí do `spawn_cursor_thread` lo.
         let remote = cursor_state.lock().map(|g| *g).unwrap_or(None);
         if let Some((_cfx, _cfy, cvis, sid)) = remote {
+            // Đang nhường chuột cho người dùng máy nhận (local control) thì con
+            // trỏ phải luôn hiện: gói TSC1 của máy chính có thể còn báo ẩn vài
+            // chục ms (con trỏ bên đó chưa kịp chạy tới vùng màn hình ảo) làm
+            // con trỏ nhấp nháy/mất ngay lúc người dùng đang rê.
+            let cvis = cvis || local_control_active();
             // Cỡ con trỏ = tỉ lệ ĐIỂM ẢNH giữa cửa sổ và khung hình (không liên
             // quan tới DPI của máy nào), NHÂN thêm hệ số người dùng chỉnh ở Cài đặt
             // (1,0–3,0). Hệ số này chỉ đổi con trỏ ở màn hình phụ (D043).

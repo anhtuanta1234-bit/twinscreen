@@ -73,12 +73,31 @@ const LOADER_BYTES: &[u8] = include_bytes!("../WebView2Loader.dll");
 /// Repo GitHub chứa bản phát hành (dạng "owner/repo"). Điền sau khi tạo repo rồi phát hành bản đầu qua GitHub Releases.
 const UPDATE_REPO: &str = "anhtuanta1234-bit/twinscreen";
 
+/// Ghi mốc vòng đời ứng dụng (khởi động, cửa sổ đóng, thoát) để lần sau có thể
+/// xác định hiện tượng "app tự tắt/mở lại" là do cửa sổ bị đóng, tiến trình
+/// thoát hay có bản thứ hai khởi động.
+fn app_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("TwinScreen-app.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 pub fn serve() -> Result<(), String> {
     // Chỉ một tiến trình được chạy; mở thêm bản nữa thì thoát ngay, tránh chạy ngầm trùng lặp.
     let _instance_mutex = match create_instance_mutex() {
         Some(h) => h,
-        None => return Ok(()),
+        None => {
+            app_log("thoat ngay: da co mot TwinScreen khac dang chay");
+            return Ok(());
+        }
     };
+    app_log(&format!("khoi dong TwinScreen pid={}", std::process::id()));
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Không mở cổng nội bộ: {e}"))?;
     listener
@@ -94,9 +113,15 @@ pub fn serve() -> Result<(), String> {
     let url = format!("http://127.0.0.1:{}/", addr.port());
     std::thread::spawn(move || serve_http_loop(listener));
     match run_native_window(&url) {
-        Ok(()) => Ok(()),
-        Err(_) => {
+        Ok(()) => {
+            app_log("cua so native da dong - tien trinh thoat");
+            Ok(())
+        }
+        Err(e) => {
             // Không tạo được cửa sổ native: dự phòng cửa sổ ứng dụng Edge như trước.
+            app_log(&format!(
+                "khong tao duoc cua so native ({e}) - dung cua so Edge"
+            ));
             close_stale_app_windows();
             open_app_window(&url)?;
             loop {
@@ -649,22 +674,22 @@ fn run_native_window(url: &str) -> Result<(), String> {
             ..
         } = event
         {
+            app_log("nhan yeu cau dong cua so (CloseRequested) - thoat");
             *control_flow = ControlFlow::Exit;
         }
     });
 }
 
 fn serve_http_loop(listener: TcpListener) {
-    let started = std::time::Instant::now();
     loop {
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Bấm X đóng cửa sổ app thì tiến trình cũng thoát luôn, không chạy ngầm nữa.
-                if started.elapsed() > Duration::from_secs(30) && !app_window_exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(400));
+                // KHÔNG tự dừng HTTP server khi không tìm thấy cửa sổ tên "TwinScreen":
+                // trước đây sau 30 giây nó tự thoát, giao diện mất hết API nội bộ
+                // (nút Kết nối/Cài đặt ngừng hoạt động, trông như app tự tắt).
+                // Vòng đời tiến trình do cửa sổ native/Edge quyết định.
+                std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
             Err(_) => continue,
@@ -995,30 +1020,6 @@ fn create_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
         }
         Err(_) => Some(windows::Win32::Foundation::HANDLE::default()),
     }
-}
-
-static APP_WINDOW_FOUND: AtomicBool = AtomicBool::new(false);
-
-/// Còn cửa sổ Edge app-mode "TwinScreen" nào đang mở không?
-fn app_window_exists() -> bool {
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW};
-
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe extern "system" fn enum_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-        let mut buf = [0u16; 64];
-        let n = GetWindowTextW(hwnd, &mut buf);
-        if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "TwinScreen" {
-            APP_WINDOW_FOUND.store(true, Ordering::Relaxed);
-        }
-        BOOL(1)
-    }
-
-    APP_WINDOW_FOUND.store(false, Ordering::Relaxed);
-    unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(0));
-    }
-    APP_WINDOW_FOUND.load(Ordering::Relaxed)
 }
 
 /// Đóng các cửa sổ Edge app-mode "TwinScreen" còn sót từ tiến trình trước (ví dụ sau tự cập nhật),

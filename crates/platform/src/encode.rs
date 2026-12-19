@@ -235,7 +235,14 @@ impl EncodeBackend for MfH264Encoder {
 
     fn force_keyframe(&mut self) {
         if let Ok(codec) = self.transform.cast::<ICodecAPI>() {
-            let var = VARIANT::default();
+            // CODECAPI_AVEncVideoForceKeyFrame cần VARIANT mang giá trị TRUE.
+            // Trước đây truyền VARIANT rỗng (VT_EMPTY) nên SetValue trả
+            // E_INVALIDARG (0x80070057) và mọi yêu cầu TKRQ của máy nhận đều bị
+            // bỏ qua (đo được 1968 lần xin IDR trong một phiên: hình đứng vì chỉ
+            // nhận P-frame, mạng bị bão gói TKRQ). Đo thật trên QuickSync (Iris
+            // Xe, Win11): VT_BOOL=1 trả Ok nhưng KHÔNG phát IDR; chỉ VT_UI4=1
+            // mới thực sự phát IDR ở khung kế tiếp. Vì vậy dùng VT_UI4 = 1.
+            let var = VARIANT::from(1u32);
             let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var) };
         }
     }
@@ -571,7 +578,14 @@ impl HwH264Encoder {
 
     fn force_keyframe(&mut self) {
         if let Ok(codec) = self.transform.cast::<ICodecAPI>() {
-            let var = VARIANT::default();
+            // CODECAPI_AVEncVideoForceKeyFrame cần VARIANT mang giá trị TRUE.
+            // Trước đây truyền VARIANT rỗng (VT_EMPTY) nên SetValue trả
+            // E_INVALIDARG (0x80070057) và mọi yêu cầu TKRQ của máy nhận đều bị
+            // bỏ qua (đo được 1968 lần xin IDR trong một phiên: hình đứng vì chỉ
+            // nhận P-frame, mạng bị bão gói TKRQ). Đo thật trên QuickSync (Iris
+            // Xe, Win11): VT_BOOL=1 trả Ok nhưng KHÔNG phát IDR; chỉ VT_UI4=1
+            // mới thực sự phát IDR ở khung kế tiếp. Vì vậy dùng VT_UI4 = 1.
+            let var = VARIANT::from(1u32);
             let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var) };
         }
     }
