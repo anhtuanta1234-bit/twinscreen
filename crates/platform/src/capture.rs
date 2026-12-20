@@ -40,6 +40,12 @@ fn is_lost_code(code: windows::core::HRESULT) -> bool {
         || code == DXGI_ERROR_DEVICE_RESET
 }
 
+/// Đầu ra có phải màn hình ảo/mở rộng không: đang gắn vào desktop và tọa độ không
+/// trùng gốc (0,0) của màn hình chính khi Extend. Tách hàm thuần để test được.
+fn is_virtual_output_coords(left: i32, top: i32, attached: bool) -> bool {
+    (left != 0 || top != 0) && attached
+}
+
 /// Lỗi chụp có thể phục hồi bằng cách tạo lại `DxgiCapture` (giữ phiên sống).
 pub fn is_lost_error(e: &BackendError) -> bool {
     e.to_string().contains("TS-CAP-008")
@@ -70,9 +76,11 @@ impl DxgiCapture {
         Self::new_inner(1)
     }
 
-    /// Chụp đầu ra màn hình ảo trên bất kỳ bộ điều hợp nào: đầu ra có tọa độ desktop
-    /// không bắt đầu ở gốc (0,0) như màn hình chính khi đang Extend. Không thấy thì
-    /// rơi về đầu ra đầu tiên của bộ điều hợp mặc định.
+    /// Chụp đầu ra màn hình ảo: đầu ra có tọa độ desktop không bắt đầu ở gốc (0,0)
+    /// như màn hình chính khi đang Extend. KHÔNG rơi về màn hình chính khi không
+    /// thấy: trước đây rơi về output (0,0) làm máy chính lặng lẽ gửi chính màn hình
+    /// của nó sang máy phụ mỗi khi màn hình ảo chập chờn. Không thấy thì trả lỗi để
+    /// vòng gửi chờ màn hình ảo trở lại.
     pub fn new_virtual_output() -> BackendResult<Self> {
         Self::new_inner(2)
     }
@@ -145,17 +153,26 @@ impl DxgiCapture {
                 .last()
                 .cloned()
                 .unwrap_or_else(|| outputs[0].clone()),
-            2 => outputs
+            2 => match outputs
                 .iter()
                 .find(|o| match unsafe { (*o).GetDesc() } {
-                    Ok(d) => {
-                        (d.DesktopCoordinates.left != 0 || d.DesktopCoordinates.top != 0)
-                            && d.AttachedToDesktop.as_bool()
-                    }
+                    Ok(d) => is_virtual_output_coords(
+                        d.DesktopCoordinates.left,
+                        d.DesktopCoordinates.top,
+                        d.AttachedToDesktop.as_bool(),
+                    ),
                     Err(_) => false,
                 })
                 .cloned()
-                .unwrap_or_else(|| outputs[0].clone()),
+            {
+                Some(o) => o,
+                None => {
+                    return Err(BackendError::Message(
+                        "TS-CAP-003 chưa thấy màn hình ảo đang mở rộng (không có output phụ ở tọa độ khác 0,0)"
+                            .into(),
+                    ));
+                }
+            },
             _ => outputs[0].clone(),
         };
         let (origin_x, origin_y) = match unsafe { output.GetDesc() } {
@@ -615,5 +632,15 @@ mod diag_tests {
         let path = std::env::temp_dir().join("TwinScreen-cursor-crop.bmp");
         std::fs::write(&path, &bmp).expect("ghi bmp");
         eprintln!("da ghi {}", path.display());
+    }
+
+    /// Màn hình chính ở (0,0) không được coi là màn hình ảo; chỉ output phụ đã gắn
+    /// mới được chọn, nếu không máy chính sẽ gửi chính màn hình của nó.
+    #[test]
+    fn virtual_output_selection_never_picks_primary() {
+        assert!(!is_virtual_output_coords(0, 0, true));
+        assert!(!is_virtual_output_coords(1920, 0, false));
+        assert!(is_virtual_output_coords(1920, 0, true));
+        assert!(is_virtual_output_coords(0, 1080, true));
     }
 }

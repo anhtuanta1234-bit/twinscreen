@@ -1574,3 +1574,60 @@ chứng `TSST`/Dừng hai phía.
 6. Nếu còn lỗi, gửi `%TEMP%\TwinScreen-encoder.log` (máy chính) và
    `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` (máy phụ), tìm các dòng `TSST`,
    `da dung ket noi`, `ket thuc nghe`.
+
+## D058 — Không bao giờ lặng lẽ gửi màn hình chính khi màn hình ảo chập chờn; chọn chụp chặt + log phiên (v0.2.53)
+
+**Hiện tượng người dùng báo:** "không gửi qua máy phụ, màn nó tự gửi ở chính máy chính
+luôn, không kết nối được".
+
+**Bằng chứng từ log thật trên máy chính (`%TEMP%\TwinScreen-capture.log`):**
+- Hàm `DxgiCapture::new_inner(2)` (chế độ chụp màn hình ảo) ghi `default adapter outputs=2`
+  (có màn hình ảo ở 1920,0) chỉ 211 lần, nhưng ghi `default adapter outputs=1` (chỉ còn màn
+  hình chính 0,0) tới 1327 lần, kèm 26 lần `acquire access lost: The keyed mutex was
+  abandoned (0x887A0026)` và nhiều lần `new_inner mode=0` (fallback `DxgiCapture::new()`).
+- Nguyên nhân trong mã: `new_virtual_output()` tìm output có tọa độ khác (0,0); không thấy
+  thì **lặng lẽ rơi về `outputs[0]` — màn hình chính**. Vòng thiết lập phiên gửi cũng coi
+  kết quả rơi-về đó là thành công ngay lần đầu (không chờ màn hình ảo), và nhánh tạo lại
+  capture giữa phiên dùng `new_virtual_output().or_else(|_| DxgiCapture::new())`. Vì vậy mỗi
+  khi màn hình ảo MttVDD tạm ngắt (topology đổi do driver/màn hình ảo nạp lại), máy chính
+  chụp và gửi chính màn hình của nó sang máy phụ thay vì màn hình mở rộng.
+
+**Quyết định:**
+1. `DxgiCapture::new_virtual_output()` (mode 2) **không còn fallback về màn hình chính**:
+   không có output phụ đang gắn (tọa độ khác 0,0) thì trả lỗi `TS-CAP-003 chưa thấy màn
+   hình ảo đang mở rộng`. Tách điều kiện thành hàm thuần `is_virtual_output_coords` có test
+   `virtual_output_selection_never_picks_primary`.
+2. Phiên gửi có cờ `capturing_virtual`:
+   - Khi driver MttVDD mở được (`driver_ready`), chỉ chấp nhận capture màn hình ảo; chờ tối
+     đa 40 × 150 ms = 6 giây (giữa chừng thử `apply_extend_topology` lại nếu mới có 1 màn
+     hình). Hết thời gian mà vẫn không thấy màn hình ảo thì kết thúc phiên với lỗi rõ ràng
+     ("Không thấy màn hình ảo sau khi bật driver...") thay vì gửi nhầm màn hình chính.
+   - Chỉ khi driver không mở được pipe (chưa cài/không có driver) mới chấp nhận gửi màn
+     hình chính, và ghi rõ trong log.
+   - Khi mất quyền chụp giữa phiên (`TS-CAP-008`) mà phiên đang chụp màn hình ảo: chỉ thử
+     lại `new_virtual_output()`, chờ màn hình ảo trở lại (backoff tối đa 400 ms, thử bật lại
+     Extend nếu số màn hình gắn < 2), **không rơi về `DxgiCapture::new()`**; log
+     `man hinh ao chua san sang ... - cho, khong chup man hinh chinh`.
+3. Ghi log chẩn đoán phiên rõ ràng (log đang được ghi nối nhiều ngày nên trước đây khó biết
+   dòng nào của phiên nào): đầu phiên `=== bat dau phien gui toi <target> (TwinScreen vX) ===`,
+   dòng `chup man hinh ao/man hinh chinh tai (x,y) WxH`, dòng tạo lại capture kèm tọa độ
+   `(nox,noy)`, cuối phiên `=== ket thuc phien gui ... sent_frames=... ===`.
+4. Phiên bản 0.2.53. Không đổi giao thức UDP/PIN/con trỏ/giải mã.
+
+**Kiểm chứng trong gate:** thêm test `virtual_output_selection_never_picks_primary`; `cargo
+fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`,
+`cargo build --release`, `check-exe` đều xanh (`TẤT CẢ XANH`). Chưa tự kiểm chứng được hai máy.
+
+**[CẦN NGƯỜI TEST]** trên máy chính + máy phụ (cả hai dùng v0.2.53):
+1. Cập nhật cả hai máy lên v0.2.53, trên máy phụ bấm Kết nối (vai trò Máy phụ) trước, rồi trên
+   máy chính nhập đúng IP máy phụ và đúng PIN đang hiện ở máy phụ, bấm Kết nối.
+2. Kéo một cửa sổ sang màn hình mở rộng (màn hình ảo trên máy chính); cửa sổ hình ở máy phụ phải
+   thấy đúng màn hình mở rộng đó, không phải màn hình chính của máy chính.
+3. Nếu báo lỗi "Không thấy màn hình ảo sau khi bật driver": kiểm tra driver MttVDD còn hoạt động
+   không, nhấn Win+P chọn Extend rồi thử lại; gửi `%TEMP%\TwinScreen-capture.log` (máy chính) và
+   `%TEMP%\TwinScreen-encoder.log` (máy chính, tìm dòng `=== bat dau phien gui`).
+4. Nếu máy chính báo "đã nhận gói và xin IDR nhưng chưa xác nhận vẽ được hình" hoặc "chưa nhận
+   xác nhận từ máy phụ": gửi `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log` và
+   `TwinScreen-app.log` từ máy phụ (quan trọng nhất là các dòng `bat dau nghe UDP`, `bo giai ma`,
+   `chan doan:`, `ket thuc nghe`) và kiểm tra trên máy phụ đã bấm Kết nối vai trò Máy phụ chưa,
+   cổng hai máy cùng 9999, tường hồ sơ cho phép UDP 9999+10000.

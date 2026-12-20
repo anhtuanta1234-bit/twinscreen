@@ -2231,6 +2231,12 @@ pub(crate) fn run_net_send_capture(
     fps: u32,
 ) -> Result<String, String> {
     let target = target.to_string();
+    // Mốc đầu phiên: log bị ghi nối nhiều ngày nên cần dấu phân cách để biết dòng nào
+    // thuộc phiên nào.
+    write_encoder_note(&format!(
+        "=== bat dau phien gui toi {target} (TwinScreen v{}) ===",
+        env!("CARGO_PKG_VERSION")
+    ));
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
@@ -2300,11 +2306,14 @@ pub(crate) fn run_net_send_capture(
         }
     }
     // Bật màn hình ảo ở máy gửi để Win+P Extend trỏ vào đó, rồi chụp đầu ra cuối (màn hình ảo).
-    let driver_note = if driver::count_attached_displays() >= 2 {
+    let (driver_note, driver_ready) = if driver::count_attached_displays() >= 2 {
         match driver::apply_extend_topology() {
-            Ok(()) => "màn hình ảo đã có sẵn + đã chuyển Extend".to_string(),
-            Err(e) => format!(
-                "màn hình ảo đã có sẵn nhưng chưa Extend được ({e}) - nhấn Win+P chọn Extend"
+            Ok(()) => ("màn hình ảo đã có sẵn + đã chuyển Extend".to_string(), true),
+            Err(e) => (
+                format!(
+                    "màn hình ảo đã có sẵn nhưng chưa Extend được ({e}) - nhấn Win+P chọn Extend"
+                ),
+                true,
             ),
         }
     } else {
@@ -2314,33 +2323,61 @@ pub(crate) fn run_net_send_capture(
                 // để vòng lặp bên dưới thử mở đầu ra liên tục (không chặn lâu).
                 std::thread::sleep(std::time::Duration::from_millis(700));
                 match driver::apply_extend_topology() {
-                    Ok(()) => "đã bật 1 màn hình ảo + tự chuyển Extend".to_string(),
-                    Err(e) => format!(
-                        "đã bật màn hình ảo nhưng chưa tự Extend được ({e}) - nhấn Win+P chọn Extend"
+                    Ok(()) => ("đã bật 1 màn hình ảo + tự chuyển Extend".to_string(), true),
+                    Err(e) => (
+                        format!(
+                            "đã bật màn hình ảo nhưng chưa tự Extend được ({e}) - nhấn Win+P chọn Extend"
+                        ),
+                        true,
                     ),
                 }
             }
-            Err(e) => format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
+            Err(e) => (
+                format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
+                false,
+            ),
         }
     };
-    // Topology màn hình vừa đổi (bật màn hình ảo/Extend) cần vài giây để ổn định:
-    // thử lại 20 lần, mỗi lần 150 ms (tối đa 3 giây) để kết nối xong sớm nhất có thể.
+    // CHỈ chụp màn hình ảo khi driver hoạt động. Không bao giờ lặng lẽ rơi về màn hình
+    // chính: trước đây new_virtual_output() tự lùi về output (0,0), nên mỗi lúc màn
+    // hình ảo chập chờn (log capture có hàng nghìn lần outputs=1), máy chính gửi chính
+    // màn hình của nó sang máy phụ thay vì màn hình mở rộng.
+    // Topology màn hình vừa đổi cần vài giây để ổn định: thử lại tối đa 40 lần × 150 ms
+    // (6 giây). Nếu driver không có thật (lỗi mở pipe) mới chấp nhận gửi màn hình chính.
     let mut capture_opt = None;
-    for _ in 0..20 {
-        match DxgiCapture::new_virtual_output() {
-            Ok(c) => {
+    if driver_ready {
+        for attempt in 0..40 {
+            if let Ok(c) = DxgiCapture::new_virtual_output() {
                 capture_opt = Some(c);
                 break;
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            // Giữa chừng Extend có thể chưa áp xong: thử áp lại một lần.
+            if attempt == 20 && driver::count_attached_displays() < 2 {
+                let _ = driver::apply_extend_topology();
+            }
+            std::thread::sleep(Duration::from_millis(150));
         }
     }
-    let first_capture = match capture_opt {
-        Some(c) => c,
-        None => DxgiCapture::new().map_err(|e| e.to_string())?,
+    let (first_capture, capturing_virtual) = match capture_opt {
+        Some(c) => (c, true),
+        None if driver_ready => {
+            return Err(
+                "Không thấy màn hình ảo sau khi bật driver (đã chờ 6 giây). Kiểm tra driver MttVDD và chọn Extend (Win+P) rồi thử lại — đã dừng để không gửi nhầm màn hình chính."
+                    .to_string(),
+            );
+        }
+        None => (DxgiCapture::new().map_err(|e| e.to_string())?, false),
     };
     let (mut cap_w, mut cap_h) = first_capture.size();
     let (first_ox, first_oy) = first_capture.origin();
+    write_encoder_note(&format!(
+        "chup {} tai ({first_ox},{first_oy}) {cap_w}x{cap_h}",
+        if capturing_virtual {
+            "man hinh ao"
+        } else {
+            "man hinh chinh (khong co driver man hinh ao)"
+        }
+    ));
     let dims_for = |cw: u32, ch: u32| -> (u32, u32) {
         let scale = (max_long_edge as f32 / cw.max(ch) as f32).min(1.0);
         (
@@ -2546,7 +2583,14 @@ pub(crate) fn run_net_send_capture(
                 Err(e) => return Err(e.to_string()),
             }
         } else if std::time::Instant::now() >= next_capture_retry {
-            match DxgiCapture::new_virtual_output().or_else(|_| DxgiCapture::new()) {
+            // Phiên bắt đầu trên màn hình ảo thì khi mất quyền chụp phải chờ màn hình
+            // ảo trở lại, KHÔNG rơi về màn hình chính (gây gửi nhầm màn hình máy chính).
+            let opened = if capturing_virtual {
+                DxgiCapture::new_virtual_output()
+            } else {
+                DxgiCapture::new()
+            };
+            match opened {
                 Ok(c) => {
                     let (nw, nh) = c.size();
                     if nw != cap_w || nh != cap_h {
@@ -2570,16 +2614,29 @@ pub(crate) fn run_net_send_capture(
                         *st = (org_x, org_y, cap_w as f32, cap_h as f32);
                     }
                     write_encoder_note(&format!(
-                        "da tao lai capture sau mat quyen ({cap_w}x{cap_h}, gui {w}x{h})"
+                        "da tao lai capture sau mat quyen tai ({nox},{noy}) ({cap_w}x{cap_h}, gui {w}x{h})"
                     ));
                     force_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
                     capture = Some(c);
                     capture_created_at = std::time::Instant::now();
                 }
-                Err(_) => {
+                Err(e) => {
+                    if capturing_virtual && huge_log_at.elapsed() >= Duration::from_secs(1) {
+                        write_encoder_note(&format!(
+                            "man hinh ao chua san sang ({e}) - cho, khong chup man hinh chinh"
+                        ));
+                        huge_log_at = std::time::Instant::now();
+                    }
                     next_capture_retry =
                         std::time::Instant::now() + Duration::from_millis(capture_backoff_ms);
                     capture_backoff_ms = (capture_backoff_ms * 2).min(400);
+                    // Màn hình ảo có thể vừa bị ngắt khỏi desktop: thử bật Extend lại.
+                    if capturing_virtual
+                        && capture_backoff_ms >= 200
+                        && driver::count_attached_displays() < 2
+                    {
+                        let _ = driver::apply_extend_topology();
+                    }
                 }
             }
         } else {
@@ -2794,6 +2851,11 @@ pub(crate) fn run_net_send_capture(
     if let Some(h) = sender_handle {
         let _ = h.join();
     }
+    write_encoder_note(&format!(
+        "=== ket thuc phien gui toi {target}: sent_frames={}, sent_packets={} ===",
+        sent_frames.load(std::sync::atomic::Ordering::Relaxed),
+        sent_packets.load(std::sync::atomic::Ordering::Relaxed),
+    ));
     if let Ok(g) = send_error.lock()
         && let Some(e) = g.as_ref()
     {
