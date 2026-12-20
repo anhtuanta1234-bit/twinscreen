@@ -1263,3 +1263,50 @@ triển chỉ một màn hình, phiên desktop dev từ chối DDA) và không c
    và máy phụ báo "chưa nhận gói nào...".
 4. Gửi lại log `%TEMP%\TwinScreen-*.log` từ **cả hai máy** nếu vẫn lỗi (đặc biệt log máy phụ)
    để xác định nốt phía máy nhận (DXVA, TKRQ, tải WiFi).
+
+## D052 - Báo đúng chỗ tắc khi máy phụ đã nhận gói (TKRQ) nhưng chưa xác nhận vẽ hình; chẩn đoán phía máy nhận (v0.2.47)
+
+**Yêu cầu:** sau v0.2.46 người dùng nhập đủ PIN và IP cả hai máy nhưng vẫn báo không kết nối được.
+
+**Bằng chứng mới từ log thật máy chính (21:26-21:45, phiên gửi tới 192.168.1.170:9999):**
+- `%TEMP%\\TwinScreen-encoder.log` có thêm 34 dòng sau v0.2.46, trong đó nhiều dòng mới
+  `may nhan xin IDR (TKRQ)` từ máy phụ `192.168.1.170` (trước đây không ghi địa chỉ), vài dòng
+  `chua nhan xac nhan TSAK sau 8s...`, nhiều dòng `mat quyen chup - tao lai` (0x887A0026) và
+  `may chinh qua tai: gui 13-20 fps`. Không có dòng nào `may nhan ... da xac nhan (TSAK)`.
+- `TwinScreen-decode.log` trên máy chính chỉ được ghi lúc 21:24:51 bởi **test tự động**
+  (`run_net_recv_on_socket` trong `cargo test`) với cổng ngẫu nhiên 52840/52843, không phải
+  phiên nghe thật của người dùng. Nghĩa là trong phiên này máy chính chỉ gửi, không nghe.
+- Vì máy phụ gửi được `TKRQ` về máy chính nên: UDP hai chiều thông, PIN đúng (giải mã AES-GCM
+  thành công), khung được ghép lại và máy phụ xin IDR. Không còn là lỗi IP/PIN/tường lửa. Chỗ
+  tắc còn lại nằm ở máy phụ: chưa vẽ được khung đầu ra cửa sổ hình nên không gửi `TSAK`.
+- Không có log của máy phụ (Dell Vostro 3520) trên máy phát triển và hiện máy phụ không ping
+  được/TCP 17890 không mở; không tự tái hiện được hai máy. Ngoài ra dòng trạng thái cũ vẫn
+  hướng dẫn "kiểm tra IP/cổng/PIN/tường lửa" dù đã nhận TKRQ, gây hiểu nhầm.
+
+**Quyết định:**
+1. Máy gửi: nhớ địa chỉ nguồn của `TKRQ`; log kèm địa chỉ ở cả `TSAK`/`TKRQ`. Khi đã nhận
+   `TKRQ` mà chưa có `TSAK`, `/api/send-status` báo rõ: máy phụ đã nhận gói và xin IDR nhưng
+   chưa xác nhận vẽ được hình — kiểm tra cửa sổ hình/bộ giải mã trên máy phụ, hai máy nên dùng
+   cùng phiên bản, kèm tên file log cần xem. Chỉ khi chưa từng nhận gói nào mới hướng dẫn kiểm
+   tra IP/cổng/PIN/tường lửa.
+2. Máy nhận: khi chưa vẽ được hình sau 5 giây, `/api/listen-status` báo theo đúng nấc: chưa
+   nhận gói / sai PIN / đã nhận gói nhưng chưa giải mã được khung nào (kèm tên bộ giải mã, số
+   lỗi giải mã, gợi ý đổi bộ giải mã) / đã giải mã N khung nhưng chưa vẽ ra cửa sổ (kèm số
+   khung đã gửi tới cửa sổ và file log cần xem). Cứ 5 giây ghi một dòng `chan doan:` vào
+   `TwinScreen-decode.log` với raw/hop_le/sai_khoa/sai_dinh_dang/ghep/giai_ma/da_ve/hang_doi/
+   loi_giai_ma/decoder.
+3. Ghi log rõ khi không tạo được bộ giải mã phần mềm dự phòng và cập nhật tên bộ giải mã đang
+   dùng. Không đổi giao thức, không hạ điều kiện "kết nối thành công" (vẫn phải có TSAK).
+4. Phiên bản 0.2.47.
+
+**Kiểm chứng trong gate:** fmt, clippy `-D warnings`, toàn bộ test, release, `check-exe` xanh.
+Chưa có log máy phụ nên chưa xác nhận được bộ giải mã/cửa sổ hình phía máy phụ.
+
+**[CẦN NGƯỜI TEST]** trên hai laptop thật, **cả hai máy dùng v0.2.47** (máy phụ phải tự cập
+nhật/cài lại bản mới, không chỉ máy chính):
+1. Máy phụ chọn "Máy nhận", bấm Kết nối, xem PIN hiện tại; máy chính nhập IP máy phụ + PIN đó.
+2. Nếu máy chính báo "máy phụ ... đã nhận gói và xin IDR nhưng chưa xác nhận vẽ được hình":
+   đọc dòng trạng thái trên chính giao diện máy phụ; thử đổi "Bộ giải mã ở máy nhận" sang lựa
+   chọn còn lại rồi kết nối lại.
+3. Gửi `%TEMP%\\TwinScreen-*.log` từ **máy phụ** (decode.log, display.log, encoder.log) và
+   từ máy chính để xác định chính xác bộ giải mã/cửa sổ hình.

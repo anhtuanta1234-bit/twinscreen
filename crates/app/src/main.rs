@@ -1031,6 +1031,7 @@ pub(crate) fn run_net_recv_on_socket(
     let decoded_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let displayed_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let decode_error_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let decoder_name = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let decode_thread = {
         let queue = std::sync::Arc::clone(&queue);
         let need_keyframe = std::sync::Arc::clone(&need_keyframe);
@@ -1039,16 +1040,24 @@ pub(crate) fn run_net_recv_on_socket(
         let decoded_counter = std::sync::Arc::clone(&decoded_counter);
         let displayed_counter = std::sync::Arc::clone(&displayed_counter);
         let decode_error_count = std::sync::Arc::clone(&decode_error_count);
+        let decoder_name = std::sync::Arc::clone(&decoder_name);
         std::thread::spawn(move || {
             let _timer = TimerGuard::new();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut decoder = match H264Decoder::new(low_latency) {
                     Ok(d) => {
-                        log_decode(&format!("bo giai ma: {}", d.backend_name()));
+                        let name = d.backend_name().to_string();
+                        log_decode(&format!("bo giai ma: {name}"));
+                        if let Ok(mut n) = decoder_name.lock() {
+                            *n = name;
+                        }
                         Some(d)
                     }
                     Err(e) => {
                         log_decode(&format!("khong tao duoc bo giai ma: {e}"));
+                        if let Ok(mut n) = decoder_name.lock() {
+                            *n = format!("khong tao duoc: {e}");
+                        }
                         None
                     }
                 };
@@ -1152,7 +1161,23 @@ pub(crate) fn run_net_recv_on_socket(
                     }
                     if switch_to_software {
                         log_decode("bo giai ma GPU loi lien tuc, chuyen sang phan mem");
-                        decoder = H264Decoder::new_software(low_latency).ok();
+                        decoder = match H264Decoder::new_software(low_latency) {
+                            Ok(d) => {
+                                let name = d.backend_name().to_string();
+                                log_decode(&format!("bo giai ma du phong: {name}"));
+                                if let Ok(mut n) = decoder_name.lock() {
+                                    *n = name;
+                                }
+                                Some(d)
+                            }
+                            Err(e) => {
+                                log_decode(&format!("khong tao duoc bo giai ma phan mem: {e}"));
+                                if let Ok(mut n) = decoder_name.lock() {
+                                    *n = format!("khong tao duoc phan mem: {e}");
+                                }
+                                None
+                            }
+                        };
                         need_keyframe.store(true, Ordering::Relaxed);
                         skipping = true;
                         continue;
@@ -1197,6 +1222,7 @@ pub(crate) fn run_net_recv_on_socket(
     let mut first_packet_logged = false;
     let started_at = std::time::Instant::now();
     let mut last_hint = std::time::Instant::now();
+    let mut last_diag = std::time::Instant::now();
     while deadline.is_none_or(|d| std::time::Instant::now() < d) {
         if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
@@ -1213,20 +1239,46 @@ pub(crate) fn run_net_recv_on_socket(
             break;
         }
         // Cập nhật lý do đang chờ cho giao diện thay vì để "Đang kết nối..." im lặng.
-        if last_hint.elapsed() >= Duration::from_millis(1000)
-            && !display.rendered.load(Ordering::Relaxed)
-            && started_at.elapsed() >= Duration::from_secs(5)
-        {
-            last_hint = std::time::Instant::now();
-            if raw_packets == 0 {
-                crate::server::set_listen_text(&format!(
-                    "ĐANG NGHE cổng {port}... chưa nhận gói nào từ máy chính (kiểm tra IP máy phụ nhập ở máy chính, cùng Wi-Fi/LAN và tường lửa UDP {port} + {}).",
-                    port.wrapping_add(1)
+        if !display.rendered.load(Ordering::Relaxed) {
+            if last_diag.elapsed() >= Duration::from_secs(5)
+                && started_at.elapsed() >= Duration::from_secs(5)
+            {
+                last_diag = std::time::Instant::now();
+                let backend = decoder_name.lock().map(|s| s.clone()).unwrap_or_default();
+                let queue_len = queue.0.lock().map(|q| q.len()).unwrap_or(0);
+                log_decode(&format!(
+                    "chan doan: raw={raw_packets}; hop_le={packets}; sai_khoa={decrypt_fail}; sai_dinh_dang={parse_fail}; ghep={reassembled}; giai_ma={}; da_ve={}; hang_doi={queue_len}; loi_giai_ma={}; decoder={backend}",
+                    decoded_counter.load(Ordering::Relaxed),
+                    displayed_counter.load(Ordering::Relaxed),
+                    decode_error_count.load(Ordering::Relaxed),
                 ));
-            } else if decrypt_fail > 0 && reassembled == 0 {
-                crate::server::set_listen_text(&format!(
-                    "ĐANG NGHE cổng {port}... có {decrypt_fail} gói tới nhưng không giải mã được: sai mã PIN. PIN đổi mỗi lần mở app — nhập lại PIN đang hiện ở ô “Mã PIN của máy này” vào máy chính."
-                ));
+            }
+            if last_hint.elapsed() >= Duration::from_millis(1000)
+                && started_at.elapsed() >= Duration::from_secs(5)
+            {
+                last_hint = std::time::Instant::now();
+                let dec = decoded_counter.load(Ordering::Relaxed);
+                let disp = displayed_counter.load(Ordering::Relaxed);
+                let errs = decode_error_count.load(Ordering::Relaxed);
+                if raw_packets == 0 {
+                    crate::server::set_listen_text(&format!(
+                        "ĐANG NGHE cổng {port}... chưa nhận gói nào từ máy chính (kiểm tra IP máy phụ nhập ở máy chính, cùng Wi-Fi/LAN và tường lửa UDP {port} + {}).",
+                        port.wrapping_add(1)
+                    ));
+                } else if decrypt_fail > 0 && reassembled == 0 {
+                    crate::server::set_listen_text(&format!(
+                        "ĐANG NGHE cổng {port}... có {decrypt_fail} gói tới nhưng không giải mã được: sai mã PIN. PIN đổi mỗi lần mở app — nhập lại PIN đang hiện ở ô “Mã PIN của máy này” vào máy chính."
+                    ));
+                } else if dec == 0 {
+                    let backend = decoder_name.lock().map(|s| s.clone()).unwrap_or_default();
+                    crate::server::set_listen_text(&format!(
+                        "ĐANG NGHE cổng {port}... đã nhận {raw_packets} gói, ghép được {reassembled} khung nhưng chưa giải mã được khung nào (bộ giải mã: {backend}; lỗi giải mã: {errs}). Trên máy phụ xem %TEMP%\\TwinScreen-decode.log; thử đổi “Bộ giải mã ở máy nhận” sang bộ còn lại rồi kết nối lại."
+                    ));
+                } else {
+                    crate::server::set_listen_text(&format!(
+                        "ĐANG NGHE cổng {port}... đã giải mã {dec} khung nhưng chưa vẽ được ra cửa sổ hình (đã gửi {disp} khung tới cửa sổ). Trên máy phụ xem %TEMP%\\TwinScreen-display.log."
+                    ));
+                }
             }
         }
         // Chỉ báo "kết nối thành công" khi khung hình ĐÃ VẼ ra cửa sổ thật, rồi
@@ -2080,9 +2132,14 @@ pub(crate) fn run_net_send_capture(
     // xong một gói là báo thành công, nên kết nối lại lỗi vẫn hiện "thành công".
     // Máy nhận cũng gửi "TKRQ" khi cần IDR gấp (hàng đợi giải mã của nó bị tràn).
     let force_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Địa chỉ máy phụ đã gửi TKRQ (đã nhận gói + đúng PIN + xin IDR). Dùng để báo
+    // đúng chỗ đang tắc thay vì luôn đổ lỗi "kiểm tra IP/cổng/PIN/tường lửa".
+    let tkrq_peer: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
     {
         let cancel_ack = std::sync::Arc::clone(cancel);
         let force_keyframe = std::sync::Arc::clone(&force_keyframe);
+        let tkrq_peer = std::sync::Arc::clone(&tkrq_peer);
         if let Ok(ack_sock) = sock.try_clone() {
             std::thread::spawn(move || {
                 let _timer = TimerGuard::new();
@@ -2090,17 +2147,20 @@ pub(crate) fn run_net_send_capture(
                 let mut buf = [0u8; 32];
                 while !cancel_ack.load(std::sync::atomic::Ordering::Relaxed) {
                     match ack_sock.recv_from(&mut buf) {
-                        Ok((n, _)) if n >= 4 && &buf[..4] == b"TSAK" => {
+                        Ok((n, addr)) if n >= 4 && &buf[..4] == b"TSAK" => {
                             if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
-                                write_encoder_note(
-                                    "may nhan da xac nhan (TSAK) - ket noi thanh cong",
-                                );
+                                write_encoder_note(&format!(
+                                    "may nhan {addr} da xac nhan (TSAK) - ket noi thanh cong"
+                                ));
                             }
                             SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        Ok((n, _)) if n >= 4 && &buf[..4] == b"TKRQ" => {
+                        Ok((n, addr)) if n >= 4 && &buf[..4] == b"TKRQ" => {
                             force_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
-                            write_encoder_note("may nhan xin IDR (TKRQ)");
+                            if let Ok(mut p) = tkrq_peer.lock() {
+                                *p = Some(addr);
+                            }
+                            write_encoder_note(&format!("may nhan {addr} xin IDR (TKRQ)"));
                         }
                         Ok(_) => {}
                         Err(ref e)
@@ -2508,14 +2568,29 @@ pub(crate) fn run_net_send_capture(
                 }
             }
             if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
-                crate::server::set_send_text(&format!(
-                    "ĐANG GỬI tới {target}... chưa nhận xác nhận từ máy phụ (kiểm tra IP, cổng, mã PIN của máy phụ và tường lửa UDP)."
-                ));
-                if send_started_at.elapsed() >= Duration::from_secs(8) && !no_ack_logged {
-                    no_ack_logged = true;
-                    write_encoder_note(
-                        "chua nhan xac nhan TSAK sau 8s - kiem tra IP/cong/PIN/tuong lua",
-                    );
+                let peer = tkrq_peer.lock().ok().and_then(|p| *p);
+                if let Some(addr) = peer {
+                    // Có TKRQ = máy phụ đã nhận gói, đúng PIN và ghép được khung,
+                    // nhưng chưa xác nhận vẽ được hình. Đừng báo kiểm tra IP/PIN nữa.
+                    crate::server::set_send_text(&format!(
+                        "ĐANG GỬI tới {target}... máy phụ {addr} đã nhận gói và xin IDR nhưng chưa xác nhận vẽ được hình. Kiểm tra cửa sổ hình/bộ giải mã trên máy phụ (hai máy nên dùng cùng phiên bản) và xem %TEMP%\\TwinScreen-display.log, TwinScreen-decode.log trên máy phụ."
+                    ));
+                    if send_started_at.elapsed() >= Duration::from_secs(8) && !no_ack_logged {
+                        no_ack_logged = true;
+                        write_encoder_note(&format!(
+                            "may nhan {addr} da gui TKRQ nhung chua co TSAK sau 8s - kiem tra cua so hinh/bo giai ma tren may phu"
+                        ));
+                    }
+                } else {
+                    crate::server::set_send_text(&format!(
+                        "ĐANG GỬI tới {target}... chưa nhận xác nhận từ máy phụ (kiểm tra IP, cổng, mã PIN của máy phụ và tường lửa UDP)."
+                    ));
+                    if send_started_at.elapsed() >= Duration::from_secs(8) && !no_ack_logged {
+                        no_ack_logged = true;
+                        write_encoder_note(
+                            "chua nhan xac nhan TSAK sau 8s - kiem tra IP/cong/PIN/tuong lua",
+                        );
+                    }
                 }
             }
             win_start = std::time::Instant::now();
