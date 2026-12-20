@@ -722,6 +722,11 @@ fn serve_http_loop(listener: TcpListener) {
             }
             Err(_) => continue,
         };
+        // Đặt hạn đọc/ghi: WebView2 có thể mở kết nối trước (preconnect) mà không
+        // gửi gì; trước đây server đơn luồng đứng chờ mãi ở `read`, làm mọi lệnh
+        // API khác (kể cả `/api/local-ip`) bị treo -> giao diện kẹt "Đang lấy IP...".
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 4096];
         let n = match stream.read(&mut buf) {
             Ok(0) | Err(_) => continue,

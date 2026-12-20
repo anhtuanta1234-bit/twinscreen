@@ -1310,3 +1310,43 @@ nhật/cài lại bản mới, không chỉ máy chính):
    chọn còn lại rồi kết nối lại.
 3. Gửi `%TEMP%\\TwinScreen-*.log` từ **máy phụ** (decode.log, display.log, encoder.log) và
    từ máy chính để xác định chính xác bộ giải mã/cửa sổ hình.
+
+## D053 - Hết cảnh "Đang lấy IP..." rất lâu (HTTP nội bộ bị kết nối rỗng chặn) và cho Dừng khi đang kết nối (v0.2.48)
+
+**Yêu cầu:** người dùng gửi ảnh giao diện máy chính kẹt ở "Đang lấy IP..." rất lâu, và ảnh thứ
+hai cho thấy máy chính báo "máy phụ 192.168.1.170:9999 đã nhận gói và xin IDR nhưng chưa xác
+nhận vẽ được hình".
+
+**Nguyên nhân "Đang lấy IP...":** `serve_http_loop` chạy **một luồng duy nhất**, mỗi kết nối
+TCP được `stream.read` **không có hạn chờ**. WebView2 có thể mở kết nối trước (preconnect) mà
+không gửi byte nào; server đứng chờ mãi ở kết nối đó nên mọi lệnh API phía sau (kể cả
+`/api/local-ip`) bị xếp hàng — giao diện giữ nguyên "Đang lấy IP..." cho tới khi kết nối rỗng
+kia bị đóng. Đo trực tiếp `/api/local-ip` khi server rảnh chỉ mất 48 ms (máy phát triển), nên
+đây là lỗi nghẽn hàng đợi chứ không phải tính IP chậm. Cùng cơ chế đó cũng làm `/api/send`/
+`/api/stop-*` có thể bị treo bất chợt.
+
+**Bằng chứng mới cho lỗi kết nối (log máy chính v0.2.47):** dòng mới
+`may nhan 192.168.1.170:9999 xin IDR (TKRQ)` xác nhận nguồn TKRQ đúng là máy phụ cổng 9999:
+gói đã tới, PIN đúng, máy phụ xin IDR nhưng vẫn không gửi `TSAK`. Máy chính không thể ping/TCP
+17890 tới 192.168.1.170 nên không đọc được log/trạng thái máy phụ từ xa; chưa xác nhận được
+máy phụ đã dùng v0.2.47 hay chưa.
+
+**Quyết định:**
+1. `server.rs`: đặt hạn đọc 500 ms và hạn ghi 2 giây cho mọi kết nối TCP nội bộ; kết nối không
+   gửi dữ liệu bị bỏ sau 500 ms thay vì chặn cả HTTP server. Không đổi cấu trúc xử lý.
+2. UI: nút "Dừng kết nối" hiện cả khi đang ở trạng thái "Đang kết nối..." (trước đây bị ẩn,
+   kẹt ở "Đang kết nối..." là không dừng được, phải tắt app).
+3. Không hạ điều kiện thành công: vẫn cần `TSAK` = máy nhận đã vẽ được khung đầu. Không đổi
+   giao thức. Phiên bản 0.2.48.
+
+**Kiểm chứng trong gate:** fmt, clippy `-D warnings`, toàn bộ test, release, `check-exe` xanh.
+Chưa tự đo được bằng WebView2 thật trên hai máy; chưa có log máy phụ.
+
+**[CẦN NGƯỜI TEST]**
+1. Mở app, xem ô "Địa chỉ IP của máy này" hiện IP trong vòng ~1 giây (không còn kẹt
+   "Đang lấy IP...").
+2. Khi máy chính đang "Đang kết nối...", nút "Dừng kết nối" hiện để dừng ngay.
+3. Cập nhật máy phụ (Dell) lên **v0.2.48** (bấm "Kiểm tra phiên bản" trên máy phụ hoặc tải
+   release v0.2.48), rồi thử lại. Xem dòng trạng thái trên **giao diện máy phụ** báo nấc nào;
+   gửi `%TEMP%\\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-encoder.log`
+   từ **máy phụ** nếu vẫn chưa lên hình.

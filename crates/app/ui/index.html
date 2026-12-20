@@ -148,7 +148,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.47</div>
+      <div class="ver">v0.2.48</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -492,8 +492,11 @@
       if (state === 'connecting') {
         btn.classList.add('busy');
         btn.textContent = 'Đang kết nối…';
-        stop.style.display = 'none';
+        // Vẫn cho dừng khi đang chờ (máy phụ chưa xác nhận): trước đây nút bị ẩn
+        // nên kẹt ở "Đang kết nối…" là phải tắt cả ứng dụng.
+        stop.textContent = 'Dừng kết nối';
         stop.disabled = false;
+        stop.style.display = '';
       } else if (state === 'connected') {
         btn.classList.add('connected');
         btn.textContent = 'Kết nối thành công';
