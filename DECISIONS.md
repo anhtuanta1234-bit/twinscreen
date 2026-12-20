@@ -1500,3 +1500,77 @@ warnings`, toàn bộ test, `cargo build --release`, `check-exe` xanh (`TẤT C�
    tiết kiệm điện cho card Wi-Fi, hoặc dây LAN nếu có.
 5. Gửi lại `%TEMP%\TwinScreen-decode.log` ở máy phụ (tìm dòng `do tre may nhan ...`) và
    `%TEMP%\TwinScreen-encoder.log` ở máy chính để biết chặng nào còn chậm.
+
+## D057 — Kết thúc phiên dứt khoát cả hai máy: sửa luồng gửi mạng treo khi Dừng, gửi tín hiệu `TSST` báo dừng, chống chồng phiên (v0.2.52)
+
+**Hiện tượng người dùng báo:** các lượt kết nối bị đè lên nhau; bấm X (đóng cửa sổ) hoặc
+"Dừng kết nối" ở một máy thì máy kia vẫn ở trạng thái đã kết nối / cửa sổ hình đứng im, phải tắt
+hẳn cả hai ứng dụng mới kết nối lại được.
+
+**Nguyên nhân tìm thấy trong mã:**
+1. **Luồng gửi mạng treo vĩnh viễn khi dừng (máy chính):** sau vòng chụp, `run_net_send_capture`
+   bỏ `pkt_q_tx` rồi `join` luồng `ts-send`, nhưng bản sao `pkt_tx_for_hw` (dùng trong closure
+   `start_encoders`) vẫn còn sống nên kênh gói không bao giờ đóng; luồng `ts-send` đang chờ
+   `for pkt in pkt_q_rx` mãi mãi (cờ huỷ chỉ được kiểm tra khi có gói mới). Kết quả: bấm Dừng ở
+   máy chính thì luồng phiên không thoát, `SEND_RUNNING` vẫn bật, giao diện kẹt "Đang dừng…",
+   phiên sau gọi `/api/send` bị `stop_and_wait` hết 5 giây và báo "Phiên gửi trước chưa dừng
+   xong" → các lượt kết nối chồng lên nhau, buộc phải tắt ứng dụng.
+2. **Không có tín hiệu báo dừng giữa hai máy:** máy phụ đóng cửa sổ hình (X/Esc) hay bấm Dừng chỉ
+   dừng luồng nghe của nó; máy chính không hề biết, vẫn chụp/nén/gửi và báo "đã kết nối". Ngược
+   lại máy chính bấm Dừng/đóng ứng dụng thì máy phụ không nhận được gì (`idle_seconds = 0`, không
+   tự dừng), cửa sổ hình đứng im mãi.
+3. **Giao diện có thể có nhiều vòng `pollSession` cùng chạy:** bấm Dừng không huỷ vòng theo dõi
+   cũ; `stopSend` chỉ gửi lệnh dừng rồi trông chờ vòng cũ tự thấy trạng thái `stopped`. Nếu
+   trạng thái không đổi (do nguyên nhân 1), nút kẹt và mọi lần bấm Kết nối bị chặn bởi
+   `sessionActive/sessionBusy`.
+4. **Trạng thái chỉ suy từ chữ:** `state_of` chỉ nhìn chuỗi `"ĐANG ..."`; luồng phiên chết bất
+   thường (panic) để lại chuỗi cũ nên giao diện kẹt "Đang kết nối...".
+
+**Quyết định:**
+1. **Sửa luồng `ts-send`:** dùng `recv_timeout(50 ms)` và kiểm tra cờ huỷ mỗi vòng để thoát ngay
+   cả khi không còn gói; lúc kết thúc phiên đặt `cancel = true`, bỏ hết bản sao `pkt_q_tx` /
+   `pkt_tx_for_hw` trước khi `drop(hw_encoder)` và `join` luồng gửi. Bấm Dừng giờ thoát trong
+   dưới ~0,2 giây.
+2. **Tín hiệu dừng `TSST` (4 byte, UDP, cùng cổng hình):**
+   - Máy nhận gửi `TSST` tới địa chỉ máy chính (nguồn gói hình) khi phiên nghe kết thúc vì bất kỳ
+     lý do gì (bấm Dừng, đóng cửa sổ hình bằng X/Esc, lỗi). Máy chính nhận `TSST` ở luồng lắng
+     nghe cổng điều khiển → bật cờ huỷ, dừng phiên gửi, báo "Máy nhận đã dừng kết nối...".
+   - Máy chính gửi `TSST` (lặp 3 lần qua `StopNotice` tự Drop, kể cả đường lỗi `?`) khi phiên
+     gửi kết thúc. Máy nhận nhận `TSST` trong vòng nhận UDP → kết thúc phiên, thả kênh hình để
+     cửa sổ tự đóng, về trạng thái rảnh. Chỉ nhận `TSST` từ đúng IP máy chính đã gửi hình.
+   - Không đổi giao thức gói hình/TSC1/TSC2/TSAK/TKRQ; `TSST` là gói điều khiển 4 byte tương tự
+     `TSAK`/`TKRQ`.
+3. **Thoát ứng dụng dứt khoát:** thêm `shutdown_sessions()` (bật cờ huỷ cả phiên gửi và phiên
+   nghe, chờ tối đa 1,5 s mỗi phiên để kịp gửi `TSST`) và gọi khi cửa sổ native nhận
+   `CloseRequested`, ở `/api/quit`, sau khi cửa sổ native đóng, và trước khi tiến trình cập nhật
+   tự thoát. Đóng một máy giờ báo máy kia dừng theo, không còn treo "đã kết nối".
+4. **Chống chồng phiên ở backend và giao diện:**
+   - `state_of(text, connected, running)` dùng thêm cờ `SEND_RUNNING`/`LISTEN_RUNNING`: luồng
+     phiên đã thoát thì trạng thái là `stopped` (kèm câu "Phiên gửi/nghe đã dừng.") dù chuỗi cũ
+     còn "ĐANG ...".
+   - Luồng phiên bọc `catch_unwind`, panic được đổi thành "XONG (lỗi): ..." và luôn cập nhật
+     trạng thái.
+   - Giao diện thêm `pollToken`: mỗi lượt kết nối có mã riêng, vòng theo dõi cũ tự thoát khi
+     bấm Dừng hoặc lượt mới bắt đầu. `stopSend()` huỷ vòng cũ, giữ `sessionBusy` (không cho bấm
+     Kết nối chồng), chờ backend về `idle/stopped/error` tối đa 8 giây rồi luôn đưa nút về
+     "Kết nối" và báo trạng thái; nếu quá hạn mới báo chưa dừng hẳn.
+5. Phiên bản 0.2.52. Không đổi mặc định hiển thị/con trỏ/giao thức video.
+
+**Kiểm chứng trong gate:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+warnings`, toàn bộ test (có thêm test `state_of_reports_stopped_when_session_not_running`),
+`cargo build --release`, `check-exe` xanh (`TẤT CẢ XANH`). Chưa chạy được hai máy thật để kiểm
+chứng `TSST`/Dừng hai phía.
+
+**[CẦN NGƯỜI TEST]** trên máy chính + máy phụ (cả hai dùng v0.2.52):
+1. Cập nhật cả hai máy lên v0.2.52; kết nối, nhập đúng PIN đang hiện trên máy phụ.
+2. Bấm **Dừng kết nối** ở máy chính: nút phải trở lại "Kết nối" trong ~1 giây; cửa sổ hình ở
+   máy phụ tự đóng, máy phụ báo đã dừng; bấm Kết nối lại ngay được, không cần tắt app.
+3. Bấm **Dừng kết nối** ở máy phụ (hoặc nhấn Esc / đóng cửa sổ hình): máy chính tự dừng, báo
+   "Máy nhận đã dừng kết nối...", nút về "Kết nối"; kết nối lại ngay được.
+4. Kết nối rồi **đóng ứng dụng TwinScreen (nút X cửa sổ chính)** ở một máy: máy kia tự dừng phiên
+   và về trạng thái rảnh, không treo "đã kết nối"/cửa sổ hình đứng im.
+5. Thử bấm Kết nối → Dừng → Kết nối liên tiếp 3–5 lần ở cả hai phía: không có thông báo "Phiên
+   gửi/nghe trước chưa dừng xong", không chồng hai phiên, không phải tắt app.
+6. Nếu còn lỗi, gửi `%TEMP%\TwinScreen-encoder.log` (máy chính) và
+   `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` (máy phụ), tìm các dòng `TSST`,
+   `da dung ket noi`, `ket thuc nghe`.

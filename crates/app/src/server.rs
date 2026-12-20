@@ -79,6 +79,14 @@ fn stop_and_wait(
     true
 }
 
+/// Dừng mọi phiên đang chạy trước khi thoát ứng dụng (đóng cửa sổ hoặc /api/quit):
+/// bật cờ huỷ để phiên gửi/nghe kịp gửi "TSST" báo máy kia dừng theo và nhả cổng,
+/// tránh máy kia treo ở "đã kết nối" khi một bên đã tắt ứng dụng.
+fn shutdown_sessions() {
+    let _ = stop_and_wait(&SEND_RUNNING, &SEND_CANCEL, Duration::from_millis(1500));
+    let _ = stop_and_wait(&LISTEN_RUNNING, &LISTEN_CANCEL, Duration::from_millis(1500));
+}
+
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
 /// WebView2Loader.dll phát kèm cạnh exe (toolchain GNU liên kết động tới file này).
@@ -128,6 +136,7 @@ pub fn serve() -> Result<(), String> {
     std::thread::spawn(move || serve_http_loop(listener));
     match run_native_window(&url) {
         Ok(()) => {
+            shutdown_sessions();
             app_log("cua so native da dong - tien trinh thoat");
             Ok(())
         }
@@ -244,9 +253,17 @@ fn json_status(state: &str, text: &str) -> String {
     )
 }
 
-fn state_of(text: &str, connected: bool) -> &'static str {
+fn state_of(text: &str, connected: bool, running: bool) -> &'static str {
     if text.starts_with("ĐANG") {
-        if connected { "connected" } else { "connecting" }
+        // Luồng phiên đã thoát mà dòng trạng thái còn sót "ĐANG ..." (lỗi nội
+        // bộ/panic): báo đã dừng thay vì kẹt "Đang kết nối..." mãi.
+        if !running {
+            "stopped"
+        } else if connected {
+            "connected"
+        } else {
+            "connecting"
+        }
     } else if text.starts_with("XONG") {
         if text.contains("lỗi") {
             "error"
@@ -561,7 +578,9 @@ fn install_update_file(
             .map_err(|e| format!("khởi chạy cập nhật: {e}"))?;
     }
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        shutdown_sessions();
+        std::thread::sleep(std::time::Duration::from_millis(300));
         std::process::exit(0);
     });
     Ok(format!(
@@ -703,6 +722,7 @@ fn run_native_window(url: &str) -> Result<(), String> {
         } = event
         {
             app_log("nhan yeu cau dong cua so (CloseRequested) - thoat");
+            shutdown_sessions();
             *control_flow = ControlFlow::Exit;
         }
     });
@@ -793,6 +813,7 @@ fn serve_http_loop(listener: TcpListener) {
             "/api/quit" => {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(300));
+                    shutdown_sessions();
                     std::process::exit(0);
                 });
                 let body = json_ok("Đang đóng ứng dụng...");
@@ -880,18 +901,23 @@ fn serve_http_loop(listener: TcpListener) {
                                 std::thread::spawn(move || {
                                     // Sống tới hết luồng: hạ cờ RUNNING khi phiên kết thúc.
                                     let _run_guard = run_guard;
-                                    let msg = match run_net_send_capture(
-                                        &target_move,
-                                        &pin,
-                                        secs,
-                                        u32::MAX,
-                                        &cancel,
-                                        max_edge,
-                                        bitrate,
-                                        fps,
+                                    let msg = match std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            run_net_send_capture(
+                                                &target_move,
+                                                &pin,
+                                                secs,
+                                                u32::MAX,
+                                                &cancel,
+                                                max_edge,
+                                                bitrate,
+                                                fps,
+                                            )
+                                        }),
                                     ) {
-                                        Ok(s) => format!("XONG: {s}"),
-                                        Err(e) => format!("XONG (lỗi): {e}"),
+                                        Ok(Ok(s)) => format!("XONG: {s}"),
+                                        Ok(Err(e)) => format!("XONG (lỗi): {e}"),
+                                        Err(_) => "XONG (lỗi): luồng gửi bị lỗi nội bộ".to_string(),
                                     };
                                     // Vòng lặp chính có thể thoát vì hết thời gian: dừng
                                     // luôn luồng gửi con trỏ và luồng nhận chuột của phiên.
@@ -910,12 +936,18 @@ fn serve_http_loop(listener: TcpListener) {
             "/api/send-status" => {
                 let st = SEND_STATE.lock().map(|s| s.clone()).unwrap_or_default();
                 let connected = crate::SEND_CONNECTED.load(Ordering::Relaxed);
+                let running = SEND_RUNNING.load(Ordering::Relaxed);
                 let text = if st.is_empty() {
                     "Chưa gửi kết nối nào.".to_string()
                 } else {
                     st
                 };
-                let state = state_of(&text, connected);
+                let state = state_of(&text, connected, running);
+                let text = if state == "stopped" && text.starts_with("ĐANG") {
+                    "Phiên gửi đã dừng.".to_string()
+                } else {
+                    text
+                };
                 let body = json_status(state, &text);
                 ("200 OK", "application/json; charset=utf-8", body)
             }
@@ -974,17 +1006,24 @@ fn serve_http_loop(listener: TcpListener) {
                                     let run_guard = RunningGuard::new(&LISTEN_RUNNING);
                                     std::thread::spawn(move || {
                                         let _run_guard = run_guard;
-                                        let msg = match run_net_recv_on_socket(
-                                            sock,
-                                            port,
-                                            secs,
-                                            &pin,
-                                            0,
-                                            &cancel,
-                                            low_latency,
+                                        let msg = match std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                run_net_recv_on_socket(
+                                                    sock,
+                                                    port,
+                                                    secs,
+                                                    &pin,
+                                                    0,
+                                                    &cancel,
+                                                    low_latency,
+                                                )
+                                            }),
                                         ) {
-                                            Ok(s) => format!("XONG: {s}"),
-                                            Err(e) => format!("XONG (lỗi): {e}"),
+                                            Ok(Ok(s)) => format!("XONG: {s}"),
+                                            Ok(Err(e)) => format!("XONG (lỗi): {e}"),
+                                            Err(_) => {
+                                                "XONG (lỗi): luồng nghe bị lỗi nội bộ".to_string()
+                                            }
                                         };
                                         cancel.store(true, Ordering::Relaxed);
                                         if let Ok(mut st) = LISTEN_STATE.lock() {
@@ -1004,12 +1043,18 @@ fn serve_http_loop(listener: TcpListener) {
             "/api/listen-status" => {
                 let st = LISTEN_STATE.lock().map(|s| s.clone()).unwrap_or_default();
                 let connected = crate::DISPLAY_CONNECTED.load(Ordering::Relaxed);
+                let running = LISTEN_RUNNING.load(Ordering::Relaxed);
                 let text = if st.is_empty() {
                     "Chưa nghe kết nối nào.".to_string()
                 } else {
                     st
                 };
-                let state = state_of(&text, connected);
+                let state = state_of(&text, connected, running);
+                let text = if state == "stopped" && text.starts_with("ĐANG") {
+                    "Phiên nghe đã dừng.".to_string()
+                } else {
+                    text
+                };
                 let body = json_status(state, &text);
                 ("200 OK", "application/json; charset=utf-8", body)
             }
@@ -1390,6 +1435,26 @@ mod reconnect_tests {
         });
         assert!(h.join().is_ok());
         assert!(!GUARD_FLAG.load(Ordering::Relaxed));
+    }
+
+    /// Trạng thái không được kẹt "đang kết nối" khi luồng phiên đã thoát.
+    #[test]
+    fn state_of_reports_stopped_when_session_not_running() {
+        assert_eq!(
+            state_of("ĐANG GỬI tới 1.2.3.4:9999...", false, true),
+            "connecting"
+        );
+        assert_eq!(
+            state_of("ĐANG GỬI tới 1.2.3.4:9999...", true, true),
+            "connected"
+        );
+        assert_eq!(
+            state_of("ĐANG GỬI tới 1.2.3.4:9999...", true, false),
+            "stopped"
+        );
+        assert_eq!(state_of("XONG: ok", false, false), "stopped");
+        assert_eq!(state_of("XONG (lỗi): hỏng", false, false), "error");
+        assert_eq!(state_of("", false, false), "idle");
     }
 
     /// PIN rỗng phải bị từ chối thay vì lặng lẽ dùng khóa mặc định (lệch PIN máy nhận).

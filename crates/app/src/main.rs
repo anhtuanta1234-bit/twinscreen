@@ -1361,6 +1361,16 @@ pub(crate) fn run_net_recv_on_socket(
         match sock.recv_from(&mut buf) {
             Ok((n, addr)) => {
                 last_packet = std::time::Instant::now();
+                // Máy chính bấm "Dừng kết nối" / đóng cửa sổ / đóng ứng dụng: TSST
+                // báo dừng phiên ngay để cửa sổ hình tự đóng thay vì đứng im.
+                // Chỉ nhận từ đúng máy chính đã gửi hình (nếu đã biết địa chỉ).
+                if n >= 4 && &buf[..4] == b"TSST" {
+                    if peer.is_none_or(|p| p.ip() == addr.ip()) {
+                        ended_reason = "máy chính đã dừng kết nối";
+                        break;
+                    }
+                    continue;
+                }
                 raw_packets += 1;
                 if !first_packet_logged {
                     first_packet_logged = true;
@@ -1463,6 +1473,12 @@ pub(crate) fn run_net_recv_on_socket(
     cursor_cancel.store(true, Ordering::Relaxed);
     if let Some(t) = cursor_thread {
         let _ = t.join();
+    }
+    // Báo máy chính dừng phiên (bấm Dừng kết nối / đóng cửa sổ hình / lỗi):
+    // trước đây máy chính không hề biết, vẫn chụp-nén-gửi mãi và báo "đã kết
+    // nối", nên lần kết nối sau bị chồng lên phiên cũ.
+    if let Some(p) = peer {
+        send_stop_notice(&sock, &p.to_string());
     }
     drop(display.tx);
     log_decode(&format!(
@@ -2132,6 +2148,27 @@ fn write_encoder_note(note: &str) {
     }
 }
 
+/// Gửi tín hiệu "TSST" (TwinScreen STop) 3 lần tới máy kia khi phiên kết thúc.
+/// UDP có thể mất gói nên gửi lặp; gói nhỏ 4 byte, không mã hoá giống TSAK/TKRQ.
+fn send_stop_notice(sock: &UdpSocket, target: &str) {
+    for _ in 0..3 {
+        let _ = sock.send_to(b"TSST", target);
+    }
+}
+
+/// Tự gửi "TSST" khi hàm gửi hình kết thúc (kể cả đường lỗi `?`), để máy nhận
+/// đóng cửa sổ hình và về trạng thái rảnh thay vì treo kết nối cũ.
+struct StopNotice {
+    sock: UdpSocket,
+    target: String,
+}
+
+impl Drop for StopNotice {
+    fn drop(&mut self) {
+        send_stop_notice(&self.sock, &self.target);
+    }
+}
+
 fn send_encoded_packet(
     sock: &UdpSocket,
     target: &str,
@@ -2198,6 +2235,11 @@ pub(crate) fn run_net_send_capture(
     let cipher = SessionCipher::new(&key);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind UDP: {e}"))?;
     set_send_buffer(&sock);
+    // Gửi TSST cho máy nhận khi phiên này kết thúc vì bất kỳ lý do gì.
+    let _stop_notice = sock.try_clone().ok().map(|notice_sock| StopNotice {
+        sock: notice_sock,
+        target: target.clone(),
+    });
     let _timer = TimerGuard::new();
     SEND_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     // Máy nhận gửi "TSAK" khi đã VẼ được khung hình đầu tiên. Chỉ khi nhận được
@@ -2209,10 +2251,14 @@ pub(crate) fn run_net_send_capture(
     // đúng chỗ đang tắc thay vì luôn đổ lỗi "kiểm tra IP/cổng/PIN/tường lửa".
     let tkrq_peer: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
+    // Máy nhận đã gửi "TSST" (đóng cửa sổ hình hoặc bấm Dừng): dừng phiên gửi
+    // ngay thay vì tiếp tục chụp/nén/gửi vào khoảng không.
+    let peer_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let cancel_ack = std::sync::Arc::clone(cancel);
         let force_keyframe = std::sync::Arc::clone(&force_keyframe);
         let tkrq_peer = std::sync::Arc::clone(&tkrq_peer);
+        let peer_stopped = std::sync::Arc::clone(&peer_stopped);
         if let Ok(ack_sock) = sock.try_clone() {
             std::thread::spawn(move || {
                 let _timer = TimerGuard::new();
@@ -2220,6 +2266,14 @@ pub(crate) fn run_net_send_capture(
                 let mut buf = [0u8; 32];
                 while !cancel_ack.load(std::sync::atomic::Ordering::Relaxed) {
                     match ack_sock.recv_from(&mut buf) {
+                        Ok((n, addr)) if n >= 4 && &buf[..4] == b"TSST" => {
+                            if !peer_stopped.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                write_encoder_note(&format!(
+                                    "may nhan {addr} da dung ket noi (TSST) - dung phien gui"
+                                ));
+                            }
+                            cancel_ack.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         Ok((n, addr)) if n >= 4 && &buf[..4] == b"TSAK" => {
                             if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
                                 write_encoder_note(&format!(
@@ -2326,7 +2380,20 @@ pub(crate) fn run_net_send_capture(
                 let _timer = TimerGuard::new();
                 let mut frame_id: u32 = 0;
                 let mut packets: u32 = 0;
-                for pkt in pkt_q_rx {
+                // Dùng recv_timeout thay vì `for pkt in recv`: khi dừng phiên, cờ
+                // huỷ phải làm luồng này thoát ngay cả lúc không còn gói nào tới
+                // (trước đây nó chờ mãi, `join` treo và nút Dừng không bao giờ xong).
+                loop {
+                    let pkt = match pkt_q_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(p) => p,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if cancel_send.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     if cancel_send.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
@@ -2715,6 +2782,12 @@ pub(crate) fn run_net_send_capture(
             win_sent_base = sent_now;
         }
     }
+    // Dừng hẳn mọi luồng con trước khi chờ luồng gửi mạng. Trước đây kênh gói
+    // vẫn còn bản sao `pkt_tx_for_hw` nên luồng gửi chờ `recv` mãi không thoát,
+    // `join` treo vĩnh viễn: bấm Dừng kết nối không bao giờ xong và phiên sau bị
+    // chồng lên phiên cũ ("Phiên gửi trước chưa dừng xong").
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(pkt_tx_for_hw);
     drop(pkt_q_tx);
     drop(hw_encoder);
     drop(encoder);
@@ -2725,6 +2798,13 @@ pub(crate) fn run_net_send_capture(
         && let Some(e) = g.as_ref()
     {
         return Err(e.clone());
+    }
+    if peer_stopped.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(format!(
+            "Máy nhận đã dừng kết nối (đóng cửa sổ hình hoặc bấm Dừng kết nối). Đã gửi {} khung / {} gói trước khi dừng.",
+            sent_frames.load(std::sync::atomic::Ordering::Relaxed),
+            sent_packets.load(std::sync::atomic::Ordering::Relaxed),
+        ));
     }
     Ok(format!(
         "Đã gửi hình tới {target}: sent_frames={}, sent_packets={}, driver ảo: {driver_note}",
