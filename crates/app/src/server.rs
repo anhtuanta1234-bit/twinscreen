@@ -13,6 +13,20 @@ use crate::{
 
 static LISTEN_STATE: Mutex<String> = Mutex::new(String::new());
 static SEND_STATE: Mutex<String> = Mutex::new(String::new());
+
+/// Cập nhật dòng trạng thái phiên nghe/gửi từ luồng mạng để giao diện báo được
+/// nguyên nhân khi chưa có hình (chưa nhận gói, sai PIN...).
+pub(crate) fn set_listen_text(text: &str) {
+    if let Ok(mut st) = LISTEN_STATE.lock() {
+        *st = text.to_string();
+    }
+}
+
+pub(crate) fn set_send_text(text: &str) {
+    if let Ok(mut st) = SEND_STATE.lock() {
+        *st = text.to_string();
+    }
+}
 /// Mỗi phiên có cờ huỷ RIÊNG. Trước đây dùng một cờ dùng chung: phiên mới đặt cờ
 /// về false làm luồng cũ (gửi con trỏ, nhận chuột) sống lại, còn phiên cũ chưa
 /// thoát hẳn thì giữ cổng UDP/capture, khiến lần kết nối sau báo thành công mà
@@ -170,6 +184,20 @@ fn query_param(path: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// PIN của giao diện phải được nhập tường minh. Trước đây PIN rỗng lặng lẽ rơi về
+/// khóa mặc định trong khi máy nhận dùng PIN ngẫu nhiên -> hai bên lệch khóa và
+/// "đang kết nối" mãi mà không báo lỗi.
+fn ui_pin(raw: Option<String>) -> Result<String, String> {
+    let pin = raw.unwrap_or_default();
+    if pin.trim().is_empty() {
+        return Err(
+            "Thiếu mã PIN. Hãy nhập đúng mã PIN đang hiển thị ở ô “Mã PIN của máy này” trên máy còn lại."
+                .to_string(),
+        );
+    }
+    Ok(pin)
 }
 
 fn url_decode(s: &str) -> String {
@@ -802,72 +830,75 @@ fn serve_http_loop(listener: TcpListener) {
                     query_param(&raw_path, "target").unwrap_or_else(|| "127.0.0.1".to_string());
                 let body = match sanitize_target(&raw_target, query_param(&raw_path, "port")) {
                     Err(e) => json_err(&e),
-                    Ok(target) => {
-                        let pin = query_param(&raw_path, "pin")
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
-                        // 0 = không giới hạn: phiên chỉ dừng khi người dùng bấm Dừng
-                        // kết nối. Trước đây mặc định 600 giây nên tự ngắt sau 10 phút.
-                        let secs: u64 = query_param(&raw_path, "seconds")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
-                        let (max_edge, bitrate, fps) =
-                            match query_param(&raw_path, "quality").as_deref() {
-                                // Bitrate cao hơn trước (12/16/25 → 16/24/36 Mbps): kéo
-                                // cửa sổ, mở trình duyệt là cả màn hình đổi liên tục, bitrate
-                                // thấp làm bộ nén phải bỏ bớt chi tiết và hình bị "nhòe theo"
-                                // nên nhìn như giật. Vẫn dưới 40 Mbps nên WiFi 5/6 thoải mái.
-                                Some("smooth") => (1920u32, 16_000_000u32, 60u32),
-                                Some("sharp") => (1920u32, 36_000_000u32, 60u32),
-                                _ => (1920u32, 24_000_000u32, 60u32),
-                            };
-                        // Phiên cũ phải thoát HẲN trước khi mở phiên mới, nếu không
-                        // hai luồng cùng chụp/ghi trạng thái và cổng sẽ chồng nhau.
-                        if !stop_and_wait(&SEND_RUNNING, &SEND_CANCEL, Duration::from_millis(5000))
-                        {
-                            json_err(
-                                "Phiên gửi trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
-                            )
-                        } else {
-                            // Đặt lại cờ "đã kết nối" TRƯỚC khi chạy: nếu để cờ cũ,
-                            // giao diện đọc được true của phiên trước và báo thành
-                            // công trong khi chưa có khung hình nào tới máy nhận.
-                            crate::SEND_CONNECTED.store(false, Ordering::Relaxed);
-                            let cancel = Arc::new(AtomicBool::new(false));
-                            if let Ok(mut slot) = SEND_CANCEL.lock() {
-                                *slot = Some(Arc::clone(&cancel));
-                            }
-                            if let Ok(mut st) = SEND_STATE.lock() {
-                                *st = format!("ĐANG GỬI tới {target}...");
-                            }
-                            let run_guard = RunningGuard::new(&SEND_RUNNING);
-                            let target_move = target.clone();
-                            std::thread::spawn(move || {
-                                // Sống tới hết luồng: hạ cờ RUNNING khi phiên kết thúc.
-                                let _run_guard = run_guard;
-                                let msg = match run_net_send_capture(
-                                    &target_move,
-                                    &pin,
-                                    secs,
-                                    u32::MAX,
-                                    &cancel,
-                                    max_edge,
-                                    bitrate,
-                                    fps,
-                                ) {
-                                    Ok(s) => format!("XONG: {s}"),
-                                    Err(e) => format!("XONG (lỗi): {e}"),
+                    Ok(target) => match ui_pin(query_param(&raw_path, "pin")) {
+                        Err(e) => json_err(&e),
+                        Ok(pin) => {
+                            // 0 = không giới hạn: phiên chỉ dừng khi người dùng bấm Dừng
+                            // kết nối. Trước đây mặc định 600 giây nên tự ngắt sau 10 phút.
+                            let secs: u64 = query_param(&raw_path, "seconds")
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let (max_edge, bitrate, fps) =
+                                match query_param(&raw_path, "quality").as_deref() {
+                                    // Bitrate cao hơn trước (12/16/25 → 16/24/36 Mbps): kéo
+                                    // cửa sổ, mở trình duyệt là cả màn hình đổi liên tục, bitrate
+                                    // thấp làm bộ nén phải bỏ bớt chi tiết và hình bị "nhòe theo"
+                                    // nên nhìn như giật. Vẫn dưới 40 Mbps nên WiFi 5/6 thoải mái.
+                                    Some("smooth") => (1920u32, 16_000_000u32, 60u32),
+                                    Some("sharp") => (1920u32, 36_000_000u32, 60u32),
+                                    _ => (1920u32, 24_000_000u32, 60u32),
                                 };
-                                // Vòng lặp chính có thể thoát vì hết thời gian: dừng
-                                // luôn luồng gửi con trỏ và luồng nhận chuột của phiên.
-                                cancel.store(true, Ordering::Relaxed);
-                                if let Ok(mut st) = SEND_STATE.lock() {
-                                    *st = msg;
+                            // Phiên cũ phải thoát HẲN trước khi mở phiên mới, nếu không
+                            // hai luồng cùng chụp/ghi trạng thái và cổng sẽ chồng nhau.
+                            if !stop_and_wait(
+                                &SEND_RUNNING,
+                                &SEND_CANCEL,
+                                Duration::from_millis(5000),
+                            ) {
+                                json_err(
+                                    "Phiên gửi trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
+                                )
+                            } else {
+                                // Đặt lại cờ "đã kết nối" TRƯỚC khi chạy: nếu để cờ cũ,
+                                // giao diện đọc được true của phiên trước và báo thành
+                                // công trong khi chưa có khung hình nào tới máy nhận.
+                                crate::SEND_CONNECTED.store(false, Ordering::Relaxed);
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                if let Ok(mut slot) = SEND_CANCEL.lock() {
+                                    *slot = Some(Arc::clone(&cancel));
                                 }
-                            });
-                            json_ok(&format!("Đã bắt đầu gửi tới {target}."))
+                                if let Ok(mut st) = SEND_STATE.lock() {
+                                    *st = format!("ĐANG GỬI tới {target}...");
+                                }
+                                let run_guard = RunningGuard::new(&SEND_RUNNING);
+                                let target_move = target.clone();
+                                std::thread::spawn(move || {
+                                    // Sống tới hết luồng: hạ cờ RUNNING khi phiên kết thúc.
+                                    let _run_guard = run_guard;
+                                    let msg = match run_net_send_capture(
+                                        &target_move,
+                                        &pin,
+                                        secs,
+                                        u32::MAX,
+                                        &cancel,
+                                        max_edge,
+                                        bitrate,
+                                        fps,
+                                    ) {
+                                        Ok(s) => format!("XONG: {s}"),
+                                        Err(e) => format!("XONG (lỗi): {e}"),
+                                    };
+                                    // Vòng lặp chính có thể thoát vì hết thời gian: dừng
+                                    // luôn luồng gửi con trỏ và luồng nhận chuột của phiên.
+                                    cancel.store(true, Ordering::Relaxed);
+                                    if let Ok(mut st) = SEND_STATE.lock() {
+                                        *st = msg;
+                                    }
+                                });
+                                json_ok(&format!("Đã bắt đầu gửi tới {target}."))
+                            }
                         }
-                    }
+                    },
                 };
                 ("200 OK", "application/json; charset=utf-8", body)
             }
@@ -896,9 +927,6 @@ fn serve_http_loop(listener: TcpListener) {
                 let port: u16 = query_param(&raw_path, "port")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(9999);
-                let pin = query_param(&raw_path, "pin")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "twinscreen-loopback-test-secret".to_string());
                 // 0 = không giới hạn thời gian nghe: cửa sổ hình chỉ đóng khi người
                 // dùng bấm Esc hoặc bấm Dừng kết nối ở máy chính.
                 let secs: u64 = query_param(&raw_path, "seconds")
@@ -907,53 +935,61 @@ fn serve_http_loop(listener: TcpListener) {
                 // Bộ giải mã độ trễ thấp (OpenH264) là mặc định; chọn "windows"
                 // để quay lại bộ giải mã Media Foundation của Windows.
                 let low_latency = query_param(&raw_path, "decoder").as_deref() != Some("windows");
-                let body = if !stop_and_wait(
-                    &LISTEN_RUNNING,
-                    &LISTEN_CANCEL,
-                    Duration::from_millis(5000),
-                ) {
-                    json_err("Phiên nghe trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.")
-                } else {
-                    // Mở cổng NGAY trong yêu cầu này: nếu cổng còn bị phiên cũ giữ,
-                    // báo lỗi thật cho giao diện thay vì trả "thành công" rồi mới
-                    // chết trong luồng nền.
-                    match std::net::UdpSocket::bind(("0.0.0.0", port)) {
-                        Err(e) => json_err(&format!(
-                            "Không mở được cổng UDP {port}: {e}. Hãy bấm Dừng kết nối ở phiên cũ hoặc kiểm tra ứng dụng khác đang dùng cổng này."
-                        )),
-                        Ok(sock) => {
-                            crate::DISPLAY_CONNECTED.store(false, Ordering::Relaxed);
-                            let cancel = Arc::new(AtomicBool::new(false));
-                            if let Ok(mut slot) = LISTEN_CANCEL.lock() {
-                                *slot = Some(Arc::clone(&cancel));
-                            }
-                            if let Ok(mut st) = LISTEN_STATE.lock() {
-                                *st =
-                                    format!("ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi.");
-                            }
-                            let run_guard = RunningGuard::new(&LISTEN_RUNNING);
-                            std::thread::spawn(move || {
-                                let _run_guard = run_guard;
-                                let msg = match run_net_recv_on_socket(
-                                    sock,
-                                    port,
-                                    secs,
-                                    &pin,
-                                    0,
-                                    &cancel,
-                                    low_latency,
-                                ) {
-                                    Ok(s) => format!("XONG: {s}"),
-                                    Err(e) => format!("XONG (lỗi): {e}"),
-                                };
-                                cancel.store(true, Ordering::Relaxed);
-                                if let Ok(mut st) = LISTEN_STATE.lock() {
-                                    *st = msg;
+                let body = match ui_pin(query_param(&raw_path, "pin")) {
+                    Err(e) => json_err(&e),
+                    Ok(pin) => {
+                        if !stop_and_wait(
+                            &LISTEN_RUNNING,
+                            &LISTEN_CANCEL,
+                            Duration::from_millis(5000),
+                        ) {
+                            json_err(
+                                "Phiên nghe trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
+                            )
+                        } else {
+                            // Mở cổng NGAY trong yêu cầu này: nếu cổng còn bị phiên cũ giữ,
+                            // báo lỗi thật cho giao diện thay vì trả "thành công" rồi mới
+                            // chết trong luồng nền.
+                            match std::net::UdpSocket::bind(("0.0.0.0", port)) {
+                                Err(e) => json_err(&format!(
+                                    "Không mở được cổng UDP {port}: {e}. Hãy bấm Dừng kết nối ở phiên cũ hoặc kiểm tra ứng dụng khác đang dùng cổng này."
+                                )),
+                                Ok(sock) => {
+                                    crate::DISPLAY_CONNECTED.store(false, Ordering::Relaxed);
+                                    let cancel = Arc::new(AtomicBool::new(false));
+                                    if let Ok(mut slot) = LISTEN_CANCEL.lock() {
+                                        *slot = Some(Arc::clone(&cancel));
+                                    }
+                                    if let Ok(mut st) = LISTEN_STATE.lock() {
+                                        *st = format!(
+                                            "ĐANG NGHE cổng {port}... Hãy bấm Kết nối ở máy gửi."
+                                        );
+                                    }
+                                    let run_guard = RunningGuard::new(&LISTEN_RUNNING);
+                                    std::thread::spawn(move || {
+                                        let _run_guard = run_guard;
+                                        let msg = match run_net_recv_on_socket(
+                                            sock,
+                                            port,
+                                            secs,
+                                            &pin,
+                                            0,
+                                            &cancel,
+                                            low_latency,
+                                        ) {
+                                            Ok(s) => format!("XONG: {s}"),
+                                            Err(e) => format!("XONG (lỗi): {e}"),
+                                        };
+                                        cancel.store(true, Ordering::Relaxed);
+                                        if let Ok(mut st) = LISTEN_STATE.lock() {
+                                            *st = msg;
+                                        }
+                                    });
+                                    json_ok(&format!(
+                                        "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Bấm Dừng kết nối hoặc nhấn Esc ở cửa sổ hình để dừng."
+                                    ))
                                 }
-                            });
-                            json_ok(&format!(
-                                "Đã bắt đầu nghe UDP cổng {port}. Hãy bấm Kết nối ở máy gửi. Bấm Dừng kết nối hoặc nhấn Esc ở cửa sổ hình để dừng."
-                            ))
+                            }
                         }
                     }
                 };
@@ -1333,5 +1369,17 @@ mod reconnect_tests {
         });
         assert!(h.join().is_ok());
         assert!(!GUARD_FLAG.load(Ordering::Relaxed));
+    }
+
+    /// PIN rỗng phải bị từ chối thay vì lặng lẽ dùng khóa mặc định (lệch PIN máy nhận).
+    #[test]
+    fn ui_pin_requires_explicit_pin() {
+        assert!(ui_pin(None).is_err());
+        assert!(ui_pin(Some(String::new())).is_err());
+        assert!(ui_pin(Some("   ".to_string())).is_err());
+        assert_eq!(
+            ui_pin(Some("123456".to_string())).unwrap_or_default(),
+            "123456"
+        );
     }
 }

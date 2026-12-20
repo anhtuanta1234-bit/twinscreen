@@ -1207,3 +1207,59 @@ test, release và kiểm `.exe` một file: xanh.
 cú bấm trái/phải/giữa ăn ngay kể cả bấm cực nhanh; kéo thả không kẹt nút; mở lên không giật;
 không tự thoát 10–30 phút; log `TwinScreen-decode.log` ghi `bo giai ma: DXVA...`. Độ trễ bằng 0
 là không thể về vật lý; đây là giảm các nguyên nhân đo được trong mã.
+
+## D051 - Chẩn đoán "không kết nối được" giữa máy chính và máy phụ: PIN bị bỏ qua, lỗi giải mã im lặng (v0.2.46)
+
+**Yêu cầu:** người dùng báo không kết nối được giữa máy chính và máy phụ; cần kiểm tra lý do từ
+log thật, không đoán.
+
+**Bằng chứng từ log thật trên máy chính (LENOVO 82FG, i5-1135G7, Iris Xe, Win11):**
+- `%TEMP%\TwinScreen-encoder.log` (18:18:38-21:09:50, 2310 dòng) có **2220 dòng**
+  `may nhan xin IDR (TKRQ)`, 74 dòng `may chinh qua tai: gui 15-23 fps, ha nhip 45-51`, và
+  nhiều lần mất quyền chụp rồi tạo lại capture; `TwinScreen-capture.log` (11:49-21:09, 8717
+  dòng) có các chu kỳ `acquire access lost ... 0x887A0026` / `new_inner mode=2`. Tức là có lúc
+  gói UDP đã đi tới máy phụ (máy phụ xin IDR được) nhưng máy phụ giải mã/trả hình kém, còn
+  máy chính không có dòng nào báo đã nhận `TSAK`.
+- `%TEMP%\TwinScreen-app.log`: sau 21:09 app đóng/mở lại (pid 18344), không có thêm hoạt
+  động gửi nào; `TwinScreen-decode.log` (12:30) chỉ có `bo giai ma: DXVA...` và các dòng
+  `luong giai ma ket thuc: decoded=0`. Không có log của máy phụ (Dell Vostro 3520) trên máy
+  này nên không thể khẳng định riêng nguyên nhân phía máy phụ.
+- Rà mã đường kết nối (UI + `server.rs` + `main.rs`) thấy lỗi im lặng chắc chắn: giao diện
+  sinh PIN ngẫu nhiên mỗi lần mở (`currentPin = genPin()`), máy nhận nghe bằng PIN đó; nhưng
+  ở máy gửi, ô "Mã PIN của máy còn lại" **chỉ được dùng khi tick checkbox "Cần xác nhận đúng
+  mã PIN..."** (mặc định không tick). Không tick (hoặc để trống PIN) thì UI gửi `pin=` rỗng,
+  `server.rs` lặng lẽ thay bằng khóa mặc định `twinscreen-loopback-test-secret` -> hai bên
+  lệch khóa; vòng nhận UDP của máy phụ gặp `cipher.decrypt` lỗi thì `continue` không log,
+  không đổi trạng thái; máy gửi chỉ bật "đã kết nối" khi nhận `TSAK` nên giao diện đứng ở
+  "Đang kết nối..." mãi và không nói vì sao. Thêm nữa, log không ghi số gói nhận/giải mã lỗi
+  nên không phân biệt được chưa tới gói với sai PIN.
+
+**Quyết định:**
+1. UI (`crates/app/ui/index.html`): bỏ checkbox tùy chọn PIN; máy gửi **bắt buộc** nhập PIN
+   đang hiện ở ô "Mã PIN của máy này" trên máy nhận (có nhắc PIN đổi mỗi lần mở app) mới cho
+   bấm Kết nối; luôn gửi `pin=pinOther`. Xóa `onConfirmPin`.
+2. `server.rs`: thêm `ui_pin()` bắt PIN không rỗng cho cả `/api/send` lẫn `/api/listen`, trả
+   lỗi rõ ràng thay vì rơi về khóa mặc định; thêm test `ui_pin_requires_explicit_pin`.
+3. Chẩn đoán `main.rs`: máy nhận ghi `TwinScreen-decode.log` khi bắt đầu nghe, gói đầu tiên,
+   gói không giải mã được (sai PIN/khác khóa, giới hạn tần suất), khung đầu tiên giải mã được
+   và tổng kết `raw/hop_le/sai_khoa/sai_dinh_dang/ghep/giai_ma/da_ve`. Khi chưa có hình sau
+   5 giây, dòng trạng thái `/api/listen-status` nói rõ: chưa nhận gói nào (kiểm tra IP, mạng,
+   tường lửa UDP 9999 + 10000) hoặc có gói nhưng sai PIN. Máy gửi ghi `TSAK` vào
+   `TwinScreen-encoder.log` khi máy nhận xác nhận; sau 8 giây chưa có `TSAK` thì ghi chú và
+   đổi `/api/send-status` thành lời nhắc kiểm tra IP/cổng/PIN/tường lửa.
+4. Không thay đổi giao thức UDP/TSC1/TSC2/TSIN/TSAK/TKRQ; vẫn giữ các đường chuẩn đoán hiện
+   có. Phiên bản 0.2.46.
+
+**Kiểm chứng trong gate:** `ui_pin_requires_explicit_pin` pass; toàn bộ test cũ pass; fmt,
+clippy `-D warnings`, release và `check-exe` xanh. Chưa tự tái hiện được hai máy (máy phát
+triển chỉ một màn hình, phiên desktop dev từ chối DDA) và không có log máy phụ.
+
+**[CẦN NGƯỜI TEST]** trên hai laptop WiFi/LAN thật (bản 0.2.46 cả hai máy):
+1. Máy phụ bấm Kết nối (nghe), bấm con mắt xem PIN; máy chính nhập đúng PIN đó rồi bấm Kết nối.
+   Kiểm tra kết nối được và có hình.
+2. Cố ý nhập sai PIN để xem máy phụ báo "có gói tới nhưng không giải mã được: sai mã PIN"
+   trong vòng ~5-6 giây, và `%TEMP%\TwinScreen-decode.log` có dòng `khong giai ma duoc goi`.
+3. Chưa bấm Kết nối ở máy phụ (hoặc chặn UDP) để xem máy chính báo "chưa nhận xác nhận..."
+   và máy phụ báo "chưa nhận gói nào...".
+4. Gửi lại log `%TEMP%\TwinScreen-*.log` từ **cả hai máy** nếu vẫn lỗi (đặc biệt log máy phụ)
+   để xác định nốt phía máy nhận (DXVA, TKRQ, tải WiFi).

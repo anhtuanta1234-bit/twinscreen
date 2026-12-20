@@ -1114,7 +1114,9 @@ pub(crate) fn run_net_recv_on_socket(
                         match dec.decode(&dp) {
                             Ok(Some(frame)) => {
                                 consecutive_errors = 0;
-                                decoded_counter.fetch_add(1, Ordering::Relaxed);
+                                if decoded_counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    log_decode("da giai ma khung dau tien");
+                                }
                                 push_decoded_frame(&tx, frame, &displayed_counter);
                             }
                             Ok(None) => {
@@ -1169,6 +1171,9 @@ pub(crate) fn run_net_recv_on_socket(
         })
     };
 
+    // Giữ chẩn đoán ngắn để biết kết nối tắc ở đâu: chưa nhận gói / sai PIN /
+    // đã mã hoá nhưng chưa giải mã được / đã có hình.
+    log_decode(&format!("bat dau nghe UDP {port}"));
     // Đệm nhận tối đa của một datagram UDP (65507 byte). Gói hình bị giới hạn
     // 1200 byte, nhưng gói hình con trỏ TSC2 có thể lớn hơn nếu một máy khác
     // gửi chưa chia mảnh; đệm nhỏ từng gây lỗi WSAEMSGSIZE (10040).
@@ -1186,6 +1191,12 @@ pub(crate) fn run_net_recv_on_socket(
     let mut peer: Option<std::net::SocketAddr> = None;
     let mut ack_count: u32 = 0;
     let mut last_ack = std::time::Instant::now() - Duration::from_secs(5);
+    let mut raw_packets: u32 = 0;
+    let mut parse_fail: u32 = 0;
+    let mut decrypt_fail: u32 = 0;
+    let mut first_packet_logged = false;
+    let started_at = std::time::Instant::now();
+    let mut last_hint = std::time::Instant::now();
     while deadline.is_none_or(|d| std::time::Instant::now() < d) {
         if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
@@ -1200,6 +1211,23 @@ pub(crate) fn run_net_recv_on_socket(
         if idle_expired(idle_seconds, last_packet.elapsed()) {
             ended_reason = "không thấy gói nào lâu, tự dừng nghe";
             break;
+        }
+        // Cập nhật lý do đang chờ cho giao diện thay vì để "Đang kết nối..." im lặng.
+        if last_hint.elapsed() >= Duration::from_millis(1000)
+            && !display.rendered.load(Ordering::Relaxed)
+            && started_at.elapsed() >= Duration::from_secs(5)
+        {
+            last_hint = std::time::Instant::now();
+            if raw_packets == 0 {
+                crate::server::set_listen_text(&format!(
+                    "ĐANG NGHE cổng {port}... chưa nhận gói nào từ máy chính (kiểm tra IP máy phụ nhập ở máy chính, cùng Wi-Fi/LAN và tường lửa UDP {port} + {}).",
+                    port.wrapping_add(1)
+                ));
+            } else if decrypt_fail > 0 && reassembled == 0 {
+                crate::server::set_listen_text(&format!(
+                    "ĐANG NGHE cổng {port}... có {decrypt_fail} gói tới nhưng không giải mã được: sai mã PIN. PIN đổi mỗi lần mở app — nhập lại PIN đang hiện ở ô “Mã PIN của máy này” vào máy chính."
+                ));
+            }
         }
         // Chỉ báo "kết nối thành công" khi khung hình ĐÃ VẼ ra cửa sổ thật, rồi
         // gửi xác nhận về máy chính (TSAK) để máy chính cũng báo đúng trạng thái.
@@ -1228,6 +1256,11 @@ pub(crate) fn run_net_recv_on_socket(
         match sock.recv_from(&mut buf) {
             Ok((n, addr)) => {
                 last_packet = std::time::Instant::now();
+                raw_packets += 1;
+                if !first_packet_logged {
+                    first_packet_logged = true;
+                    log_decode(&format!("da nhan goi dau tien tu {addr}"));
+                }
                 peer = Some(addr);
                 if !addr_sent {
                     addr_sent = true;
@@ -1245,6 +1278,7 @@ pub(crate) fn run_net_recv_on_socket(
                     continue;
                 }
                 let Ok(pkt) = parse_udp_packet(&buf[..n]) else {
+                    parse_fail += 1;
                     continue;
                 };
                 packets += 1;
@@ -1254,6 +1288,12 @@ pub(crate) fn run_net_recv_on_socket(
                     pkt.header.frag_index,
                 );
                 let Ok(pt) = cipher.decrypt(&nonce, &[], &pkt.payload) else {
+                    decrypt_fail += 1;
+                    if decrypt_fail <= 3 || decrypt_fail.is_multiple_of(240) {
+                        log_decode(&format!(
+                            "khong giai ma duoc goi #{decrypt_fail} (sai PIN hoac khac khoa)"
+                        ));
+                    }
                     continue;
                 };
                 let dec_pkt = UdpPacket {
@@ -1312,6 +1352,11 @@ pub(crate) fn run_net_recv_on_socket(
         let _ = t.join();
     }
     drop(display.tx);
+    log_decode(&format!(
+        "ket thuc nghe: ly_do={ended_reason}; raw={raw_packets}; hop_le={packets}; sai_khoa={decrypt_fail}; sai_dinh_dang={parse_fail}; ghep={reassembled}; giai_ma={}; da_ve={}",
+        decoded_counter.load(Ordering::Relaxed),
+        displayed_counter.load(Ordering::Relaxed),
+    ));
     Ok(format!(
         "Nghe UDP cổng {port}: packets={packets}, reassembled={reassembled}, decoded={}, displayed={}, kết thúc: {ended_reason}",
         decoded_counter.load(Ordering::Relaxed),
@@ -2046,6 +2091,11 @@ pub(crate) fn run_net_send_capture(
                 while !cancel_ack.load(std::sync::atomic::Ordering::Relaxed) {
                     match ack_sock.recv_from(&mut buf) {
                         Ok((n, _)) if n >= 4 && &buf[..4] == b"TSAK" => {
+                            if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
+                                write_encoder_note(
+                                    "may nhan da xac nhan (TSAK) - ket noi thanh cong",
+                                );
+                            }
                             SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         Ok((n, _)) if n >= 4 && &buf[..4] == b"TKRQ" => {
@@ -2181,6 +2231,8 @@ pub(crate) fn run_net_send_capture(
     let mut win_sent_base: u32 = 0;
     let mut win_captured: u32 = 0;
     let mut solid_sent = false;
+    let mut no_ack_logged = false;
+    let send_started_at = std::time::Instant::now();
     while sent_frames < max_frames
         && !cancel.load(std::sync::atomic::Ordering::Relaxed)
         && (seconds == 0 || std::time::Instant::now() < deadline)
@@ -2453,6 +2505,17 @@ pub(crate) fn run_net_send_capture(
                     ));
                 } else if target_fps < fps && actual > target_fps as f32 * 0.98 {
                     target_fps = (target_fps + 5).min(fps);
+                }
+            }
+            if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::server::set_send_text(&format!(
+                    "ĐANG GỬI tới {target}... chưa nhận xác nhận từ máy phụ (kiểm tra IP, cổng, mã PIN của máy phụ và tường lửa UDP)."
+                ));
+                if send_started_at.elapsed() >= Duration::from_secs(8) && !no_ack_logged {
+                    no_ack_logged = true;
+                    write_encoder_note(
+                        "chua nhan xac nhan TSAK sau 8s - kiem tra IP/cong/PIN/tuong lua",
+                    );
                 }
             }
             win_start = std::time::Instant::now();

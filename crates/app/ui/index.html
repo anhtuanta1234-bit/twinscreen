@@ -148,7 +148,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.45</div>
+      <div class="ver">v0.2.46</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -205,8 +205,7 @@
           </div>
         </div>
         <div class="box confirm-box" style="margin-top:14px">
-          <label class="check" style="margin-top:2px"><input type="checkbox" id="confirmPin" onchange="onConfirmPin()" /> <span>Cần xác nhận đúng mã PIN của máy còn lại trước khi kết nối</span></label>
-          <div class="hint" style="margin-top:8px">Nhập sai PIN thì máy nhận không giải mã được hình. Máy nhận phải bấm Kết nối (nghe) trước, máy gửi bấm Kết nối sau.</div>
+          <div class="hint">Bắt buộc nhập đúng mã PIN đang hiện ở ô “Mã PIN của máy này” trên máy còn lại (bấm biểu tượng con mắt để xem). Mã PIN đổi mỗi lần mở app; nhập sai PIN thì máy nhận không giải mã được hình. Máy nhận phải bấm Kết nối (nghe) trước, máy gửi bấm Kết nối sau.</div>
         </div>
         <div id="updateBanner" style="display:none;margin-top:14px;padding:14px 18px;border-radius:13px;background:#fff6da;border:1px solid #f2dd9a">
           <span id="updateText" style="display:block;font-size:14px;color:#5b4a12;line-height:1.55"></span>
@@ -439,10 +438,7 @@
       logEl.textContent += '\n[' + t + '] ' + msg;
       logEl.scrollTop = logEl.scrollHeight;
     }
-    function onConfirmPin(){
-      const v = document.getElementById('confirmPin').checked;
-      if (v) setStatus('Đã bật xác nhận PIN: máy còn lại phải nhập đúng mã PIN.', false);
-    }    function collectSettings(){
+    function collectSettings(){
       return {
         q: document.getElementById('quality').value,
         port: document.getElementById('port').value.trim() || '9999',
@@ -520,7 +516,7 @@
       if (!isRecv && !ip){ setStatus('Hãy nhập địa chỉ IP của máy nhận trước khi bấm \u201cKết nối\u201d.', false); document.getElementById('target').focus(); return; }
       if (!isRecv && ip && !/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(ip)){ setStatus('Địa chỉ IP chưa đúng định dạng. Hãy nhập đúng dạng 192.168.1.170 (chỉ số và dấu chấm, không chữ, không dấu cách).', false); document.getElementById('target').focus(); return; }
       const pinOther = document.getElementById('pinOther').value.trim();
-      if (!isRecv && document.getElementById('confirmPin').checked && !pinOther){ setStatus('Hãy nhập mã PIN của máy còn lại (hiển thị ở ô Mã PIN của máy này bên kia).', false); document.getElementById('pinOther').focus(); return; }
+      if (!isRecv && !pinOther){ setStatus('Hãy nhập mã PIN đang hiện ở ô “Mã PIN của máy này” trên máy nhận (bấm con mắt để xem) rồi bấm Kết nối.', false); document.getElementById('pinOther').focus(); return; }
       sessionBusy = true;
       setConnState('connecting');
       try {
