@@ -1393,3 +1393,47 @@ Chưa tái hiện được driver/kích thước texture của Dell; chưa có l
 3. Nếu vẫn chưa có hình: gửi `%TEMP%\\TwinScreen-decode.log` của **máy phụ** (tìm dòng
    `da giai ma khung dau tien`, `bo giai ma GPU khong xuat khung nao`, `loi giai ma`,
    `TS-DEC-146`) và `TwinScreen-display.log` của máy phụ.
+
+## D055 - Máy phụ DXVA trả 0 khung, 0 lỗi: tự lùi phần mềm theo thời gian + cho chọn bỏ hẳn DXVA; ghi rõ sai PIN (v0.2.50)
+
+**Yêu cầu:** người dùng dán log `%TEMP%\TwinScreen-decode.log` từ máy phụ (Dell, 192.168.1.170).
+
+**Bằng chứng từ log máy phụ:**
+- Phiên DXVA dài (từ `192.168.1.94:61808`): `raw=67451; hop_le=66525; sai_khoa=0;
+  sai_dinh_dang=0; ghep=1131; giai_ma=0; da_ve=0; loi_giai_ma=0; decoder=DXVA` — bộ giải mã
+  DXVA nhận hơn 1131 khung nhưng không trả khung nào, cũng không báo lỗi.
+- Trong phiên đó **không có** các dòng chỉ bản v0.2.49 mới có (`bo giai ma GPU khong xuat khung
+  nao sau 30 goi...`, `chuyen sang bo giai ma phan mem du phong`, `bo giai ma du phong: ...`),
+  chứng tỏ lúc chạy phiên đó máy phụ chưa phải v0.2.49 (dù đã có dòng `chan doan:` của v0.2.47+).
+  Nếu đúng v0.2.49 thì sau 30 gói không ra khung đã tự chuyển phần mềm.
+- Các phiên OpenH264 phần mềm trước đó giải mã được hàng nghìn khung (`decoded=10939`, `21272`,
+  ...) kèm lỗi `Native:18` rải rác — lỗi này xuất hiện khi bị bỏ khung giữa chuỗi tham chiếu do
+  hàng đợi tràn liên tục (`hang doi giai ma day: bo khung, xin IDR` lặp hàng trăm lần).
+- Phiên mới nhất (`192.168.1.94:63330`): `sai_khoa=4483` — mọi gói đều không giải mã được vì
+  **sai PIN**. PIN được tạo mới mỗi lần mở app ở máy nhận (`currentPin = genPin()` khi tải
+  trang), nên mở lại app trên máy phụ mà vẫn nhập PIN cũ ở máy chính sẽ ra đúng lỗi này.
+
+**Quyết định:**
+1. Máy nhận: tự lùi sang bộ giải mã phần mềm nếu bộ giải mã GPU không trả khung nào sau
+   **12 gói liên tiếp hoặc 1,5 giây** (trước là 30 gói, chỉ đếm số gói), có log rõ số gói/thời
+   gian; sau khi lùi thì xin IDR như cũ. Lỗi `Ok(None)` không còn kẹt vĩnh viễn.
+2. Cài đặt "Bộ giải mã ở máy nhận" — chọn "Bộ giải mã của Windows (phần mềm, không dùng GPU)"
+   giờ **bỏ qua hẳn DXVA**, dùng thẳng MFT phần mềm của Windows (trước đây vẫn thử DXVA trước
+   nên đổi lựa chọn không có tác dụng với lỗi DXVA).
+3. Giảm nhiễu: khi đang chờ IDR thì bỏ ngay khung P (không nhồi hàng đợi) và chỉ log
+   `hang doi giai ma day` một lần cho mỗi lần chuyển sang chờ IDR — hết cảnh hàng trăm dòng
+   log tràn và xin IDR dồn dập.
+4. Ghi phiên bản app vào dòng đầu `bat dau nghe UDP ... (TwinScreen vX.Y.Z)` để lần sau đọc log
+   biết ngay máy phụ chạy bản nào.
+5. Không đổi giao thức, không hạ điều kiện `TSAK`. Phiên bản 0.2.50.
+
+**Kiểm chứng trong gate:** fmt, clippy `-D warnings`, toàn bộ test, release, `check-exe` xanh.
+Chưa có log phiên DXVA của v0.2.50 trên máy phụ.
+
+**[CẦN NGƯỜI TEST]** trên máy phụ (Dell) và máy chính:
+1. **Cập nhật máy phụ lên v0.2.50** rồi mở lại app; xem cuối giao diện máy phụ có `v0.2.50`.
+2. Trên máy phụ chọn "Máy nhận" → bấm **Kết nối** → nhập **đúng PIN đang hiện lúc đó** vào máy
+   chính (không mở lại app máy phụ sau khi đã đọc PIN, vì PIN đổi mỗi lần mở).
+3. Nếu vẫn chưa lên hình, thử đổi "Bộ giải mã ở máy nhận" sang **"Bộ giải mã của Windows
+   (phần mềm, không dùng GPU)"** rồi kết nối lại; gửi lại `%TEMP%\TwinScreen-decode.log` từ máy
+   phụ (dòng đầu sẽ ghi rõ phiên bản).

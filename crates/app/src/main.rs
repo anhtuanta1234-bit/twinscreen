@@ -1070,6 +1070,10 @@ pub(crate) fn run_net_recv_on_socket(
                 // có lỗi; driver trả rỗng mãi thì máy phụ đứng ở "chưa giải mã
                 // được khung nào (lỗi giải mã: 0)" vô hạn.
                 let mut silent_no_output: u32 = 0;
+                // Mốc bắt đầu chuỗi gói GPU nhận vào mà không trả khung nào. Dùng
+                // thêm giới hạn thời gian để không kẹt mãi nếu bộ giải mã chỉ được
+                // gọi thưa (những khung khác bị bỏ khi đang chờ IDR).
+                let mut hw_silent_since: Option<std::time::Instant> = None;
                 loop {
                     let au = {
                         let (lock, cv) = &*queue;
@@ -1129,6 +1133,7 @@ pub(crate) fn run_net_recv_on_socket(
                             Ok(Some(frame)) => {
                                 consecutive_errors = 0;
                                 silent_no_output = 0;
+                                hw_silent_since = None;
                                 let (dw, dh) = (frame.meta.width, frame.meta.height);
                                 if decoded_counter.fetch_add(1, Ordering::Relaxed) == 0 {
                                     log_decode(&format!("da giai ma khung dau tien ({dw}x{dh})"));
@@ -1139,12 +1144,20 @@ pub(crate) fn run_net_recv_on_socket(
                                 consecutive_errors = 0;
                                 if is_hw {
                                     silent_no_output += 1;
-                                    if silent_no_output >= 30 {
-                                        log_decode(
-                                            "bo giai ma GPU khong xuat khung nao sau 30 goi, chuyen sang phan mem",
-                                        );
+                                    let started = *hw_silent_since
+                                        .get_or_insert_with(std::time::Instant::now);
+                                    let waited = started.elapsed();
+                                    if silent_no_output >= 12
+                                        || waited >= Duration::from_millis(1500)
+                                    {
+                                        log_decode(&format!(
+                                            "bo giai ma GPU khong xuat khung nao sau {} goi / {:.1}s, chuyen sang phan mem",
+                                            silent_no_output,
+                                            waited.as_secs_f32()
+                                        ));
                                         switch_to_software = true;
                                         silent_no_output = 0;
+                                        hw_silent_since = None;
                                     }
                                 }
                             }
@@ -1162,6 +1175,7 @@ pub(crate) fn run_net_recv_on_socket(
                                     switch_to_software = true;
                                     consecutive_errors = 0;
                                     silent_no_output = 0;
+                                    hw_silent_since = None;
                                 }
                             }
                         }
@@ -1178,7 +1192,7 @@ pub(crate) fn run_net_recv_on_socket(
                         }
                     }
                     if switch_to_software {
-                        log_decode("bo giai ma GPU loi lien tuc, chuyen sang phan mem");
+                        log_decode("chuyen sang bo giai ma phan mem du phong");
                         decoder = match H264Decoder::new_software(low_latency) {
                             Ok(d) => {
                                 let name = d.backend_name().to_string();
@@ -1216,7 +1230,10 @@ pub(crate) fn run_net_recv_on_socket(
 
     // Giữ chẩn đoán ngắn để biết kết nối tắc ở đâu: chưa nhận gói / sai PIN /
     // đã mã hoá nhưng chưa giải mã được / đã có hình.
-    log_decode(&format!("bat dau nghe UDP {port}"));
+    log_decode(&format!(
+        "bat dau nghe UDP {port} (TwinScreen v{})",
+        env!("CARGO_PKG_VERSION")
+    ));
     // Đệm nhận tối đa của một datagram UDP (65507 byte). Gói hình bị giới hạn
     // 1200 byte, nhưng gói hình con trỏ TSC2 có thể lớn hơn nếu một máy khác
     // gửi chưa chia mảnh; đệm nhỏ từng gây lỗi WSAEMSGSIZE (10040).
@@ -1372,6 +1389,11 @@ pub(crate) fn run_net_recv_on_socket(
                 };
                 if let Some(f) = reasm.push_packet(&dec_pkt) {
                     reassembled += 1;
+                    // Đang chờ IDR: bỏ ngay khung P để hàng đợi không tràn liên tục
+                    // (trước đây vừa tràn vừa ghi log hàng trăm dòng, vừa xin IDR dồn dập).
+                    if need_keyframe.load(Ordering::Relaxed) && !f.keyframe {
+                        continue;
+                    }
                     let mut overflowed = false;
                     if let Ok(mut q) = queue.0.lock() {
                         // 4 khung ≈ 66 ms đệm: đủ để chịu một nhịp giải mã chậm, và
@@ -1385,8 +1407,10 @@ pub(crate) fn run_net_recv_on_socket(
                         q.push_back((f.payload, f.keyframe));
                     }
                     if overflowed {
-                        need_keyframe.store(true, Ordering::Relaxed);
-                        log_decode("hang doi giai ma day: bo khung, xin IDR");
+                        let was_waiting = need_keyframe.swap(true, Ordering::Relaxed);
+                        if !was_waiting {
+                            log_decode("hang doi giai ma day: bo khung, xin IDR");
+                        }
                     }
                     queue.1.notify_one();
                 }

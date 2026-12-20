@@ -937,8 +937,9 @@ fn serve_http_loop(listener: TcpListener) {
                 let secs: u64 = query_param(&raw_path, "seconds")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
-                // Bộ giải mã độ trễ thấp (OpenH264) là mặc định; chọn "windows"
-                // để quay lại bộ giải mã Media Foundation của Windows.
+                // Mặc định ("lowlatency"): ưu tiên giải mã GPU DXVA, không ra khung
+                // thì tự lùi về phần mềm. Chọn "windows" để bỏ qua hẳn DXVA, dùng
+                // thẳng bộ giải mã phần mềm của Windows.
                 let low_latency = query_param(&raw_path, "decoder").as_deref() != Some("windows");
                 let body = match ui_pin(query_param(&raw_path, "pin")) {
                     Err(e) => json_err(&e),

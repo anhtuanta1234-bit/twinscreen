@@ -458,11 +458,17 @@ pub enum H264Decoder {
 }
 
 impl H264Decoder {
+    /// `low_latency = true` (mặc định trong giao diện): ưu tiên giải mã GPU (DXVA),
+    /// không được thì lùi về phần mềm. `low_latency = false` ("Bộ giải mã của
+    /// Windows" trong cài đặt): bỏ qua DXVA, dùng thẳng bộ giải mã phần mềm của
+    /// Windows — đường thoát khi driver GPU của máy nhận trả 0 khung mà không lỗi.
     pub fn new(low_latency: bool) -> BackendResult<Self> {
-        match MfDxvaDecoder::new() {
-            Ok(d) => return Ok(Self::Hardware(d)),
-            Err(e) => {
-                eprintln!("Không khởi tạo được bộ giải mã GPU (DXVA), thử phần mềm: {e}");
+        if low_latency {
+            match MfDxvaDecoder::new() {
+                Ok(d) => return Ok(Self::Hardware(d)),
+                Err(e) => {
+                    eprintln!("Không khởi tạo được bộ giải mã GPU (DXVA), thử phần mềm: {e}");
+                }
             }
         }
         Self::new_software(low_latency)
