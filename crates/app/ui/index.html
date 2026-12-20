@@ -148,7 +148,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.50</div>
+      <div class="ver">v0.2.51</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -260,6 +260,13 @@
           <select id="decoder">
             <option value="lowlatency" selected>Độ trễ thấp (khuyên dùng, hình ra ngay)</option>
             <option value="windows">Bộ giải mã của Windows (phần mềm, không dùng GPU)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="presentMode">Chế độ hiển thị ở máy nhận (độ trễ / chống rách)</label>
+          <select id="presentMode">
+            <option value="vsync" selected>Chống rách hình (khóa nhịp màn hình, mặc định)</option>
+            <option value="immediate">Độ trễ thấp nhất (hiện ngay khi có khung, có thể rách hình)</option>
           </select>
         </div>
         <div class="field">
@@ -414,6 +421,10 @@
     function applyZoom(){
       fetch('/api/cursor-zoom?value=' + (cursorZoomPct / 100).toFixed(2)).catch(() => {});
     }
+    function applyPresentMode(){
+      const el = document.getElementById('presentMode');
+      if (el) fetch('/api/present-mode?value=' + encodeURIComponent(el.value)).catch(() => {});
+    }
     function bumpZoom(step){
       const next = Math.round(cursorZoomPct + step * 100);
       cursorZoomPct = Math.max(100, Math.min(300, next));
@@ -443,6 +454,7 @@
         q: document.getElementById('quality').value,
         port: document.getElementById('port').value.trim() || '9999',
         decoder: document.getElementById('decoder').value,
+        present: document.getElementById('presentMode').value,
         zoom: cursorZoomPct
       };
     }
@@ -453,7 +465,8 @@
       const s = collectSettings();
       try { localStorage.setItem('ts-settings', JSON.stringify(s)); } catch(e) {}
       applyZoom();
-      log('Đã lưu cài đặt: chất lượng="' + s.q + '", cổng=' + s.port + ', con trỏ=' + (s.zoom / 100).toFixed(2) + '×.');
+      applyPresentMode();
+      log('Đã lưu cài đặt: chất lượng="' + s.q + '", cổng=' + s.port + ', con trỏ=' + (s.zoom / 100).toFixed(2) + '×, hiển thị="' + s.present + '".');
       setStatus('Đã lưu cài đặt.', true);
     }
     // Khôi phục cài đặt đã lưu (trước đây chỉ ghi mà không bao giờ đọc lại).
@@ -463,10 +476,12 @@
       if (s.q) document.getElementById('quality').value = s.q;
       if (s.port) document.getElementById('port').value = s.port;
       if (s.decoder) document.getElementById('decoder').value = s.decoder;
+      if (s.present === 'immediate' || s.present === 'vsync') document.getElementById('presentMode').value = s.present;
       const z = Math.round(Number(s.zoom));
       if (z >= 100 && z <= 300) cursorZoomPct = z;
       renderZoom();
       applyZoom();
+      applyPresentMode();
     }
     function copyLog(){
       if (navigator.clipboard) navigator.clipboard.writeText(logEl.textContent);

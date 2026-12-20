@@ -1013,6 +1013,21 @@ fn serve_http_loop(listener: TcpListener) {
                 let body = json_status(state, &text);
                 ("200 OK", "application/json; charset=utf-8", body)
             }
+            // Chế độ trình chiếu ở máy nhận (D056): "immediate" = Present(0,
+            // ALLOW_TEARING) hiện khung ngay, không chờ nhịp quét (bớt tới
+            // ~16,7 ms, có thể rách hình); mặc định/khác = khóa vsync chống rách.
+            "/api/present-mode" => {
+                if let Some(v) = query_param(&raw_path, "value") {
+                    twinscreen_platform::set_present_immediate(v == "immediate");
+                }
+                let mode = if twinscreen_platform::present_immediate() {
+                    "immediate"
+                } else {
+                    "vsync"
+                };
+                let body = json_ok(mode);
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
             // Kích thước con trỏ RIÊNG của màn hình phụ (máy nhận), 1.0–3.0.
             // Không đụng tới con trỏ thật của máy chính.
             "/api/cursor-zoom" => {

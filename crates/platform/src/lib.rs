@@ -22,7 +22,7 @@ pub use pipeline::{
     encode_decode_loop, nv12_to_bgra, nv12_to_bgra_into, read_texture_bgra, read_texture_nv12,
     run_local_loop_baseline,
 };
-pub use render::D3D11Renderer;
+pub use render::{D3D11Renderer, present_immediate, set_present_immediate};
 pub use traits::{
     BackendError, BackendResult, CaptureBackend, DecodeBackend, EncodeBackend, EncodedPacket,
     FrameMeta, FramePayload, RenderBackend, VideoFrame,

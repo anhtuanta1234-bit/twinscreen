@@ -690,6 +690,29 @@ pub struct HwEncodeWorker {
 
 impl HwEncodeWorker {
     pub fn start(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> BackendResult<Self> {
+        Self::start_inner(width, height, fps, bitrate_bps, None)
+    }
+
+    /// Như `start`, nhưng đẩy ngay từng gói đã nén vào `sink` (luồng gửi mạng)
+    /// thay vì giữ trong hàng đợi nội bộ chờ vòng chụp lấy ra. Nhờ vậy gói vừa
+    /// nén xong được gửi ngay, không phải đợi khung chụp kế tiếp (~16 ms).
+    pub fn start_with_sink(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        sink: std::sync::mpsc::SyncSender<EncodedPacket>,
+    ) -> BackendResult<Self> {
+        Self::start_inner(width, height, fps, bitrate_bps, Some(sink))
+    }
+
+    fn start_inner(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        sink: Option<std::sync::mpsc::SyncSender<EncodedPacket>>,
+    ) -> BackendResult<Self> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc::sync_channel;
@@ -747,7 +770,14 @@ impl HwEncodeWorker {
                             break;
                         }
                         while let Some(pkt) = enc.take_output() {
-                            if pkt_tx.try_send(pkt).is_err() {
+                            if let Some(out) = &sink {
+                                // Chặn khi luồng gửi mạng chưa theo kịp: giữ độ trễ
+                                // phẳng bằng cách để vòng nén chậm lại thay vì dồn
+                                // gói vào bộ nhớ. Kênh đứt thì bỏ gói.
+                                if out.send(pkt).is_err() {
+                                    break;
+                                }
+                            } else if pkt_tx.try_send(pkt).is_err() {
                                 break;
                             }
                         }
@@ -813,17 +843,25 @@ impl HwEncodeWorker {
         }
     }
 
-    /// Gửi khung mới nhất. Trả `false` nếu bộ nén đang bận (khung bị bỏ).
-    pub fn submit(&mut self, mut meta: FrameMeta, nv12: &[u8]) -> bool {
-        while let Ok(buf) = self.recycle.try_recv() {
-            self.free.push(buf);
+    /// Gửi khung mới nhất (chép dữ liệu vào bộ đệm của worker). Trả `false`
+    /// nếu bộ nén đang bận (khung bị bỏ).
+    pub fn submit(&mut self, meta: FrameMeta, nv12: &[u8]) -> bool {
+        let mut buf = self.take_buffer().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(nv12);
+        self.submit_owned(meta, buf)
+    }
+
+    /// Gửi khung mới nhất bằng cách chuyển luôn quyền sở hữu bộ đệm NV12 —
+    /// không chép thêm 3,1 MB mỗi khung. Bộ đệm được luồng nén trả lại qua
+    /// `take_buffer`.
+    pub fn submit_owned(&mut self, mut meta: FrameMeta, buf: Vec<u8>) -> bool {
+        while let Ok(old) = self.recycle.try_recv() {
+            self.free.push(old);
         }
         if self.pending_keyframe {
             meta.keyframe = true;
         }
-        let mut buf = self.free.pop().unwrap_or_default();
-        buf.clear();
-        buf.extend_from_slice(nv12);
         match self.tx.try_send((meta, buf)) {
             Ok(()) => {
                 self.pending_keyframe = false;
@@ -836,6 +874,15 @@ impl HwEncodeWorker {
             }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
         }
+    }
+
+    /// Lấy một bộ đệm NV12 đã được luồng nén dùng xong (nếu có) để tái sử dụng
+    /// cho khung chụp kế tiếp.
+    pub fn take_buffer(&mut self) -> Option<Vec<u8>> {
+        while let Ok(buf) = self.recycle.try_recv() {
+            self.free.push(buf);
+        }
+        self.free.pop()
     }
 
     pub fn try_recv(&self) -> Option<EncodedPacket> {

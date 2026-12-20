@@ -1437,3 +1437,66 @@ Chưa có log phiên DXVA của v0.2.50 trên máy phụ.
 3. Nếu vẫn chưa lên hình, thử đổi "Bộ giải mã ở máy nhận" sang **"Bộ giải mã của Windows
    (phần mềm, không dùng GPU)"** rồi kết nối lại; gửi lại `%TEMP%\TwinScreen-decode.log` từ máy
    phụ (dòng đầu sẽ ghi rõ phiên bản).
+
+## D056 — Giảm độ trễ tối đa: gửi gói ngay ở luồng mạng riêng, bỏ chép NV12 thừa, hàng đợi giải mã 2 khung, chế độ hiển thị "độ trễ thấp nhất" (v0.2.51)
+
+**Yêu cầu:** người dùng báo hình chậm/lag, phản hồi màn hình bị trễ; muốn tiến gần "99% như dây
+HDMI", giảm cực đại độ trễ.
+
+**Nguyên tắc:** độ trễ bằng 0 hay "99% như HDMI" là bất khả thi vật lý (chuỗi chụp 60 Hz + nén +
+mạng + giải mã + vẽ luôn cộng ít nhất vài nhịp 16,7 ms, cộng độ trễ mạng Wi-Fi thật). Vì vậy đợt
+này cắt các chặng cộng dồn chắc chắn trong mã, không hứa số đo chưa có.
+
+**Các nguồn trễ tìm thấy trong mã (trước v0.2.51):**
+1. **Gói đã nén nằm chờ vòng chụp:** `HwEncodeWorker` đẩy gói vào hàng đợi nội bộ (`pkt_tx`),
+   vòng chụp chỉ lấy ra sau khi `AcquireNextFrame` của khung kế tiếp trở về — cộng 0–16 ms
+   (trung bình ~8 ms) cho mọi khung, lâu hơn nữa khi màn hình đứng yên.
+2. **Chép NV12 3,1 MB hai lần mỗi khung:** `read_nv12_into` (GPU→CPU) rồi `HwEncodeWorker::submit`
+   chép thêm 3,1 MB vào bộ đệm chủ, rồi `make_nv12_sample` mới chép vào mẫu MFT.
+3. **Hàng đợi access unit 4 khung (~66 ms):** khi máy phụ giải mã chậm hơn nhịp gửi, độ trễ đệm
+   có thể phình tới ~66 ms trước khi tràn hàng đợi.
+4. **Gói vị trí con trỏ `TSC1` dùng chung socket với video cho cổng `port+1`:** dù nghe ở cổng
+   riêng, gói vẫn đi qua cùng đệm gửi UDP với hàng trăm gói hình mỗi giây (nhất là cụm keyframe).
+5. **Present(1) khóa nhịp quét:** khung vẽ xong có thể phải chờ tới ~16,7 ms mới hiện. D049 cố
+   ý chọn Present(1) để không rách hình; muốn giảm nữa phải cho người dùng chọn, không đổi ngầm.
+
+**Quyết định:**
+1. **Luồng gửi mạng riêng `ts-send` + kênh gói đã nén:** `HwEncodeWorker::start_with_sink` đẩy
+   thẳng gói đã nén vào kênh `sync_channel(4)` của luồng gửi; luồng gửi mã hoá từng mảnh và
+   `send_to` ngay, không chờ vòng chụp. Đường nén phần mềm cũng đưa gói qua kênh này. Vòng chụp
+   chỉ còn chụp + đẩy khung; kênh đầy thì luồng nén chậm lại (giữ độ trễ phẳng, không dồn gói).
+2. **`HwEncodeWorker::submit_owned` + `take_buffer`:** chuyển quyền sở hữu bộ đệm NV12 cho luồng
+   nén, luồng nén trả lại bộ đệm qua kênh `recycle`; bỏ hẳn một lần chép 3,1 MB mỗi khung.
+3. **Hàng đợi access unit 4 → 2 khung (~33 ms tối đa):** giảm độ trễ đệm khi máy phụ đuối; tràn
+   vẫn bỏ cả hàng đợi và xin IDR như cũ.
+4. **Socket riêng cho cổng con trỏ `port+1`:** `spawn_cursor_sender` tự bind một `UdpSocket`
+   riêng (đệm gửi 4 MB) để gửi `TSC1` tới `ip:port+1`; bản dự phòng tới cổng hình vẫn đi socket
+   cũ để tương thích. Gói con trỏ không còn chung đệm gửi với cụm gói hình.
+5. **Chế độ hiển thị ở máy nhận (Cài đặt):** thêm `presentMode` — mặc định "Chống rách hình"
+   (`Present(1)` như cũ); chọn "Độ trễ thấp nhất" thì `blit_and_present` dùng
+   `Present(0, ALLOW_TEARING)` hiện khung ngay, bớt tới ~16,7 ms chờ nhịp quét, đánh đổi có thể
+   rách hình khi chuyển động nhanh. API `/api/present-mode?value=immediate|vsync`; lưu vào
+   `ts-settings` như các cài đặt khác. Không đổi mặc định để không tái diễn lỗi D049.
+6. **Đo độ trễ phía máy nhận:** mỗi access unit mang mốc `Instant` lúc ghép đủ gói; luồng giải mã
+   cộng dồn thời gian tới lúc giải mã xong và ghi log `do tre may nhan (ghep du goi -> giai ma
+   xong): trung binh ... ms, gan nhat ... ms` mỗi 120 khung vào `TwinScreen-decode.log`. Số này
+   chỉ đo hàng đợi + giải mã ở máy nhận, **không** gồm mạng và chưa gồm thời gian chờ vẽ
+   (Present) — chưa phải độ trễ đầu-cuối.
+7. Không đổi giao thức UDP (TSC1 25 byte, khung video giữ nguyên), không đổi điều kiện `TSAK`.
+   Phiên bản 0.2.51.
+
+**Kiểm chứng trong gate:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+warnings`, toàn bộ test, `cargo build --release`, `check-exe` xanh (`TẤT CẢ XANH`). Chưa đo được
+độ trễ thật giữa hai máy (không chạy được DDA/không truy cập được máy phụ từ máy dev).
+
+**[CẦN NGƯỜI TEST]** trên máy chính + máy phụ (cả hai dùng v0.2.51):
+1. Cập nhật cả hai máy lên v0.2.51; nhập đúng PIN đang hiện trên máy phụ (PIN đổi mỗi lần mở app).
+2. Cảm nhận độ trễ con trỏ/phản hồi khi rê chuột, gõ phím, kéo cửa sổ so với v0.2.50; hình không
+   giật/nháy/đứng, không tự nhảy cửa sổ.
+3. Ở Cài đặt máy phụ, thử đổi "Chế độ hiển thị ở máy nhận" sang **"Độ trễ thấp nhất"** rồi bấm
+   Lưu cài đặt: so độ trễ và xem có chấp nhận được rách hình khi cuộn/kéo nhanh không; nếu rách
+   khó chịu thì quay lại "Chống rách hình".
+4. Chọn "Chất lượng hình ảnh" = "Mượt hơn" (16 Mbps) nếu Wi-Fi yếu; nên dùng băng tần 5 GHz, tắt
+   tiết kiệm điện cho card Wi-Fi, hoặc dây LAN nếu có.
+5. Gửi lại `%TEMP%\TwinScreen-decode.log` ở máy phụ (tìm dòng `do tre may nhan ...`) và
+   `%TEMP%\TwinScreen-encoder.log` ở máy chính để biết chặng nào còn chậm.

@@ -28,6 +28,20 @@ use windows::core::Interface;
 
 use crate::traits::{BackendError, BackendResult, FramePayload, RenderBackend, VideoFrame};
 
+/// Chế độ trình chiếu "độ trễ thấp nhất" (D056): `Present(0, ALLOW_TEARING)`
+/// thay vì khóa nhịp quét màn hình. Mặc định tắt (chống rách hình).
+static PRESENT_IMMEDIATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Bật/tắt chế độ trình chiếu không chờ nhịp quét.
+pub fn set_present_immediate(on: bool) {
+    PRESENT_IMMEDIATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Chế độ trình chiếu hiện tại có phải "độ trễ thấp nhất" không.
+pub fn present_immediate() -> bool {
+    PRESENT_IMMEDIATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct D3D11Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -457,14 +471,21 @@ impl D3D11Renderer {
             .map_err(|e| BackendError::Message(format!("TS-REN-010 GetBuffer: {e}")))?;
         // CopyResource chạy trên GPU, rẻ hơn nhiều so với tải CPU toàn khung.
         unsafe { self.context.CopyResource(&backbuffer, &self.frame_tex) };
-        // Đồng bộ theo nhịp quét màn hình (SyncInterval = 1) để hình chuyển động
-        // đều 60 nhịp/giây, không rách hình. Trước đây dùng Present(0, ALLOW_TEARING):
-        // khung hiện ngay giữa lúc màn hình đang quét nên khi kéo cửa sổ, nửa trên
-        // và nửa dưới của cửa sổ lệch nhau một nhịp — trông như cửa sổ bị chìm
-        // xuống dưới rồi lại nổi lên. Vẫn giữ SetMaximumFrameLatency(1) để chỉ
-        // chờ tối đa một nhịp; driver không nhận SyncInterval 1 thì mới quay lại
-        // Present(0, tearing) để không mất hình.
-        let first = unsafe { self.swapchain.Present(1, Default::default()) };
+        // Mặc định đồng bộ theo nhịp quét màn hình (SyncInterval = 1) để hình
+        // chuyển động đều 60 nhịp/giây, không rách hình. Trước đây dùng
+        // Present(0, ALLOW_TEARING): khung hiện ngay giữa lúc màn hình đang quét
+        // nên khi kéo cửa sổ, nửa trên và nửa dưới của cửa sổ lệch nhau một nhịp.
+        // Người dùng có thể chọn chế độ "Độ trễ thấp nhất" (D056): Present(0,
+        // ALLOW_TEARING) hiện khung ngay, không chờ nhịp quét kế tiếp (bớt tới
+        // ~16,7 ms), đổi lại có thể thấy rách hình khi hình chuyển động nhanh.
+        // Vẫn giữ SetMaximumFrameLatency(1) để chỉ chờ tối đa một nhịp; driver
+        // không nhận SyncInterval 1 thì mới quay lại Present(0, tearing) để
+        // không mất hình.
+        let first = if present_immediate() {
+            unsafe { self.swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }
+        } else {
+            unsafe { self.swapchain.Present(1, Default::default()) }
+        };
         if first.is_err() {
             let retry = unsafe { self.swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
             if retry.is_err() {
