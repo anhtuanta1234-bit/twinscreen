@@ -893,17 +893,17 @@ pub(crate) fn run_net_recv_capture(
     run_net_recv_on_socket(sock, port, seconds, pin, idle_seconds, cancel, low_latency)
 }
 
-/// Đưa khung đã giải mã sang cửa sổ hiển thị. Không chờ: hàng đợi đầy thì khung
-/// sau (mới hơn) sẽ thay, giữ độ trễ thấp.
+/// Đưa khung đã giải mã sang cửa sổ hiển thị. Không chờ: khung mới luôn ghi đè
+/// khung cũ chưa vẽ (không bao giờ bỏ khung MỚI vì hàng đợi đầy).
 fn push_decoded_frame(
-    tx: &std::sync::mpsc::SyncSender<(Vec<u8>, u32, u32)>,
+    tx: &display::FramePublisher,
     frame: VideoFrame,
     displayed: &std::sync::atomic::AtomicU32,
 ) {
     let (fw, fh) = (frame.meta.width, frame.meta.height);
     if let FramePayload::Cpu(nv12) = frame.payload
         && fw > 0
-        && tx.try_send((nv12, fw, fh)).is_ok()
+        && tx.send(nv12, fw, fh)
     {
         displayed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1042,10 +1042,20 @@ pub(crate) fn run_net_recv_on_socket(
         std::thread::spawn(move || {
             let _timer = TimerGuard::new();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut decoder = H264Decoder::new(low_latency).ok();
+                let mut decoder = match H264Decoder::new(low_latency) {
+                    Ok(d) => {
+                        log_decode(&format!("bo giai ma: {}", d.backend_name()));
+                        Some(d)
+                    }
+                    Err(e) => {
+                        log_decode(&format!("khong tao duoc bo giai ma: {e}"));
+                        None
+                    }
+                };
                 // Đang chờ IDR sau khi có khung bị bỏ: giải mã tiếp P-frame lúc này
                 // chỉ tạo hình rác, nên bỏ cho tới khung khoá.
                 let mut skipping = false;
+                let mut consecutive_errors: u32 = 0;
                 loop {
                     let au = {
                         let (lock, cv) = &*queue;
@@ -1084,9 +1094,6 @@ pub(crate) fn run_net_recv_on_socket(
                     if skipping {
                         continue;
                     }
-                    let Some(dec) = decoder.as_mut() else {
-                        continue;
-                    };
                     let dp = twinscreen_platform::EncodedPacket {
                         meta: FrameMeta {
                             cursor_x: 0,
@@ -1101,28 +1108,52 @@ pub(crate) fn run_net_recv_on_socket(
                         },
                         bytes,
                     };
-                    match dec.decode(&dp) {
-                        Ok(Some(frame)) => {
-                            decoded_counter.fetch_add(1, Ordering::Relaxed);
-                            push_decoded_frame(&tx, frame, &displayed_counter);
+                    let mut switch_to_software = false;
+                    if let Some(dec) = decoder.as_mut() {
+                        let is_hw = dec.is_hardware();
+                        match dec.decode(&dp) {
+                            Ok(Some(frame)) => {
+                                consecutive_errors = 0;
+                                decoded_counter.fetch_add(1, Ordering::Relaxed);
+                                push_decoded_frame(&tx, frame, &displayed_counter);
+                            }
+                            Ok(None) => {
+                                consecutive_errors = 0;
+                            }
+                            Err(e) => {
+                                // Ghi vài lỗi đầu để chẩn đoán trên máy thật (exe không có console).
+                                let n = decode_error_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n <= 5 || n.is_multiple_of(120) {
+                                    log_decode(&format!("loi giai ma #{n}: {e}"));
+                                }
+                                consecutive_errors += 1;
+                                if consecutive_errors >= 20 && is_hw {
+                                    // DXVA lỗi liên tục (driver/GPU trục trặc): lùi về
+                                    // bộ giải mã phần mềm và xin IDR thay vì để hình
+                                    // đứng im.
+                                    switch_to_software = true;
+                                    consecutive_errors = 0;
+                                }
+                            }
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            // Ghi vài lỗi đầu để chẩn đoán trên máy thật (exe không có console).
-                            let n = decode_error_count.fetch_add(1, Ordering::Relaxed) + 1;
-                            if n <= 5 || n.is_multiple_of(120) {
-                                log_decode(&format!("loi giai ma #{n}: {e}"));
+                        if !switch_to_software {
+                            for _ in 0..16 {
+                                match dec.drain_latest() {
+                                    Ok(Some(extra)) => {
+                                        decoded_counter.fetch_add(1, Ordering::Relaxed);
+                                        push_decoded_frame(&tx, extra, &displayed_counter);
+                                    }
+                                    _ => break,
+                                }
                             }
                         }
                     }
-                    for _ in 0..16 {
-                        match dec.drain_latest() {
-                            Ok(Some(extra)) => {
-                                decoded_counter.fetch_add(1, Ordering::Relaxed);
-                                push_decoded_frame(&tx, extra, &displayed_counter);
-                            }
-                            _ => break,
-                        }
+                    if switch_to_software {
+                        log_decode("bo giai ma GPU loi lien tuc, chuyen sang phan mem");
+                        decoder = H264Decoder::new_software(low_latency).ok();
+                        need_keyframe.store(true, Ordering::Relaxed);
+                        skipping = true;
+                        continue;
                     }
                 }
             }));

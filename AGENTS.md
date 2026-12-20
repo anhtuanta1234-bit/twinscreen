@@ -40,7 +40,7 @@ thay đổi cách làm việc.
 | Gọi Windows API | crate `windows` (windows-rs), chỉ bật các feature cần dùng |
 | Chụp hình | Desktop Duplication API (`IDXGIOutputDuplication`), lấy khung dạng texture D3D11, không chép về RAM CPU |
 | Nén | Media Foundation, H.264, ưu tiên MFT mã hóa phần cứng (NVENC, QuickSync, AMF), dự phòng bộ mã hóa H.264 phần mềm của Windows. Low-latency: không B-frame, keyframe theo yêu cầu, bitrate bám sát mục tiêu |
-| Giải nén | Bộ giải mã phần mềm độ trễ thấp OpenH264 làm mặc định (không đệm tái thứ tự, độ trễ codec 0 khung), có công tắc trong giao diện; Media Foundation H.264 decoder của Windows là dự phòng (D028) |
+| Giải nén | Ưu tiên giải mã GPU qua Media Foundation + D3D11 (DXVA, v0.2.45, D050); dự phòng OpenH264 phần mềm độ trễ thấp (không đệm tái thứ tự, độ trễ codec 0 khung), rồi Media Foundation H.264 decoder phần mềm của Windows (D028) |
 | Hiển thị | D3D11 swap chain kiểu flip, cho phép tearing ở chế độ độ trễ thấp |
 | Màn hình ảo | Indirect Display Driver mã nguồn mở có sẵn, KHÔNG tự viết driver. Cách điều khiển chốt ở Spike S1 |
 | Mạng | TCP cho điều khiển (ghép cặp, cài đặt, giữ kết nối, xin keyframe), UDP cho hình. Cổng mặc định cấu hình được |

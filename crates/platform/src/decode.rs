@@ -34,17 +34,16 @@ pub struct MfH264Decoder {
 /// nhiều khung; nếu MFT không hỗ trợ thì bỏ qua (không phải lỗi chí mạng).
 fn set_decoder_low_latency(transform: &IMFTransform) {
     use windows::Win32::Media::MediaFoundation::{CODECAPI_AVLowLatencyMode, ICodecAPI};
-    use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
+    use windows::Win32::System::Variant::VARIANT;
 
     let Ok(codec) = transform.cast::<ICodecAPI>() else {
         return;
     };
-    let mut value = VARIANT::default();
-    unsafe {
-        let inner = &mut *value.Anonymous.Anonymous;
-        inner.vt = VT_BOOL;
-        inner.Anonymous.boolVal = windows::Win32::Foundation::VARIANT_BOOL(-1);
-    }
+    // Đo thật trên Microsoft H264 Video Decoder MFT (Win11): SetValue với
+    // VT_BOOL trả E_INVALIDARG (VT_UI4 != pValue->vt) nên cờ trễ thấp chưa bao
+    // giờ có tác dụng — decoder vẫn đệm ~10–17 khung chờ tái thứ tự. Giá trị
+    // đúng là VT_UI4 = 1 (giống CODECAPI_AVEncVideoForceKeyFrame ở bộ nén).
+    let value = VARIANT::from(1u32);
     let _ = unsafe { codec.SetValue(&CODECAPI_AVLowLatencyMode, &value) };
 }
 
@@ -448,30 +447,53 @@ impl OpenH264Decoder {
 
 /// Chọn bộ giải mã H.264 cho máy nhận.
 ///
-/// `LowLatency` là OpenH264 (mặc định trong giao diện); nếu khởi tạo lỗi thì
-/// lùi về MFT của Windows để phiên không chết.
+/// Ưu tiên giải mã GPU (Media Foundation + D3D11/DXVA): đo thật 1080p ~1,5 ms
+/// mỗi khung, 0 khung đệm — thay OpenH264 phần mềm ~30 ms/khung từng làm máy
+/// phụ giật và trễ chuột. Không có GPU/DXVA thì lùi về OpenH264 (`low_latency`)
+/// rồi MFT phần mềm của Windows để phiên không chết.
 pub enum H264Decoder {
+    Hardware(MfDxvaDecoder),
     Mf(MfH264Decoder),
     LowLatency(OpenH264Decoder),
 }
 
 impl H264Decoder {
     pub fn new(low_latency: bool) -> BackendResult<Self> {
-        if low_latency {
-            match OpenH264Decoder::new() {
-                Ok(d) => return Ok(Self::LowLatency(d)),
-                Err(e) => {
-                    eprintln!(
-                        "Không khởi tạo được bộ giải mã độ trễ thấp, dùng bộ giải mã Windows: {e}"
-                    );
-                }
+        match MfDxvaDecoder::new() {
+            Ok(d) => return Ok(Self::Hardware(d)),
+            Err(e) => {
+                eprintln!("Không khởi tạo được bộ giải mã GPU (DXVA), thử phần mềm: {e}");
             }
         }
-        Ok(Self::Mf(MfH264Decoder::new()?))
+        Self::new_software(low_latency)
+    }
+
+    /// Bỏ qua đường GPU, chỉ dùng bộ giải mã phần mềm (dự phòng khi DXVA lỗi giữa chừng).
+    pub fn new_software(low_latency: bool) -> BackendResult<Self> {
+        if low_latency && let Ok(d) = OpenH264Decoder::new() {
+            return Ok(Self::LowLatency(d));
+        }
+        match MfH264Decoder::new() {
+            Ok(d) => Ok(Self::Mf(d)),
+            Err(e) => OpenH264Decoder::new().map(Self::LowLatency).map_err(|_| e),
+        }
+    }
+
+    pub fn is_hardware(&self) -> bool {
+        matches!(self, Self::Hardware(_))
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Hardware(_) => "DXVA (Media Foundation + D3D11)",
+            Self::Mf(_) => "Media Foundation phần mềm",
+            Self::LowLatency(_) => "OpenH264 phần mềm",
+        }
     }
 
     pub fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
         match self {
+            Self::Hardware(d) => d.decode(packet),
             Self::Mf(d) => d.decode(packet),
             Self::LowLatency(d) => d.decode(packet),
         }
@@ -480,20 +502,21 @@ impl H264Decoder {
     /// Xả khung còn đệm. OpenH264 không đệm nên luôn trả `None`.
     pub fn drain_latest(&mut self) -> BackendResult<Option<VideoFrame>> {
         match self {
+            Self::Hardware(_) | Self::LowLatency(_) => Ok(None),
             Self::Mf(d) => d.drain_latest(),
-            Self::LowLatency(_) => Ok(None),
         }
     }
 
     pub fn recycle(&mut self, frame: VideoFrame) {
         match self {
-            Self::Mf(_) => {}
+            Self::Hardware(_) | Self::Mf(_) => {}
             Self::LowLatency(d) => d.recycle(frame),
         }
     }
 
     pub fn output_size(&self) -> (u32, u32) {
         match self {
+            Self::Hardware(d) => d.output_size(),
             Self::Mf(d) => d.output_size(),
             Self::LowLatency(d) => d.output_size(),
         }
@@ -512,4 +535,508 @@ fn sample_to_vec(sample: &IMFSample) -> BackendResult<Vec<u8>> {
     unsafe { buffer.Unlock() }
         .map_err(|e| BackendError::Message(format!("TS-DEC-052 unlock: {e}")))?;
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Đường giải mã phần cứng: Media Foundation MFT kết hợp D3D11 (DXVA).
+// ---------------------------------------------------------------------------
+
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Media::MediaFoundation::{
+    IMFDXGIBuffer, IMFDXGIDeviceManager, MF_MT_D3D_RESOURCE_VERSION,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MFCreateDXGIDeviceManager, MFT_MESSAGE_SET_D3D_MANAGER,
+};
+
+struct MfGuard;
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        unsafe { MFShutdown() }.ok();
+    }
+}
+
+/// Giải mã H.264 bằng GPU (QuickSync/NVENC/AMF thông qua Media Foundation + D3D11
+/// device manager) và tải khung NV12 về bộ đệm CPU để cửa sổ hình vẽ như trước.
+///
+/// Đo trên máy phát triển (i5-1135G7): 1080p giải mã ~1,1–1,6 ms/khung, xuất
+/// ngay khung đầu (0 khung đệm khi bật `CODECAPI_AVLowLatencyMode`), so với
+/// OpenH264 phần mềm ~30 ms/khung — nút thắt khiến máy phụ giật và trễ.
+pub struct MfDxvaDecoder {
+    transform: IMFTransform,
+    /// Giữ device manager sống suốt vòng đời MFT (MFT chỉ giữ con trỏ tới nó).
+    _manager: IMFDXGIDeviceManager,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Kích thước ảnh hiển thị thật (đã trừ phần đệm căn 16 của bộ giải mã).
+    width: u32,
+    height: u32,
+    frame_index: u32,
+    provides_samples: bool,
+    out_capacity: u32,
+    /// Khai báo CUỐI CÙNG để `MFShutdown` chạy sau khi đã nhả MFT và thiết bị.
+    _mf: MfGuard,
+}
+
+impl MfDxvaDecoder {
+    pub fn new() -> BackendResult<Self> {
+        Self::new_inner()
+    }
+
+    fn new_inner() -> BackendResult<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(|e| BackendError::Message(format!("TS-DEC-101 COM: {e}")))?;
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-102 MFStartup: {e}")))?;
+        let mf = MfGuard;
+
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(|e| BackendError::Message(format!("TS-DEC-103 D3D11CreateDevice: {e}")))?;
+        let device =
+            device.ok_or_else(|| BackendError::Message("TS-DEC-104 thiếu device".into()))?;
+        let context =
+            context.ok_or_else(|| BackendError::Message("TS-DEC-105 thiếu context".into()))?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = unsafe { mt.SetMultithreadProtected(true) };
+        }
+
+        let mut token: u32 = 0;
+        let mut manager: Option<IMFDXGIDeviceManager> = None;
+        unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-106 DXGI manager: {e}")))?;
+        let manager =
+            manager.ok_or_else(|| BackendError::Message("TS-DEC-107 thiếu DXGI manager".into()))?;
+        unsafe { manager.ResetDevice(&device, token) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-108 ResetDevice: {e}")))?;
+
+        let transform = find_decoder()?;
+        if let Ok(attrs) = transform.cast::<windows::Win32::Media::MediaFoundation::IMFAttributes>()
+        {
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+        }
+        set_decoder_low_latency(&transform);
+        // Phải gắn device manager TRƯỚC khi đặt kiểu vào/ra (đã kiểm chứng:
+        // đặt sau thì MFT không xuất mẫu IMFDXGIBuffer).
+        unsafe {
+            transform.ProcessMessage(
+                MFT_MESSAGE_SET_D3D_MANAGER,
+                windows::core::Interface::as_raw(&manager) as usize,
+            )
+        }
+        .map_err(|e| BackendError::Message(format!("TS-DEC-109 SET_D3D_MANAGER: {e}")))?;
+        let in_type = make_h264_input()?;
+        unsafe { transform.SetInputType(0, &in_type, 0) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-110 SetInputType: {e}")))?;
+        let info = unsafe { transform.GetOutputStreamInfo(0) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-111 GetOutputStreamInfo: {e}")))?;
+        let provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+        let out_capacity = info.cbSize.max(1 << 20);
+        let (width, height) = set_nv12_output_aperture(&transform)?;
+        // Đặt lại cờ trễ thấp sau khi đủ kiểu vào/ra: có decoder chỉ đọc lúc này.
+        set_decoder_low_latency(&transform);
+        if let Ok(attrs) = transform.cast::<windows::Win32::Media::MediaFoundation::IMFAttributes>()
+        {
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+        }
+        unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-112 BEGIN_STREAMING: {e}")))?;
+        unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-113 START_OF_STREAM: {e}")))?;
+
+        Ok(Self {
+            transform,
+            _manager: manager,
+            device,
+            context,
+            staging: None,
+            width,
+            height,
+            frame_index: 0,
+            provides_samples,
+            out_capacity,
+            _mf: mf,
+        })
+    }
+
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Tải texture NV12 trên GPU về đúng bố cục NV12 liền mạch (Y rồi UV) của
+    /// phần hiển thị, bỏ phần đệm căn 16 (vd 1920x1088 -> 1920x1080).
+    fn download_nv12(&mut self, tex: &ID3D11Texture2D) -> BackendResult<Vec<u8>> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        if desc.Width == 0 || desc.Height == 0 {
+            return Err(BackendError::Message("TS-DEC-130 texture rỗng".into()));
+        }
+        let need_new = match &self.staging {
+            Some((_, w, h)) => *w != desc.Width || *h != desc.Height,
+            None => true,
+        };
+        if need_new {
+            let sdesc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: Default::default(),
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: Default::default(),
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&sdesc, None, Some(&mut staging))
+            }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-131 staging: {e}")))?;
+            let staging =
+                staging.ok_or_else(|| BackendError::Message("TS-DEC-132 thiếu staging".into()))?;
+            self.staging = Some((staging, desc.Width, desc.Height));
+        }
+        let Some((staging, _, _)) = &self.staging else {
+            return Err(BackendError::Message("TS-DEC-133 thiếu staging".into()));
+        };
+        unsafe { self.context.CopyResource(staging, tex) };
+        let mut mapped = windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|e| BackendError::Message(format!("TS-DEC-134 Map: {e}")))?;
+        let vw = self.width.min(desc.Width);
+        let vh = self.height.min(desc.Height);
+        let mut out = vec![0u8; (vw as usize) * (vh as usize) * 3 / 2];
+        let row_pitch = mapped.RowPitch as usize;
+        let depth = mapped.DepthPitch as usize;
+        let uv_offset = if depth >= row_pitch * desc.Height as usize && depth > 0 {
+            depth
+        } else {
+            row_pitch * desc.Height as usize
+        };
+        let src = mapped.pData as *const u8;
+        if !src.is_null() && row_pitch >= vw as usize {
+            let (y_dst, uv_dst) = out.split_at_mut((vw as usize) * (vh as usize));
+            for row in 0..vh as usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(row * row_pitch),
+                        y_dst.as_mut_ptr().add(row * vw as usize),
+                        vw as usize,
+                    );
+                }
+            }
+            for row in 0..(vh / 2) as usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(uv_offset + row * row_pitch),
+                        uv_dst.as_mut_ptr().add(row * vw as usize),
+                        vw as usize,
+                    );
+                }
+            }
+        }
+        unsafe { self.context.Unmap(staging, 0) };
+        Ok(out)
+    }
+
+    fn handle_stream_change(&mut self) -> BackendResult<()> {
+        let (w, h) = set_nv12_output_aperture(&self.transform)?;
+        self.width = w;
+        self.height = h;
+        Ok(())
+    }
+
+    fn drain_outputs(&mut self) -> BackendResult<Option<Vec<u8>>> {
+        let mut latest: Option<Vec<u8>> = None;
+        loop {
+            let mut out = MFT_OUTPUT_DATA_BUFFER::default();
+            if !self.provides_samples {
+                let ob = unsafe { MFCreateMemoryBuffer(self.out_capacity) }
+                    .map_err(|e| BackendError::Message(format!("TS-DEC-140 out buf: {e}")))?;
+                let os = unsafe { MFCreateSample() }
+                    .map_err(|e| BackendError::Message(format!("TS-DEC-141 out sample: {e}")))?;
+                unsafe { os.AddBuffer(&ob) }
+                    .map_err(|e| BackendError::Message(format!("TS-DEC-142 add: {e}")))?;
+                out.pSample = std::mem::ManuallyDrop::new(Some(os));
+            }
+            let mut status = 0u32;
+            let res = unsafe {
+                self.transform
+                    .ProcessOutput(0, std::slice::from_mut(&mut out), &mut status)
+            };
+            match res {
+                Ok(()) => {
+                    let sample = unsafe { std::mem::ManuallyDrop::take(&mut out.pSample) };
+                    if let Some(s) = &sample
+                        && let Ok(buffer) = unsafe { s.GetBufferByIndex(0) }
+                    {
+                        match buffer.cast::<IMFDXGIBuffer>() {
+                            Ok(dxgi) => {
+                                let mut res_tex: Option<ID3D11Texture2D> = None;
+                                unsafe {
+                                    dxgi.GetResource(
+                                        &ID3D11Texture2D::IID,
+                                        &mut res_tex as *mut _ as *mut *mut core::ffi::c_void,
+                                    )
+                                }
+                                .map_err(|e| {
+                                    BackendError::Message(format!("TS-DEC-143 GetResource: {e}"))
+                                })?;
+                                if let Some(tex) = res_tex {
+                                    latest = Some(self.download_nv12(&tex)?);
+                                }
+                            }
+                            Err(_) => {
+                                latest = Some(sample_to_vec(s)?);
+                            }
+                        }
+                    }
+                    drop(sample);
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    let sample = unsafe { std::mem::ManuallyDrop::take(&mut out.pSample) };
+                    drop(sample);
+                    break;
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let sample = unsafe { std::mem::ManuallyDrop::take(&mut out.pSample) };
+                    drop(sample);
+                    self.handle_stream_change()?;
+                }
+                Err(e) => {
+                    let sample = unsafe { std::mem::ManuallyDrop::take(&mut out.pSample) };
+                    drop(sample);
+                    return Err(BackendError::Message(format!(
+                        "TS-DEC-144 ProcessOutput: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(latest)
+    }
+}
+
+impl DecodeBackend for MfDxvaDecoder {
+    fn decode(&mut self, packet: &EncodedPacket) -> BackendResult<Option<VideoFrame>> {
+        let sample = make_input_sample(packet.bytes.as_slice(), self.frame_index)?;
+        match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+            Ok(()) => {}
+            Err(e) if e.code() == windows::Win32::Media::MediaFoundation::MF_E_NOTACCEPTING => {
+                // Bộ giải mã còn mẫu ra chưa lấy hết: xả rồi đưa lại.
+                let _ = self.drain_outputs()?;
+                unsafe { self.transform.ProcessInput(0, &sample, 0) }
+                    .map_err(|e| BackendError::Message(format!("TS-DEC-145 ProcessInput: {e}")))?;
+            }
+            Err(e) => {
+                return Err(BackendError::Message(format!(
+                    "TS-DEC-145 ProcessInput: {e}"
+                )));
+            }
+        }
+        self.frame_index = self.frame_index.saturating_add(1);
+        let nv12 = self.drain_outputs()?;
+        let Some(nv12) = nv12 else {
+            return Ok(None);
+        };
+        if nv12.len() != (self.width as usize) * (self.height as usize) * 3 / 2 {
+            // Mẫu hệ thống (không phải texture) có thể mang cỡ đã căn: bỏ qua
+            // thay vì đưa bộ đệm sai cỡ cho bộ vẽ.
+            return Ok(None);
+        }
+        Ok(Some(VideoFrame {
+            meta: FrameMeta {
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_visible: false,
+                output_origin_x: 0,
+                output_origin_y: 0,
+                width: self.width,
+                height: self.height,
+                timestamp_100ns: packet.meta.timestamp_100ns,
+                keyframe: packet.meta.keyframe,
+            },
+            payload: FramePayload::Cpu(nv12),
+        }))
+    }
+}
+
+/// Đặt kiểu ra NV12 cho decoder phần cứng và đọc kích thước ảnh hiển thị thật từ
+/// `MF_MT_MINIMUM_DISPLAY_APERTURE` (vd texture 1920x1088 nhưng ảnh là 1920x1080).
+fn set_nv12_output_aperture(transform: &IMFTransform) -> BackendResult<(u32, u32)> {
+    let mut index = 0u32;
+    loop {
+        let Ok(candidate) = (unsafe { transform.GetOutputAvailableType(0, index) }) else {
+            break;
+        };
+        index += 1;
+        let subtype = unsafe { candidate.GetGUID(&MF_MT_SUBTYPE) };
+        if subtype.ok() != Some(MFVideoFormat_NV12) {
+            continue;
+        }
+        let _ = unsafe { candidate.SetUINT32(&MF_LOW_LATENCY, 1) };
+        let _ = unsafe { candidate.GetUINT32(&MF_MT_D3D_RESOURCE_VERSION) };
+        unsafe { transform.SetOutputType(0, &candidate, 0) }
+            .map_err(|e| BackendError::Message(format!("TS-DEC-114 SetOutputType: {e}")))?;
+        let fs = unsafe { candidate.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
+        let fw = (fs >> 32) as u32;
+        let fh = (fs & 0xFFFF_FFFF) as u32;
+        let mut blob = [0u8; 16];
+        let aperture =
+            unsafe { candidate.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, None) };
+        let (mut w, mut h) = (fw, fh);
+        if aperture.is_ok() {
+            let cx = i32::from_le_bytes(blob[8..12].try_into().unwrap_or([0; 4]));
+            let cy = i32::from_le_bytes(blob[12..16].try_into().unwrap_or([0; 4]));
+            if cx > 0 && cy > 0 && cx as u32 <= fw && cy as u32 <= fh {
+                w = cx as u32;
+                h = cy as u32;
+            }
+        }
+        return Ok((w, h));
+    }
+    Err(BackendError::Message(
+        "TS-DEC-115 decoder phần cứng không có output NV12".into(),
+    ))
+}
+
+#[cfg(test)]
+mod hw_decoder_bench {
+    use super::*;
+
+    /// Đo thật bộ giải mã GPU (DXVA) 1080p trên dòng bit của bộ nén phần cứng:
+    /// thời gian mỗi khung, độ trễ khung đầu và kích thước NV12 trả ra.
+    #[test]
+    #[ignore = "bench: do giai ma GPU DXVA 1080p"]
+    fn bench_mf_dxva_decode_1080p() {
+        let (w, h, fps) = (1920u32, 1080u32, 60u32);
+        let mut worker = match crate::encode::HwEncodeWorker::start(w, h, fps, 16_000_000) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("BENCH dxva: khong tao duoc bo nen phan cung: {e}");
+                return;
+            }
+        };
+        let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                nv12[y * w as usize + x] = (((x / 8 + y / 8) % 200) + 20) as u8;
+            }
+        }
+        let mut packets: Vec<EncodedPacket> = Vec::new();
+        let t0 = std::time::Instant::now();
+        let mut submitted = 0u32;
+        let mut last = t0;
+        while packets.len() < 90 && t0.elapsed() < std::time::Duration::from_secs(10) {
+            while let Some(p) = worker.try_recv() {
+                packets.push(p);
+            }
+            if submitted < 100 && last.elapsed() >= std::time::Duration::from_millis(16) {
+                let meta = FrameMeta {
+                    width: w,
+                    height: h,
+                    keyframe: submitted == 0 || submitted.is_multiple_of(30),
+                    ..Default::default()
+                };
+                if worker.submit(meta, &nv12) {
+                    submitted += 1;
+                }
+                last = std::time::Instant::now();
+                nv12[100] = nv12[100].wrapping_add(3);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        drop(worker);
+        let mut dec = match MfDxvaDecoder::new() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("BENCH dxva: khong dung duoc bo giai ma GPU: {e}");
+                return;
+            }
+        };
+        let mut times: Vec<f64> = Vec::new();
+        let mut out_frames = 0usize;
+        let mut first_out_packet: Option<usize> = None;
+        let mut last_len = 0usize;
+        let mut last_dims = (0u32, 0u32);
+        for (i, p) in packets.iter().enumerate() {
+            let t = std::time::Instant::now();
+            match dec.decode(p) {
+                Ok(Some(f)) => {
+                    out_frames += 1;
+                    if first_out_packet.is_none() {
+                        first_out_packet = Some(i);
+                    }
+                    last_dims = (f.meta.width, f.meta.height);
+                    if let FramePayload::Cpu(b) = &f.payload {
+                        last_len = b.len();
+                    }
+                    if i > 0 {
+                        times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("BENCH dxva: loi goi #{i}: {e}"),
+            }
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let avg = times.iter().sum::<f64>() / times.len().max(1) as f64;
+        let p95 = times.get(times.len() * 95 / 100).copied().unwrap_or(0.0);
+        let max = times.last().copied().unwrap_or(0.0);
+        eprintln!(
+            "BENCH dxva decode 1080p: packets={} out={out_frames} first_out_packet={first_out_packet:?} avg={avg:.2}ms p95={p95:.2}ms max={max:.2}ms dims={last_dims:?} nv12={last_len}",
+            packets.len()
+        );
+        assert!(
+            out_frames >= packets.len() * 9 / 10,
+            "bo giai ma GPU mat qua nhieu khung"
+        );
+        assert_eq!(
+            last_dims,
+            (w, h),
+            "kich thuoc anh hien thi phai la 1920x1080"
+        );
+        assert_eq!(last_len, (w * h * 3 / 2) as usize);
+        assert_eq!(
+            first_out_packet,
+            Some(0),
+            "phai xuat ngay khung dau (0 khung dem)"
+        );
+    }
+
+    /// Bộ giải mã mặc định của giao diện phải chọn đường GPU khi máy có DXVA.
+    #[test]
+    #[ignore = "diag: kiem tra lua chon bo giai ma tren may that"]
+    fn diag_selected_decoder_backend() {
+        match H264Decoder::new(true) {
+            Ok(d) => eprintln!("DECODER backend={}", d.backend_name()),
+            Err(e) => eprintln!("DECODER khong tao duoc: {e}"),
+        }
+    }
 }

@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,8 +53,94 @@ pub struct CursorShape {
 
 pub type CursorShapes = Arc<std::sync::Mutex<HashMap<u32, Arc<CursorShape>>>>;
 
+/// Khoá màn hình: đổi lấy ảnh mới nhất. Khác `sync_channel` ở chỗ khung mới
+/// LUÔN ghi đè khung cũ chưa vẽ, không bao giờ bỏ khung mới vì hàng đợi đầy.
+struct FrameSlot {
+    state: std::sync::Mutex<SlotState>,
+    cv: std::sync::Condvar,
+    owners: AtomicUsize,
+}
+
+struct SlotState {
+    frame: Option<(Vec<u8>, u32, u32)>,
+    closed: bool,
+}
+
+/// Đầu gửi khung đã giải mã sang cửa sổ hình. Khi mọi bản sao bị drop (luồng
+/// giải mã kết thúc) thì cửa sổ biết phiên đã dừng để tự đóng.
+pub struct FramePublisher {
+    slot: Arc<FrameSlot>,
+}
+
+impl Clone for FramePublisher {
+    fn clone(&self) -> Self {
+        self.slot.owners.fetch_add(1, Ordering::AcqRel);
+        Self {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+}
+
+impl FramePublisher {
+    /// Trả `true` nếu khung được đưa vào (cửa sổ còn mở), `false` nếu cửa sổ đã đóng.
+    pub fn send(&self, nv12: Vec<u8>, w: u32, h: u32) -> bool {
+        let mut g = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+        if g.closed {
+            return false;
+        }
+        g.frame = Some((nv12, w, h));
+        self.slot.cv.notify_one();
+        true
+    }
+}
+
+enum FrameWait {
+    Frame(Vec<u8>, u32, u32),
+    Timeout,
+    Closed,
+}
+
+impl FrameSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Chờ tối đa `timeout` để lấy khung MỚI NHẤT (khung cũ chưa vẽ bị khung mới
+    /// ghi đè, không bao giờ bỏ khung mới vì hàng đợi đầy).
+    fn wait_frame(&self, timeout: Duration) -> FrameWait {
+        let mut g = self.lock();
+        if let Some((nv12, w, h)) = g.frame.take() {
+            return FrameWait::Frame(nv12, w, h);
+        }
+        if g.closed {
+            return FrameWait::Closed;
+        }
+        let (mut g, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((nv12, w, h)) = g.frame.take() {
+            FrameWait::Frame(nv12, w, h)
+        } else if g.closed {
+            FrameWait::Closed
+        } else {
+            FrameWait::Timeout
+        }
+    }
+}
+
+impl Drop for FramePublisher {
+    fn drop(&mut self) {
+        if self.slot.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut g = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            g.closed = true;
+            self.slot.cv.notify_all();
+        }
+    }
+}
+
 pub struct DisplayHandle {
-    pub tx: SyncSender<(Vec<u8>, u32, u32)>,
+    pub tx: FramePublisher,
     pub closed: Arc<AtomicBool>,
     /// Đã vẽ được khung hình đầu tiên ra cửa sổ thật hay chưa. Giao diện chỉ báo
     /// "Kết nối thành công" khi cờ này bật, nên không còn cảnh báo thành công mà
@@ -65,34 +150,184 @@ pub struct DisplayHandle {
 }
 
 static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Hàng đợi phím/lăn chuột do cửa sổ hình nhận (từ `WM_KEYDOWN`/`WM_MOUSEWHEEL`),
+/// luồng nhập riêng lấy ra gửi ngay, không chờ vòng vẽ.
 static INPUT_QUEUE: std::sync::Mutex<std::collections::VecDeque<(u8, i32, i32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 /// `HCURSOR` đang dùng, để `WM_SETCURSOR` trả lại đúng hình con trỏ (0 = ẩn).
 static CURRENT_CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// Vùng cửa sổ hình trên màn hình: `(x, y, rộng, cao)` theo điểm ảnh vật lý.
-/// Luồng con trỏ chỉ điều khiển chuột khi con trỏ thật đang nằm trong vùng này.
+/// Luồng con trỏ/luồng nhập chỉ điều khiển chuột khi con trỏ thật đang nằm
+/// trong vùng này.
 static CURSOR_VIEW: std::sync::Mutex<Option<(i32, i32, u32, u32)>> = std::sync::Mutex::new(None);
-/// Thời điểm hết quyền ưu tiên cho chuột của máy nhận (người dùng vừa tự rê).
-static LOCAL_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// Địa chỉ `ip:9998` của máy chính để gửi sự kiện chuột/phím (`TSIN`).
+static INPUT_TARGET: std::sync::Mutex<Option<std::net::SocketAddr>> = std::sync::Mutex::new(None);
 
+/// Thời gian giữ quyền chuột cho người dùng máy nhận sau mỗi lần con trỏ thật
+/// nhích. Đủ dài để vòng TSIN → máy chính → TSC1 về kịp; hết hạn thì máy chính
+/// được điều khiển lại.
+const LOCAL_LEASE: Duration = Duration::from_millis(150);
+
+/// Trạng thái điều khiển con trỏ chia sẻ giữa hai luồng:
+/// - luồng con trỏ: áp vị trí `TSC1` từ máy chính (`remote_target`);
+/// - luồng nhập: phát hiện người dùng máy nhận tự rê/giữ nút (`local_sample`).
+///
+/// Khi người dùng máy nhận rê chuột, con trỏ đã do chính chuột thật của máy đó
+/// di chuyển nên luồng con trỏ KHÔNG được gọi `SetCursorPos` nữa (trước đây hai
+/// bên giành nhau làm con trỏ giật/lùi). Chỉ khi máy chính báo đã bám tới đúng
+/// vị trí cuối cùng đã gửi (`pending`) thì mới trả quyền lại.
+struct CursorMode {
+    /// Vị trí ta đã đặt con trỏ bằng `SetCursorPos` (hoặc vị trí thật lúc trả quyền).
+    applied: Option<(i32, i32)>,
+    /// Còn hiệu lực tới thời điểm này thì chuột thuộc người dùng máy nhận.
+    local_until: Option<Instant>,
+    /// Đích (toạ độ màn hình máy nhận) đã gửi sang máy chính, chờ nó bám tới.
+    pending: Option<(i32, i32)>,
+    /// Đích cũ của máy chính cần bỏ qua sau khi hết hạn nhường quyền (chống snap-back).
+    stale: Option<(i32, i32)>,
+    /// Có nút chuột đang được gửi ở trạng thái nhấn (kéo thả phải giữ quyền).
+    buttons_down: bool,
+}
+
+impl CursorMode {
+    const fn new() -> Self {
+        Self {
+            applied: None,
+            local_until: None,
+            pending: None,
+            stale: None,
+            buttons_down: false,
+        }
+    }
+
+    fn local_active(&self, now: Instant) -> bool {
+        self.local_until.is_some_and(|t| now < t)
+    }
+
+    /// Rời khỏi cửa sổ hình khi không giữ nút: quên hết để lần vào lại sạch trạng thái.
+    fn leave(&mut self) {
+        self.applied = None;
+        self.pending = None;
+        self.stale = None;
+        self.local_until = None;
+    }
+
+    /// Luồng con trỏ gọi khi có đích mới từ máy chính. Trả toạ độ cần
+    /// `SetCursorPos`, hoặc `None` nếu không được đụng vào chuột.
+    fn remote_target(
+        &mut self,
+        target: (i32, i32),
+        pt: (i32, i32),
+        now: Instant,
+        vis: bool,
+        over: bool,
+    ) -> Option<(i32, i32)> {
+        if !over && !self.buttons_down {
+            self.leave();
+            return None;
+        }
+        if !vis {
+            // Máy chính đang ẩn con trỏ: để nguyên chuột máy nhận, không kéo đi đâu.
+            self.applied = None;
+            return None;
+        }
+        if self.local_active(now) {
+            if !self.buttons_down
+                && self
+                    .pending
+                    .is_some_and(|p| manhattan(p.0, p.1, target.0, target.1) <= 1)
+                && self.applied != Some(target)
+            {
+                // Máy chính đã bám tới đúng vị trí người dùng máy nhận đang giữ:
+                // trả quyền, không có cú nhảy nào. Bỏ qua chính gói đích vừa
+                // khớp để gói trùng kế tiếp không kéo con trỏ lùi 1 điểm ảnh.
+                self.local_until = None;
+                self.pending = None;
+                self.stale = Some(target);
+                self.applied = Some(pt);
+            }
+            return None;
+        }
+        // Hết thời gian nhường quyền (hoặc vừa được trả quyền) mà còn đích chưa
+        // khớp: bỏ qua đích cũ của máy chính thay vì kéo con trỏ giật lùi.
+        if self.local_until.take().is_some() || self.pending.is_some() {
+            self.pending = None;
+            if manhattan(pt.0, pt.1, target.0, target.1) > 1 {
+                self.stale = Some(target);
+                self.applied = Some(pt);
+                return None;
+            }
+            self.applied = Some(pt);
+        }
+        if let Some(old) = self.stale {
+            if target == old {
+                return None;
+            }
+            self.stale = None;
+        }
+        if self.applied != Some(target) {
+            self.applied = Some(target);
+            return Some(target);
+        }
+        None
+    }
+
+    /// Luồng nhập gọi mỗi ~1 ms. Trả toạ độ cần gửi `TSIN` vị trí đi, nếu có.
+    fn local_sample(
+        &mut self,
+        pt: (i32, i32),
+        now: Instant,
+        over: bool,
+        any_sent_button: bool,
+    ) -> Option<(i32, i32)> {
+        self.buttons_down = any_sent_button;
+        if !over && !any_sent_button {
+            if !self.local_active(now) {
+                self.applied = None;
+            }
+            return None;
+        }
+        if !self.local_active(now) && !any_sent_button {
+            // Bắt đầu nhường quyền khi con trỏ thật lệch khỏi vị trí ta đã đặt
+            // (dù chỉ 1 điểm ảnh): đó là tay người dùng máy nhận đang rê chuột.
+            if over
+                && let Some(a) = self.applied
+                && a != pt
+            {
+                self.local_until = Some(now + LOCAL_LEASE);
+                self.pending = Some(pt);
+                self.stale = None;
+                return Some(pt);
+            }
+            return None;
+        }
+        if any_sent_button {
+            // Đang giữ nút (kéo thả): luôn giữ quyền và bám vị trí mới nhất.
+            self.local_until = Some(now + LOCAL_LEASE);
+            self.stale = None;
+            if self.pending != Some(pt) {
+                self.pending = Some(pt);
+                return Some(pt);
+            }
+            return None;
+        }
+        // Đang trong thời gian nhường quyền: chỉ gia hạn khi tay còn di chuyển.
+        if self.pending != Some(pt) {
+            self.pending = Some(pt);
+            self.local_until = Some(now + LOCAL_LEASE);
+            return Some(pt);
+        }
+        None
+    }
+}
+
+/// Có đang trong thời gian nhường chuột cho người dùng máy nhận không.
 fn local_control_active() -> bool {
-    LOCAL_UNTIL
-        .lock()
-        .map(|g| g.is_some_and(|t| Instant::now() < t))
-        .unwrap_or(false)
+    let now = Instant::now();
+    CURSOR_MODE.lock().ok().is_some_and(|m| m.local_active(now))
 }
 
-fn set_local_control_for(d: Duration) {
-    if let Ok(mut g) = LOCAL_UNTIL.lock() {
-        *g = Some(Instant::now() + d);
-    }
-}
-
-fn clear_local_control() {
-    if let Ok(mut g) = LOCAL_UNTIL.lock() {
-        *g = None;
-    }
-}
+static CURSOR_MODE: std::sync::Mutex<CursorMode> = std::sync::Mutex::new(CursorMode::new());
 
 /// Kích thước con trỏ ở màn hình phụ, tính bằng phần trăm (150 = 1,5 lần).
 /// Đây là thiết lập RIÊNG của máy nhận: con trỏ thật của máy chính không đổi.
@@ -123,6 +358,191 @@ pub fn nudge_cursor() {
     }
 }
 
+/// Máy nhận các nút chuột: trạng thái "đã gửi nhấn" cho từng nút và việc phát
+/// hiện cú bấm kể cả khi nhấn+nhả nằm gọn giữa hai lần lấy mẫu (bit thấp của
+/// `GetAsyncKeyState` = "đã nhấn từ lần gọi trước").
+#[derive(Default)]
+struct ButtonTracker {
+    sent_down: [bool; 3],
+}
+
+impl ButtonTracker {
+    fn any_sent(&self) -> bool {
+        self.sent_down.iter().any(|&d| d)
+    }
+
+    /// Một mẫu cho một nút. `down` = đang giữ (bit cao), `pressed_since` = đã
+    /// nhấn từ lần lấy mẫu trước (bit thấp). `can_start` chỉ cho phép bắt đầu
+    /// cú nhấn khi con trỏ đang trên cửa sổ hình. Khi đã gửi nhấn thì LUÔN gửi
+    /// nhả dù con trỏ đã rời cửa sổ (tránh nút kẹt ở máy chính).
+    /// `out` nhận `(1, nút)` = nhấn, `(2, nút)` = nhả, đúng thứ tự thời gian.
+    fn sample_into(
+        &mut self,
+        i: usize,
+        down: bool,
+        pressed_since: bool,
+        can_start: bool,
+        out: &mut Vec<(u8, usize)>,
+    ) {
+        if !self.sent_down[i] {
+            if can_start && (down || pressed_since) {
+                self.sent_down[i] = true;
+                out.push((1, i));
+                if !down {
+                    // Nhấn và nhả nhanh giữa hai lần lấy mẫu: phát nhả ngay để
+                    // cú bấm không bị mất.
+                    self.sent_down[i] = false;
+                    out.push((2, i));
+                }
+            }
+        } else if !down {
+            self.sent_down[i] = false;
+            out.push((2, i));
+        }
+    }
+}
+
+fn send_tsin(sock: &std::net::UdpSocket, kind: u8, a: i32, b: i32) {
+    let mut pkt = [0u8; 13];
+    pkt[..4].copy_from_slice(b"TSIN");
+    pkt[4] = kind;
+    pkt[5..9].copy_from_slice(&a.to_le_bytes());
+    pkt[9..13].copy_from_slice(&b.to_le_bytes());
+    let _ = sock.send(&pkt);
+}
+
+fn frac_bits(origin: (i32, i32), size: (u32, u32), pt: (i32, i32)) -> (i32, i32) {
+    let fx = ((pt.0 - origin.0) as f32 / size.0.max(1) as f32).clamp(0.0, 1.0);
+    let fy = ((pt.1 - origin.1) as f32 / size.1.max(1) as f32).clamp(0.0, 1.0);
+    (fx.to_bits() as i32, fy.to_bits() as i32)
+}
+
+/// Luồng nhập riêng (~1 ms), hoàn toàn tách khỏi vòng vẽ/Present:
+/// - phát hiện người dùng máy nhận rê/kéo chuột và gửi `TSIN` vị trí ngay;
+/// - đọc trạng thái nút chuột (cả bit cao lẫn bit thấp) để cú bấm nhanh không
+///   bao giờ bị bỏ lỡ, kể cả khi nhấn+nhả giữa hai lần mẫu;
+/// - đẩy phím/lăn chuột trong `INPUT_QUEUE` đi ngay.
+///
+/// Trước đây toàn bộ việc này nằm chung vòng với `Present(1)` (chờ vblank tới
+/// 16,7 ms) và giải mã nên cú bấm/kéo bị trễ và đôi khi mất.
+fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    let raw = hwnd.0 as usize;
+    thread::spawn(move || {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let _ = unsafe { timeBeginPeriod(1) };
+        let mut sock: Option<(std::net::SocketAddr, std::net::UdpSocket)> = None;
+        let mut tracker = ButtonTracker::default();
+        // Bàn phím/lăn chuột: giữ lại thứ tự các sự kiện trong cùng một vòng.
+        let mut pending_events: Vec<(u8, i32, i32)> = Vec::with_capacity(16);
+        // `(mã phím ảo, loại gói nhấn, loại gói nhả)`.
+        let buttons = [
+            (VK_LBUTTON.0 as i32, 1u8, 2u8),
+            (VK_RBUTTON.0 as i32, 3u8, 4u8),
+            (VK_MBUTTON.0 as i32, 5u8, 6u8),
+        ];
+        let mut last_frac = (0i32, 0i32);
+        while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let target = INPUT_TARGET.lock().ok().and_then(|g| *g);
+            if let Some(addr) = target
+                && sock.as_ref().is_none_or(|(a, _)| *a != addr)
+            {
+                sock = std::net::UdpSocket::bind("0.0.0.0:0")
+                    .ok()
+                    .filter(|s| s.connect(addr).is_ok())
+                    .map(|s| (addr, s));
+            }
+            let sock_ref = sock.as_ref().map(|(_, s)| s);
+            // Phím/lăn chuột: gửi ngay, không phụ thuộc con trỏ ở đâu.
+            if let Some(s) = sock_ref {
+                if let Ok(mut q) = INPUT_QUEUE.lock() {
+                    while let Some((kind, a, b)) = q.pop_front() {
+                        pending_events.push((kind, a, b));
+                    }
+                }
+                for (kind, a, b) in pending_events.drain(..) {
+                    send_tsin(s, kind, a, b);
+                }
+            }
+            let view = CURSOR_VIEW.lock().ok().and_then(|g| *g);
+            let Some((ox, oy, cw, ch)) = view else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            if cw == 0 || ch == 0 {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_err() {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let over = pt.x >= ox
+                && pt.y >= oy
+                && pt.x < ox + cw as i32
+                && pt.y < oy + ch as i32
+                && unsafe { WindowFromPoint(pt) } == hwnd;
+            // Đọc trạng thái cả 3 nút trước khi bắt đầu/kéo dài quyền chuột.
+            let mut raw_states = [(false, false); 3];
+            for (i, (vk, _, _)) in buttons.iter().enumerate() {
+                let ks = unsafe { GetAsyncKeyState(*vk) } as u16;
+                raw_states[i] = ((ks & 0x8000) != 0, (ks & 0x0001) != 0);
+            }
+            let mut events: Vec<(u8, usize)> = Vec::new();
+            for (i, &(down, pressed)) in raw_states.iter().enumerate() {
+                tracker.sample_into(i, down, pressed, over, &mut events);
+            }
+            let mut pt2 = (pt.x, pt.y);
+            let any_sent = tracker.any_sent();
+            let mut pos_to_send = None;
+            let mut over_now = over;
+            if let Ok(mut mode) = CURSOR_MODE.lock() {
+                // Đọc lại vị trí SAU khi có khoá (luồng con trỏ có thể vừa đặt
+                // con trỏ ngay trước đó).
+                let mut live = POINT::default();
+                if unsafe { GetCursorPos(&mut live) }.is_ok() {
+                    pt2 = (live.x, live.y);
+                    over_now = pt2.0 >= ox
+                        && pt2.1 >= oy
+                        && pt2.0 < ox + cw as i32
+                        && pt2.1 < oy + ch as i32
+                        && unsafe { WindowFromPoint(live) } == hwnd;
+                }
+                pos_to_send = mode.local_sample(pt2, now, over_now, any_sent);
+            }
+            let (fx, fy) = frac_bits((ox, oy), (cw, ch), pt2);
+            last_frac = (fx, fy);
+            if let Some(s) = sock_ref {
+                if let Some(p) = pos_to_send {
+                    let (sfx, sfy) = frac_bits((ox, oy), (cw, ch), p);
+                    send_tsin(s, 0, sfx, sfy);
+                }
+                for &(action, i) in &events {
+                    let kind = if action == 1 {
+                        buttons[i].1
+                    } else {
+                        buttons[i].2
+                    };
+                    // Gói nút mang kèm toạ độ hiện tại: máy chính đặt đúng chỗ rồi
+                    // bấm trong cùng một gói, không chờ gói vị trí trước đó.
+                    send_tsin(s, kind, fx, fy);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Không để nút bị kẹt ở máy chính nếu cửa sổ đóng giữa lúc đang giữ nút.
+        if let Some((_, s)) = &sock {
+            for (i, (_, _, up)) in buttons.iter().enumerate() {
+                if tracker.sent_down[i] {
+                    send_tsin(s, *up, last_frac.0, last_frac.1);
+                }
+            }
+        }
+        let _ = unsafe { timeEndPeriod(1) };
+    })
+}
+
 /// Điều khiển VỊ TRÍ con trỏ ở luồng riêng, chu kỳ ~1 ms, không phụ thuộc việc
 /// vẽ hình. Trước đây vị trí chỉ được cập nhật sau mỗi vòng vẽ (đổi NV12 sang
 /// BGRA + Present) nên con trỏ "trượt" so với máy chính.
@@ -146,19 +566,15 @@ fn spawn_cursor_thread(
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
             *g = Some(wake_tx);
         }
-        let mut last_applied: Option<(i32, i32)> = None;
-        // Khi bắt đầu nhường chuột cho người dùng máy nhận: đích xa của máy
-        // chính lúc đó, và vị trí chuột thật gần nhất.
-        let mut local_anchor: Option<(i32, i32)> = None;
-        let mut last_local_pt: Option<(i32, i32)> = None;
-        // Đích cũ của máy chính mà ta bỏ qua sau khi hết nhường quyền (máy chính
-        // chưa nhận/áp được vị trí gửi đi) — tránh cú giật "snap back".
-        let mut stale_remote: Option<(i32, i32)> = None;
         while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
             let Some((ox, oy, cw, ch)) = CURSOR_VIEW.lock().ok().and_then(|g| *g) else {
                 wait_cursor(&wake_rx, 2);
                 continue;
             };
+            if cw == 0 || ch == 0 {
+                wait_cursor(&wake_rx, 1);
+                continue;
+            }
             let Some((fx, fy, vis, _sid)) = cursor_state.lock().ok().and_then(|g| *g) else {
                 wait_cursor(&wake_rx, 1);
                 continue;
@@ -166,93 +582,28 @@ fn spawn_cursor_thread(
             if !vis {
                 // Máy chính đang ẩn con trỏ (con trỏ bên đó đang ở màn hình
                 // khác): để nguyên vị trí chuột máy nhận, không kéo đi đâu.
-                // KHÔNG xoá ngay local control ở đây: khi người dùng máy nhận
-                // đang rê thì gói TSC1 của máy chính có thể báo ẩn vài chục ms
-                // trước khi kịp chạy theo vị trí TSIN vừa gửi; xoá ngay sẽ làm
-                // mất quyền điều khiển giữa lúc đang kéo chuột. Cứ để hết hạn
-                // 220 ms tự nhiên (và mốc neo được dựng lại khi vis trở lại).
-                last_applied = None;
-                local_anchor = None;
-                last_local_pt = None;
-                stale_remote = None;
-                wait_cursor(&wake_rx, 1);
-                continue;
-            }
-            let mut pt = POINT::default();
-            if unsafe { GetCursorPos(&mut pt) }.is_err() {
-                wait_cursor(&wake_rx, 1);
-                continue;
-            }
-            if unsafe { WindowFromPoint(pt) } != hwnd {
-                // Con trỏ đang ở cửa sổ khác: trả quyền cho người dùng máy nhận.
-                last_applied = None;
-                local_anchor = None;
-                last_local_pt = None;
-                stale_remote = None;
-                clear_local_control();
+                // KHÔNG xoá ngay quyền nhường chuột ở đây: khi người dùng máy
+                // nhận đang rê thì gói TSC1 của máy chính có thể báo ẩn vài chục
+                // ms trước khi kịp chạy theo vị trí TSIN vừa gửi; cứ để hết hạn
+                // tự nhiên.
                 wait_cursor(&wake_rx, 1);
                 continue;
             }
             let (tx, ty) = clamp_cursor_target(ox, oy, cw, ch, fx, fy);
-            // 1. Phát hiện tay người dùng máy nhận vừa rê chuột thật (vị trí thật
-            // lệch khỏi đích ta đã đặt > 3 điểm ảnh — sai số làm tròn
-            // SetCursorPos/DPI không vượt quá ngưỡng này). KHÔNG áp đích cũ nữa,
-            // nhường quyền cho tới khi máy chính bám kịp vị trí vừa gửi.
-            if !local_control_active()
-                && let Some((lx, ly)) = last_applied
-                && manhattan(pt.x, pt.y, lx, ly) > 3
-            {
-                set_local_control_for(Duration::from_millis(220));
-                local_anchor = Some((tx, ty));
-                last_local_pt = Some((pt.x, pt.y));
-                wait_cursor(&wake_rx, 1);
-                continue;
-            }
-            if local_control_active() {
-                if local_anchor.is_none() {
-                    local_anchor = Some((tx, ty));
-                    last_local_pt = Some((pt.x, pt.y));
-                }
-                // Máy chính đã đưa con trỏ tới đúng vị trí người dùng máy nhận
-                // đang giữ (vòng TSIN → SetCursorPos → TSC1): trả quyền, không
-                // có cú nhảy nào.
-                if manhattan(pt.x, pt.y, tx, ty) <= 3 {
-                    clear_local_control();
-                    local_anchor = None;
-                    last_local_pt = None;
-                } else {
-                    // Còn di chuyển thì còn nhường (gia hạn nhẹ); dừng tay 220 ms
-                    // là hết hạn. Không gọi SetCursorPos trong lúc này.
-                    if last_local_pt != Some((pt.x, pt.y)) {
-                        last_local_pt = Some((pt.x, pt.y));
-                        set_local_control_for(Duration::from_millis(220));
-                    }
-                    wait_cursor(&wake_rx, 1);
-                    continue;
+            let now = Instant::now();
+            // Đặt con trỏ, đọc vị trí thật và cập nhật trạng thái trong CÙNG khoá
+            // với luồng nhập: hai luồng không bao giờ nhìn thấy trạng thái nửa vời
+            // (tránh nhận nhầm là người dùng máy nhận tự rê chuột, và tránh kéo
+            // con trỏ về chỗ cũ ngay sau khi người dùng vừa nhích).
+            let mut mode = CURSOR_MODE.lock().unwrap_or_else(|p| p.into_inner());
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let over = unsafe { WindowFromPoint(pt) } == hwnd;
+                if let Some((x, y)) = mode.remote_target((tx, ty), (pt.x, pt.y), now, vis, over) {
+                    let _ = unsafe { SetCursorPos(x, y) };
                 }
             }
-            // 2. Vừa hết thời gian nhường quyền: nếu máy chính vẫn ở đích cũ (chưa
-            // áp vị trí nhận được) thì giữ con trỏ tại chỗ và bỏ qua đích cũ đó,
-            // chỉ bám lại khi máy chính thực sự di chuyển tới đích khác.
-            if let Some(anchor) = local_anchor.take() {
-                last_local_pt = None;
-                if manhattan(pt.x, pt.y, tx, ty) > 3 {
-                    stale_remote = Some(anchor);
-                    last_applied = Some((pt.x, pt.y));
-                }
-            }
-            if let Some(old) = stale_remote {
-                if (tx, ty) == old {
-                    wait_cursor(&wake_rx, 1);
-                    continue;
-                }
-                stale_remote = None;
-            }
-            // 3. Chế độ bình thường: bám vị trí máy chính gửi sang.
-            if last_applied != Some((tx, ty)) {
-                let _ = unsafe { SetCursorPos(tx, ty) };
-                last_applied = Some((tx, ty));
-            }
+            drop(mode);
             wait_cursor(&wake_rx, 1);
         }
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
@@ -386,7 +737,7 @@ unsafe extern "system" fn display_wndproc(
     }
 }
 
-/// Bật luồng cửa sổ hiển thị. Gửi frame BGRA qua `handle.tx`.
+/// Bật luồng cửa sổ hiển thị. Gửi frame đã giải mã qua `handle.tx`.
 pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> DisplayHandle {
     let prev = PREV_DISPLAY_HWND.swap(0, Ordering::Relaxed);
     if prev != 0 {
@@ -394,20 +745,42 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
         let _ = unsafe { PostMessageW(prev_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
         thread::sleep(Duration::from_millis(120));
     }
-    // Hàng đợi chỉ giữ 2 khung: đủ để không đói khi vòng vẽ bận một nhịp, nhưng
-    // không cộng thêm 33–50 ms đệm như mức 4 khung trước đây.
-    let (tx, rx) = sync_channel::<(Vec<u8>, u32, u32)>(2);
+    let slot = Arc::new(FrameSlot {
+        state: std::sync::Mutex::new(SlotState {
+            frame: None,
+            closed: false,
+        }),
+        cv: std::sync::Condvar::new(),
+        owners: AtomicUsize::new(1),
+    });
+    let tx = FramePublisher {
+        slot: Arc::clone(&slot),
+    };
     let closed = Arc::new(AtomicBool::new(false));
     let rendered = Arc::new(AtomicBool::new(false));
     let closed_thread = Arc::clone(&closed);
     let rendered_thread = Arc::clone(&rendered);
     WINDOW_CLOSED.store(false, Ordering::Relaxed);
+    *INPUT_TARGET.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
+    // Chuyển địa chỉ máy chính sang luồng nhập (không để vòng vẽ phải lo).
+    let addr_closed = Arc::clone(&closed);
+    thread::spawn(move || {
+        while !addr_closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
+            match addr_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(addr) => {
+                    *INPUT_TARGET.lock().unwrap_or_else(|p| p.into_inner()) = Some(addr);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
     thread::spawn(move || {
         run_display_loop(
-            rx,
-            addr_rx,
+            slot,
             cursor_state,
             cursor_shapes,
             closed_thread,
@@ -596,8 +969,7 @@ fn build_cursor(shape: &CursorShape, scale: f32) -> Option<NativeCursor> {
 
 #[allow(unsafe_op_in_unsafe_fn)]
 fn run_display_loop(
-    rx: Receiver<(Vec<u8>, u32, u32)>,
-    addr_rx: std::sync::mpsc::Receiver<std::net::SocketAddr>,
+    slot: Arc<FrameSlot>,
     cursor_state: CursorState,
     cursor_shapes: CursorShapes,
     closed: Arc<AtomicBool>,
@@ -615,17 +987,19 @@ fn run_display_loop(
         );
     }
     // Đợi frame đầu tiên để biết kích thước hình gửi tới.
-    let first = match rx.recv() {
-        Ok(f) => f,
-        Err(_) => {
-            dlog("dong cua so hinh: kenh hinh da dong truoc khung dau");
-            closed.store(true, Ordering::Relaxed);
-            return;
+    let (first_nv12, mut frame_w, mut frame_h) = loop {
+        match slot.wait_frame(Duration::from_millis(50)) {
+            FrameWait::Frame(nv12, w, h) => break (nv12, w.max(2), h.max(2)),
+            FrameWait::Timeout => continue,
+            FrameWait::Closed => {
+                dlog("dong cua so hinh: kenh hinh da dong truoc khung dau");
+                closed.store(true, Ordering::Relaxed);
+                return;
+            }
         }
     };
-    let (mut frame_w, mut frame_h) = (first.1.max(2), first.2.max(2));
-    let mut pending: Option<(Vec<u8>, u32, u32)> = Some(first);
-
+    // Khung đầu được vẽ ngay sau khi tạo bộ hiển thị, không bỏ phí.
+    let mut first_frame: Option<(Vec<u8>, u32, u32)> = Some((first_nv12, frame_w, frame_h));
     let hwnd = unsafe {
         let hinstance = match GetModuleHandleW(None) {
             Ok(h) => h,
@@ -715,19 +1089,17 @@ fn run_display_loop(
             return;
         }
     };
-    // Vị trí con trỏ do luồng riêng lo, không xếp hàng sau việc vẽ hình.
+    // Vị trí con trỏ và nhập chuột/phím do hai luồng riêng lo, không xếp hàng
+    // sau việc vẽ hình.
     *CURSOR_VIEW.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let cursor_thread = spawn_cursor_thread(
         hwnd,
         std::sync::Arc::clone(&cursor_state),
         std::sync::Arc::clone(&closed),
     );
+    let input_thread = spawn_input_thread(hwnd, std::sync::Arc::clone(&closed));
 
     let mut quit = false;
-    let input_sock: Option<std::net::UdpSocket> = std::net::UdpSocket::bind("0.0.0.0:0").ok();
-    let mut last_sent_cursor: (i32, i32) = (i32::MIN, i32::MIN);
-    let mut input_ready = false;
-    let mut prev_buttons = [false; 3];
     // (shape_id, tỉ lệ) của hình con trỏ đang dùng — đổi cái nào cũng phải dựng lại.
     let mut shown_key: Option<(u32, u32)> = None;
     let mut ncur: u32 = 0;
@@ -763,18 +1135,10 @@ fn run_display_loop(
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         }
-        let mut cursor_pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut cursor_pt) };
         // Góc trên-trái của vùng vẽ trên MÀN HÌNH: cửa sổ có thể nằm ở màn hình
         // phụ (toạ độ gốc khác 0), nên mọi phép đổi toạ độ phải trừ đi gốc này.
         let mut origin = POINT::default();
         let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
-        if let Ok(addr) = addr_rx.try_recv()
-            && let Some(s) = &input_sock
-        {
-            let _ = s.connect(addr);
-            input_ready = true;
-        }
 
         // Cửa sổ đổi cỡ: chỉ tạo lại bộ hiển thị khi kích thước THẬT SỰ đổi.
         let mut r = windows::Win32::Foundation::RECT::default();
@@ -805,7 +1169,7 @@ fn run_display_loop(
             }
         }
 
-        // Vùng do luồng con trỏ điều khiển: cập nhật khi cửa sổ đổi vị trí/cỡ.
+        // Vùng do luồng con trỏ/nhập điều khiển: cập nhật khi cửa sổ đổi vị trí/cỡ.
         if client_w > 0 && client_h > 0 {
             let view = (origin.x, origin.y, client_w, client_h);
             if let Ok(mut g) = CURSOR_VIEW.lock()
@@ -820,6 +1184,8 @@ fn run_display_loop(
         // GetAsyncKeyState(VK_ESCAPE) toàn cục nên bấm Esc ở ứng dụng khác
         // (đóng hộp thoại, huỷ tìm kiếm...) cũng làm cửa sổ hình tự tắt.
         if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
+            let mut cursor_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor_pt) };
             let over_picture = client_w > 0
                 && client_h > 0
                 && cursor_pt.x >= origin.x
@@ -892,155 +1258,74 @@ fn run_display_loop(
             }
         }
 
-        // Gửi vị trí chuột về máy chính khi người dùng đang điều khiển từ máy nhận.
-        let local_mode = local_control_active() && input_ready;
-        if let Some(s) = &input_sock {
-            if let Ok(mut q) = INPUT_QUEUE.lock() {
-                while let Some((kind, a, b)) = q.pop_front() {
-                    let mut pkt = Vec::with_capacity(13);
-                    pkt.extend_from_slice(b"TSIN");
-                    pkt.push(kind);
-                    pkt.extend_from_slice(&a.to_le_bytes());
-                    pkt.extend_from_slice(&b.to_le_bytes());
-                    let _ = s.send(&pkt);
-                }
-            }
-            if local_mode
-                && input_ready
-                && client_w > 0
-                && client_h > 0
-                && (cursor_pt.x - last_sent_cursor.0).abs()
-                    + (cursor_pt.y - last_sent_cursor.1).abs()
-                    >= 1
-            {
-                let fx = ((cursor_pt.x - origin.x) as f32 / client_w as f32).clamp(0.0, 1.0);
-                let fy = ((cursor_pt.y - origin.y) as f32 / client_h as f32).clamp(0.0, 1.0);
-                let mut pkt = Vec::with_capacity(13);
-                pkt.extend_from_slice(b"TSIN");
-                pkt.push(0u8);
-                pkt.extend_from_slice(&fx.to_bits().to_le_bytes());
-                pkt.extend_from_slice(&fy.to_bits().to_le_bytes());
-                let _ = s.send(&pkt);
-                last_sent_cursor = (cursor_pt.x, cursor_pt.y);
-            }
-        }
-        // Nút chuột: đọc trạng thái vật lý vì cửa sổ toàn màn hình có thể chưa được
-        // kích hoạt nên Windows không gửi WM_LBUTTONDOWN.
-        //
-        // CHỈ khi con trỏ đang nằm trên cửa sổ hình. Trước đây trạng thái nút được
-        // đọc toàn cục nên mỗi cú bấm ở cửa sổ khác (giao diện TwinScreen, trình
-        // duyệt) vừa bị gửi sang máy chính vừa gọi `SetForegroundWindow(hwnd)`,
-        // kéo cửa sổ hình lên trên và làm cửa sổ đang dùng nhảy ra sau rồi lại
-        // nhảy lên — đúng lỗi "tự động nhảy màn hình".
-        let over_display = client_w > 0
-            && client_h > 0
-            && cursor_pt.x >= origin.x
-            && cursor_pt.y >= origin.y
-            && cursor_pt.x < origin.x + client_w as i32
-            && cursor_pt.y < origin.y + client_h as i32
-            && unsafe { WindowFromPoint(cursor_pt) } == hwnd;
-        if !over_display {
-            // Rời khỏi cửa sổ hình: quên trạng thái nút để lần vào lại không gửi
-            // một cú "nhả" giả.
-            prev_buttons = [false; 3];
-        }
-        if input_ready && over_display {
-            let fx = ((cursor_pt.x - origin.x) as f32 / client_w as f32).clamp(0.0, 1.0);
-            let fy = ((cursor_pt.y - origin.y) as f32 / client_h as f32).clamp(0.0, 1.0);
-            let buttons = [
-                (VK_LBUTTON.0 as i32, 1u8, 2u8),
-                (VK_RBUTTON.0 as i32, 3u8, 4u8),
-                (VK_MBUTTON.0 as i32, 5u8, 6u8),
-            ];
-            for (i, (vk, down, up)) in buttons.iter().enumerate() {
-                let now = unsafe { GetAsyncKeyState(*vk) } < 0;
-                if now == prev_buttons[i] {
-                    continue;
-                }
-                prev_buttons[i] = now;
-                // KHÔNG gọi SetForegroundWindow: Windows đã tự kích hoạt cửa sổ
-                // khi người dùng bấm vào nó (đủ để nhận bàn phím). Gọi cưỡng bức
-                // mỗi cú bấm chính là thứ làm cửa sổ khác nhảy ra sau rồi lại
-                // nhảy lên — lỗi "tự động nhảy màn hình".
-                if let Some(s) = &input_sock {
-                    let mut pkt = Vec::with_capacity(13);
-                    pkt.extend_from_slice(b"TSIN");
-                    pkt.push(if now { *down } else { *up });
-                    pkt.extend_from_slice(&fx.to_bits().to_le_bytes());
-                    pkt.extend_from_slice(&fy.to_bits().to_le_bytes());
-                    let _ = s.send(&pkt);
-                }
-            }
-        }
-
-        // Lấy frame mới nhất (xả hết hàng đợi, chỉ giữ khung hình cuối cùng).
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok(f) => pending = Some(f),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        if let Some((nv12, w, h)) = pending.take()
-            && client_w > 0
-        {
-            // Máy chính đổi độ phân giải (hoặc đổi màn hình đang chia sẻ): nhận
-            // kích thước mới thay vì bỏ mọi khung như trước (hình đứng im mãi).
-            if w != frame_w || h != frame_h {
-                dlog(&format!("frame size {frame_w}x{frame_h} -> {w}x{h}"));
-                frame_w = w;
-                frame_h = h;
-            }
-            // Đường chính: GPU máy nhận đổi màu NV12 -> BGRA và scale thẳng sang
-            // cỡ cửa sổ. Bỏ hẳn 8,3 MB cấp phát + 4,9 ms vòng lặp CPU mỗi khung.
-            let mut shown = false;
-            match renderer.render_nv12(&nv12, w, h) {
-                Ok(true) => shown = true,
-                Ok(false) => {
-                    if !gpu_warned {
-                        dlog("GPU NV12 khong dung duoc, quay ve duong CPU");
-                        gpu_warned = true;
+        // Lấy khung MỚI NHẤT: khung nào tới sau ghi đè khung chưa vẽ.
+        let waited = match first_frame.take() {
+            Some((nv12, w, h)) => FrameWait::Frame(nv12, w, h),
+            None => slot.wait_frame(Duration::from_millis(2)),
+        };
+        match waited {
+            FrameWait::Frame(nv12, w, h) => {
+                if client_w > 0 {
+                    // Máy chính đổi độ phân giải (hoặc đổi màn hình đang chia sẻ):
+                    // nhận kích thước mới thay vì bỏ mọi khung như trước (hình
+                    // đứng im mãi).
+                    if w != frame_w || h != frame_h {
+                        dlog(&format!("frame size {frame_w}x{frame_h} -> {w}x{h}"));
+                        frame_w = w;
+                        frame_h = h;
                     }
-                }
-                Err(e) => {
-                    if !gpu_warned {
-                        dlog(&format!("GPU NV12 loi ({e}), quay ve duong CPU"));
-                        gpu_warned = true;
+                    // Đường chính: GPU máy nhận đổi màu NV12 -> BGRA và scale thẳng
+                    // sang cỡ cửa sổ. Bỏ hẳn 8,3 MB cấp phát + 4,9 ms vòng lặp CPU
+                    // mỗi khung.
+                    let mut shown = false;
+                    match renderer.render_nv12(&nv12, w, h) {
+                        Ok(true) => shown = true,
+                        Ok(false) => {
+                            if !gpu_warned {
+                                dlog("GPU NV12 khong dung duoc, quay ve duong CPU");
+                                gpu_warned = true;
+                            }
+                        }
+                        Err(e) => {
+                            if !gpu_warned {
+                                dlog(&format!("GPU NV12 loi ({e}), quay ve duong CPU"));
+                                gpu_warned = true;
+                            }
+                        }
+                    }
+                    if !shown && let Ok(bgra) = nv12_to_bgra(&nv12, w, h) {
+                        // Chỉ cắt/giãn khi cần; không chép lại toàn khung (8 MB)
+                        // thêm lần nữa.
+                        let bgra = if w == client_w && h == client_h {
+                            bgra
+                        } else {
+                            fit_bgra(bgra, w, h, client_w, client_h)
+                        };
+                        match renderer.render_bgra(&bgra, client_w, client_h) {
+                            Ok(()) => shown = true,
+                            Err(e) => dlog(&format!(
+                                "render loi: {e} frame={w}x{h} client={client_w}x{client_h}"
+                            )),
+                        }
+                    }
+                    if shown {
+                        rendered.store(true, Ordering::Relaxed);
+                        static BEAT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        let n = BEAT.fetch_add(1, Ordering::Relaxed);
+                        if n.is_multiple_of(120) {
+                            dlog(&format!("alive rendered={n} client={client_w}x{client_h}"));
+                        }
                     }
                 }
             }
-            if !shown && let Ok(bgra) = nv12_to_bgra(&nv12, w, h) {
-                // Chỉ cắt/giãn khi cần; không chép lại toàn khung (8 MB) thêm lần nữa.
-                let bgra = if w == client_w && h == client_h {
-                    bgra
-                } else {
-                    fit_bgra(bgra, w, h, client_w, client_h)
-                };
-                match renderer.render_bgra(&bgra, client_w, client_h) {
-                    Ok(()) => shown = true,
-                    Err(e) => dlog(&format!(
-                        "render loi: {e} frame={w}x{h} client={client_w}x{client_h}"
-                    )),
-                }
+            FrameWait::Timeout => {}
+            FrameWait::Closed => {
+                // Máy chính đã dừng gửi (hoặc bấm Dừng kết nối): đóng cửa sổ hình.
+                closed.store(true, Ordering::Relaxed);
+                break;
             }
-            if shown {
-                rendered.store(true, Ordering::Relaxed);
-                static BEAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let n = BEAT.fetch_add(1, Ordering::Relaxed);
-                if n.is_multiple_of(120) {
-                    dlog(&format!("alive rendered={n} client={client_w}x{client_h}"));
-                }
-            }
-        } else if disconnected {
-            // Máy chính đã dừng gửi (hoặc bấm Dừng kết nối): đóng cửa sổ hình.
-            closed.store(true, Ordering::Relaxed);
-            break;
         }
-        thread::sleep(Duration::from_millis(1));
     }
     let _ = unsafe { timeEndPeriod(1) };
     closed.store(true, Ordering::Relaxed);
@@ -1048,6 +1333,7 @@ fn run_display_loop(
         *g = None;
     }
     let _ = cursor_thread.join();
+    let _ = input_thread.join();
     CURRENT_CURSOR.store(0, Ordering::Relaxed);
     cursor_cache.clear();
     let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -1194,24 +1480,126 @@ mod tests {
         assert!(centre <= 8, "phần đục của con trỏ không được vẽ");
     }
 
+    /// Mô phỏng luồng nhập: cú bấm nhanh không mất, bấm ngoài cửa sổ không gửi,
+    /// đã gửi nhấn thì luôn gửi nhả dù con trỏ rời cửa sổ (không kẹt nút).
+    #[test]
+    fn button_tracker_never_loses_click_or_release() {
+        let mut t = ButtonTracker::default();
+        let mut out: Vec<(u8, usize)> = Vec::new();
+        // Bấm ngoài cửa sổ hình: không gửi gì.
+        t.sample_into(0, true, true, false, &mut out);
+        t.sample_into(0, false, false, false, &mut out);
+        assert!(out.is_empty());
+        // Cú bấm cực nhanh giữa hai lần lấy mẫu: bit thấp bật, bit cao đã tắt.
+        t.sample_into(0, false, true, true, &mut out);
+        assert_eq!(out, vec![(1, 0), (2, 0)]);
+        out.clear();
+        // Giữ nút, kéo ra ngoài cửa sổ rồi nhả: vẫn phải gửi nhả.
+        t.sample_into(1, true, true, true, &mut out);
+        assert_eq!(out, vec![(1, 1)]);
+        out.clear();
+        t.sample_into(1, true, false, false, &mut out);
+        assert!(out.is_empty());
+        t.sample_into(1, false, false, false, &mut out);
+        assert_eq!(out, vec![(2, 1)]);
+        assert!(!t.any_sent());
+    }
+
+    /// Nhường chuột cho người dùng máy nhận: nhích 1 điểm ảnh là nhận quyền,
+    /// máy chính không được kéo lùi trong lúc nhường, bám kịp thì trả quyền,
+    /// còn đang giữ nút (kéo thả) thì giữ quyền tới khi nhả.
+    #[test]
+    fn cursor_mode_yields_to_local_user_and_holds_drag() {
+        let mut m = CursorMode::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            m.remote_target((100, 100), (50, 50), t0, true, true),
+            Some((100, 100))
+        );
+        assert_eq!(
+            m.remote_target((100, 100), (100, 100), t0, true, true),
+            None
+        );
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(
+            m.local_sample((101, 100), t1, true, false),
+            Some((101, 100))
+        );
+        assert_eq!(
+            m.remote_target(
+                (100, 100),
+                (101, 100),
+                t1 + Duration::from_millis(1),
+                true,
+                true
+            ),
+            None
+        );
+        assert!(m.local_active(t1 + Duration::from_millis(1)));
+        assert_eq!(
+            m.remote_target(
+                (101, 100),
+                (101, 100),
+                t1 + Duration::from_millis(20),
+                true,
+                true
+            ),
+            None
+        );
+        assert!(!m.local_active(t1 + Duration::from_millis(21)));
+        let t2 = t1 + Duration::from_millis(50);
+        assert_eq!(m.local_sample((110, 100), t2, true, true), Some((110, 100)));
+        assert_eq!(
+            m.remote_target(
+                (110, 100),
+                (110, 100),
+                t2 + Duration::from_millis(5),
+                true,
+                true
+            ),
+            None
+        );
+        assert!(m.local_active(t2 + Duration::from_millis(6)));
+        // Nhả nút rồi máy chính bám tới đúng chỗ: trả quyền.
+        assert_eq!(
+            m.local_sample((110, 100), t2 + Duration::from_millis(40), true, false),
+            None
+        );
+        assert_eq!(
+            m.remote_target(
+                (110, 100),
+                (110, 100),
+                t2 + Duration::from_millis(50),
+                true,
+                true
+            ),
+            None
+        );
+        assert!(!m.local_active(t2 + Duration::from_millis(51)));
+    }
+
     /// Không cần màn hình ảo/DDA nên kiểm tra được đường dựng cửa sổ + renderer +
     /// vòng lặp vẽ mà không phụ thuộc quyền chụp màn hình.
     #[test]
     #[ignore = "mở cửa sổ toàn màn hình, chạy tay"]
     fn display_renders_synthetic_frames() {
-        use std::sync::mpsc::SyncSender;
         let state: CursorState = Arc::new(std::sync::Mutex::new(Some((0.5, 0.5, true, 0))));
         let shapes: CursorShapes = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let handle = spawn_display(state, shapes);
         let closed = Arc::clone(&handle.closed);
         let rendered = Arc::clone(&handle.rendered);
-        let tx: SyncSender<(Vec<u8>, u32, u32)> = handle.tx;
+        let tx = handle.tx;
         let (w, h) = (64u32, 64u32);
         let mut nv12 = vec![16u8; (w * h) as usize];
         nv12.extend(std::iter::repeat_n(128u8, (w * h / 2) as usize));
-        for _ in 0..60 {
-            if tx.try_send((nv12.clone(), w, h)).is_err() {
-                break;
+        for i in 0..60 {
+            tx.send(nv12.clone(), w, h);
+            if i == 10 {
+                // Chờ cửa sổ vẽ được khung đầu rồi mới ngừng gửi.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && !rendered.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
             thread::sleep(Duration::from_millis(16));
         }

@@ -1134,3 +1134,76 @@ lung tung khi rê nhanh, kéo cửa sổ, gõ phím; hình không đứng và lo
 `TKRQ`; bấm Esc ở ứng dụng khác trên máy nhận không làm cửa sổ hình tắt; app không còn tự
 tắt/mở lại (nếu có, gửi `%TEMP%\TwinScreen-app.log`, `TwinScreen-display.log`,
 `TwinScreen-capture.log`); không tự thoát 10–30 phút.
+
+## D050 - Giải mã GPU (DXVA), luồng nhập riêng, nút chuột chắc chắn, khung mới nhất (v0.2.45)
+
+**Yêu cầu:** sau v0.2.44 người dùng báo máy phụ "hơi giật lag chưa được mượt", "chuột không
+bấm và chậm, thường bị chậm so với thao tác bấm di chuyển", "kéo qua lại hơi chậm", "mở lên hơi
+giật"; yêu cầu sửa triệt để và phải test kỹ độ trễ/độ mượt/cú bấm trước khi trả kết quả.
+
+**Nguyên nhân tìm thấy trong mã và đo thật trên máy phát triển (i5-1135G7, Iris Xe, Win11):**
+1. **Giải mã phần mềm quá chậm:** `H264Decoder::new(low_latency = true)` (mặc định giao diện)
+   chọn OpenH264 phần mềm; đo thật 1080p ~**30,56 ms/khung**, sát ngân sách 33,3 ms của 60 fps
+   nên chỉ cần một nhịp mạng/CPU chậm là rớt khung, máy phụ giật và trễ. Đo bộ giải mã GPU qua
+   Media Foundation + D3D11 (DXVA) trên cùng dòng bit của bộ nén QuickSync: **90/90 gói ra
+   hình**, xuất ngay gói đầu (0 khung đệm), trung bình **5,98 ms/khung** (p95 8,09 ms, max
+   8,44 ms; đo lại lần cuối trên debug build kèm tải NV12 về CPU). Nguyên nhân chính của
+   giật/trễ đã rõ.
+2. **Gửi chuột/phím nằm chung vòng vẽ:** toàn bộ phát hiện nút chuột, gửi `TSIN`, phím/lăn
+   `INPUT_QUEUE` nằm trong `run_display_loop`, xếp hàng sau `UpdateSubresource` + `Present(1)`
+   (chờ một nhịp quét ~16,7 ms) nên cú bấm/kéo bị trễ và đôi khi lỡ trọn cú bấm nhanh.
+3. **Mất cú bấm nhanh/nút kẹt:** chỉ nhìn bit cao `GetAsyncKeyState` (`< 0`), bỏ qua bit thấp
+   ("đã nhấn từ lần lấy mẫu trước") nên cú nhấn+nhả giữa hai lần mẫu bị mất; khi con trỏ rời
+   cửa sổ thì `prev_buttons` bị reset về `false`, có thể mất gói nhả làm kẹt nút ở máy chính.
+4. **Nhường chuột máy nhận còn giành nhau:** phát hiện người dùng máy nhận rê bằng ngưỡng lệch
+   > 3 px so với `last_applied` riêng trong luồng con trỏ, còn luồng nhập dùng `LOCAL_UNTIL`
+   riêng; hai luồng không khoá chung nên `SetCursorPos` của máy chính có thể chạy chen giữa lúc
+   người dùng vừa nhích chuột (trễ/cảm giác khựng khi kéo qua lại), và một lần nhích < 3 px
+   không được nhận là người dùng.
+5. **Hàng đợi khung bỏ khung mới:** kênh `sync_channel(2)` với `try_send` bỏ khung đang tới khi
+   đầy (bỏ khung MỚI thay vì khung cũ chưa vẽ), cộng thêm chờ `Present(1)` làm hình trễ thêm.
+
+**Quyết định:**
+1. Thêm `MfDxvaDecoder` trong `crates/platform/src/decode.rs`: MFT H.264 của Windows gắn
+   `IMFDXGIDeviceManager` (`MFCreateDXGIDeviceManager` + `ResetDevice`, thiết bị D3D11 có
+   `BGRA_SUPPORT | VIDEO_SUPPORT`), đặt `MFT_MESSAGE_SET_D3D_MANAGER` trước kiểu vào/ra, bật
+   `CODECAPI_AVLowLatencyMode` bằng `VARIANT::from(1u32)` (`VT_UI4`) và `MF_LOW_LATENCY = 1`,
+   ra `NV12` kèm `MF_MT_MINIMUM_DISPLAY_APERTURE` (1920x1088 → 1920x1080), tải tex NV12 qua
+   staging texture về đúng bố cục NV12 cắt theo aperture. `H264Decoder::new` ưu tiên DXVA →
+   OpenH264 → MFT phần mềm; lỗi DXVA liên tục (≥ 20 gói) trong luồng giải mã thì tự chuyển
+   sang bộ giải mã phần mềm và xin IDR (`new_software`, `is_hardware`). Ghi tên bộ giải mã đã
+   chọn vào `TwinScreen-decode.log`.
+2. `FrameSlot`/`FramePublisher` thay `sync_channel(2)`: khung mới **luôn ghi đè** khung cũ
+   chưa vẽ (không bao giờ bỏ khung mới), cửa sổ luôn vẽ khung mới nhất; `Drop` của bản sao cuối
+   báo phiên kết thúc để cửa sổ tự đóng. `FramePublisher::send` trả `bool`.
+3. Tách `spawn_input_thread` (chu kỳ ~1 ms, `timeBeginPeriod(1)`) khỏi `run_display_loop`:
+   tự mở socket tới `INPUT_TARGET` (địa chỉ `ip:9998` do luồng chuyển địa chỉ cập nhật), gửi
+   `TSIN` vị trí/nút và phím/lăn ngay, không chờ vẽ/Present.
+4. `ButtonTracker` đọc cả bit cao `0x8000` và bit thấp `0x0001`: cú bấm cực nhanh giữa hai lần
+   mẫu phát nhấn rồi nhả ngay; chỉ bắt đầu nhấn khi con trỏ trên cửa sổ hình (`WindowFromPoint`
+   + trong vùng); đã gửi nhấn thì luôn gửi nhả kể cả khi con trỏ rời cửa sổ; khi cửa sổ đóng
+   giữa lúc đang giữ nút thì gửi gói nhả trước khi thoát (không kẹt nút ở máy chính).
+5. Một `CursorMode` duy nhất khoá chung cho hai luồng: luồng con trỏ đọc `GetCursorPos` + gọi
+   `SetCursorPos` **trong cùng khoá** với `local_sample` của luồng nhập (luồng nhập đọc lại
+   `GetCursorPos` sau khi lấy khoá) nên không có chuyện nhận nhầm sau mỗi lần máy chính di
+   chuyển; người dùng máy nhận nhích 1 px so với vị trí đã đặt là nhận quyền (gửi `TSIN` ngay),
+   trong lúc nhường quyền luồng con trỏ không gọi `SetCursorPos`; trả quyền khi gói `TSC1` khớp
+   vị trí đã gửi (≤ 1 px, bỏ qua gói trùng đích cũ để không giật lùi) hoặc hết lease 150 ms;
+   đang giữ nút thì giữ quyền tới khi nhả; `buttons_down`/`stale` chống snap-back.
+6. `run_display_loop` bỏ hẳn socket nhập/phím/nút; Esc chỉ đóng khi cửa sổ foreground hoặc con
+   trỏ trên cửa sổ; `input_thread` được join khi thoát; `local_control_active` dùng chung
+   `CURSOR_MODE`.
+
+**Kiểm chứng trong gate:** thêm test `button_tracker_never_loses_click_or_release` (bấm ngoài
+cửa sổ bỏ qua, cú bấm nhanh ra đúng nhấn+nhả, đã nhấn thì nhả kể cả khi rời cửa sổ) và
+`cursor_mode_yields_to_local_user_and_holds_drag` (nhích 1 px nhận quyền, máy chính không kéo
+lùi trong lúc nhường, khớp thì trả quyền, giữ nút thì giữ quyền tới khi nhả). Chạy tay
+`display_renders_synthetic_frames` (cửa sổ thật vẽ khung và tự đóng khi ngắt kênh) và
+`bench_mf_dxva_decode_1080p` (90/90 khung, 0 khung đệm, kích thước 1920x1080, ~6,7 ms/khung)
+cùng `diag_selected_decoder_backend` (chọn DXVA). `cargo fmt`, clippy `-D warnings`, toàn bộ
+test, release và kiểm `.exe` một file: xanh.
+
+**[CẦN NGƯỜI TEST] trên hai laptop WiFi/LAN thật:** cảm giác mượt khi rê/kéo cửa sổ/cuộn trang;
+cú bấm trái/phải/giữa ăn ngay kể cả bấm cực nhanh; kéo thả không kẹt nút; mở lên không giật;
+không tự thoát 10–30 phút; log `TwinScreen-decode.log` ghi `bo giai ma: DXVA...`. Độ trễ bằng 0
+là không thể về vật lý; đây là giảm các nguyên nhân đo được trong mã.
