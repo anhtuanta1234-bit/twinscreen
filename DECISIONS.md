@@ -1350,3 +1350,46 @@ Chưa tự đo được bằng WebView2 thật trên hai máy; chưa có log má
    release v0.2.48), rồi thử lại. Xem dòng trạng thái trên **giao diện máy phụ** báo nấc nào;
    gửi `%TEMP%\\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-encoder.log`
    từ **máy phụ** nếu vẫn chưa lên hình.
+
+## D054 - Máy phụ nhận gói nhưng DXVA trả 0 khung, 0 lỗi: bỏ âm thầm khung sai cỡ + tự lùi phần mềm (v0.2.49)
+
+**Yêu cầu:** người dùng gửi ảnh giao diện máy phụ (Dell, 192.168.1.170) báo: "ĐANG NGHE cổng
+9999... đã nhận 1031 gói, ghép được 26 khung nhưng chưa giải mã được khung nào (bộ giải mã:
+DXVA (Media Foundation + D3D11); lỗi giải mã: 0)".
+
+**Nguyên nhân tìm thấy trong mã (`crates/platform/src/decode.rs`, `MfDxvaDecoder`):**
+- Sau khi `ProcessOutput` trả mẫu, `download_nv12` cắt ảnh theo `self.width/self.height`
+  (đọc từ `MF_MT_MINIMUM_DISPLAY_APERTURE`) và theo kích thước texture thật, nhưng `decode()`
+  lại **âm thầm trả `Ok(None)`** nếu `nv12.len() != self.width * self.height * 3 / 2` —
+  không tăng `decode_error_count`, không log, không đổi bộ giải mã. Nếu texture/ảnh hiển thị
+  của driver (Dell i5-1235U, Iris Xe) lệch cỡ so với thuộc tính aperture (ví dụ 1920x1088 so
+  với 1920x1080) thì mọi khung đều bị bỏ: `ghép=26, giải mã=0, lỗi=0`. Trên máy phát triển
+  (i5-1135G7) bench 1080p vẫn ra 90/90 khung (6,5 ms/khung, 1920x1080), nên lỗi phụ thuộc
+  driver/kích thước texture thực tế của máy phụ.
+- Ngoài ra vòng giải mã chỉ tự chuyển sang bộ giải mã phần mềm khi có **20 lỗi liên tiếp**;
+  trường hợp bộ giải mã GPU trả `Ok(None)` mãi (không lỗi) thì kẹt vĩnh viễn, dù đã xin IDR
+  và gửi `TKRQ` (đúng như log máy chính: TKRQ từ 192.168.1.170:9999 nhưng không có `TSAK`).
+
+**Quyết định:**
+1. `MfDxvaDecoder::download_nv12` trả kèm kích thước THẬT đã cắt `(nv12, vw, vh)`;
+   `decode()` dùng đúng `(fw, fh)` đó cho `FrameMeta` thay vì so với kích thước ảo và bỏ khung.
+   Nếu vẫn sai cỡ (không nên xảy ra) thì trả lỗi `TS-DEC-146` để lộ ra thay vì im lặng.
+2. Vòng giải mã phía máy nhận (`main.rs`): đếm `silent_no_output` — số gói liên tiếp bộ giải mã
+   GPU nhận vào mà không trả khung nào; đủ 30 gói thì ghi log
+   `bo giai ma GPU khong xuat khung nao sau 30 goi, chuyen sang phan mem`, đổi sang bộ giải mã
+   phần mềm dự phòng và bật `need_keyframe` để xin IDR (giống đường 20 lỗi).
+3. Log khung giải mã đầu tiên kèm kích thước (`da giai ma khung dau tien WxH`).
+4. Giữ nguyên giao thức và điều kiện `TSAK`. Phiên bản 0.2.49.
+
+**Kiểm chứng:** bench DXVA 1080p trên máy phát triển sau sửa: `packets=90 out=90
+first_out_packet=Some(0) avg=6.50ms p95=9.04ms max=10.79ms dims=(1920,1080) nv12=3110400`.
+Gate `build.ps1 -Release`: fmt, clippy `-D warnings`, toàn bộ test, release, `check-exe` xanh.
+Chưa tái hiện được driver/kích thước texture của Dell; chưa có log máy phụ.
+
+**[CẦN NGƯỜI TEST]** cập nhật **cả hai máy lên v0.2.49**:
+1. Máy phụ chọn Máy nhận → Kết nối; máy chính nhập IP máy phụ + PIN → Kết nối.
+2. Máy chính phải nhận `TSAK` và hiện "Kết nối thành công"; trên máy phụ hình phải hiện, không
+   còn kẹt "chưa giải mã được khung nào (lỗi giải mã: 0)".
+3. Nếu vẫn chưa có hình: gửi `%TEMP%\\TwinScreen-decode.log` của **máy phụ** (tìm dòng
+   `da giai ma khung dau tien`, `bo giai ma GPU khong xuat khung nao`, `loi giai ma`,
+   `TS-DEC-146`) và `TwinScreen-display.log` của máy phụ.

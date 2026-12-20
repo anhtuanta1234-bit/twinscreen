@@ -683,8 +683,10 @@ impl MfDxvaDecoder {
     }
 
     /// Tải texture NV12 trên GPU về đúng bố cục NV12 liền mạch (Y rồi UV) của
-    /// phần hiển thị, bỏ phần đệm căn 16 (vd 1920x1088 -> 1920x1080).
-    fn download_nv12(&mut self, tex: &ID3D11Texture2D) -> BackendResult<Vec<u8>> {
+    /// phần hiển thị, bỏ phần đệm căn 16 (vd 1920x1088 -> 1920x1080). Trả kèm
+    /// kích thước THẬT đã cắt để bộ gọi không được âm thầm bỏ khung khi texture
+    /// của driver có cỡ khác kích thước ảnh hiển thị (lỗi "decoded=0, lỗi=0").
+    fn download_nv12(&mut self, tex: &ID3D11Texture2D) -> BackendResult<(Vec<u8>, u32, u32)> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
         if desc.Width == 0 || desc.Height == 0 {
@@ -763,7 +765,7 @@ impl MfDxvaDecoder {
             }
         }
         unsafe { self.context.Unmap(staging, 0) };
-        Ok(out)
+        Ok((out, vw, vh))
     }
 
     fn handle_stream_change(&mut self) -> BackendResult<()> {
@@ -773,8 +775,8 @@ impl MfDxvaDecoder {
         Ok(())
     }
 
-    fn drain_outputs(&mut self) -> BackendResult<Option<Vec<u8>>> {
-        let mut latest: Option<Vec<u8>> = None;
+    fn drain_outputs(&mut self) -> BackendResult<Option<(Vec<u8>, u32, u32)>> {
+        let mut latest: Option<(Vec<u8>, u32, u32)> = None;
         loop {
             let mut out = MFT_OUTPUT_DATA_BUFFER::default();
             if !self.provides_samples {
@@ -814,7 +816,7 @@ impl MfDxvaDecoder {
                                 }
                             }
                             Err(_) => {
-                                latest = Some(sample_to_vec(s)?);
+                                latest = Some((sample_to_vec(s)?, self.width, self.height));
                             }
                         }
                     }
@@ -862,13 +864,16 @@ impl DecodeBackend for MfDxvaDecoder {
         }
         self.frame_index = self.frame_index.saturating_add(1);
         let nv12 = self.drain_outputs()?;
-        let Some(nv12) = nv12 else {
+        let Some((nv12, fw, fh)) = nv12 else {
             return Ok(None);
         };
-        if nv12.len() != (self.width as usize) * (self.height as usize) * 3 / 2 {
-            // Mẫu hệ thống (không phải texture) có thể mang cỡ đã căn: bỏ qua
-            // thay vì đưa bộ đệm sai cỡ cho bộ vẽ.
-            return Ok(None);
+        if fw == 0 || fh == 0 || nv12.len() != (fw as usize) * (fh as usize) * 3 / 2 {
+            // Không nên xảy ra vì `download_nv12` trả đúng cỡ đã cắt; giữ kiểm
+            // tra để không đưa bộ đệm sai cỡ cho bộ vẽ.
+            return Err(BackendError::Message(format!(
+                "TS-DEC-146 NV12 sai co: {} byte cho {fw}x{fh}",
+                nv12.len()
+            )));
         }
         Ok(Some(VideoFrame {
             meta: FrameMeta {
@@ -877,8 +882,8 @@ impl DecodeBackend for MfDxvaDecoder {
                 cursor_visible: false,
                 output_origin_x: 0,
                 output_origin_y: 0,
-                width: self.width,
-                height: self.height,
+                width: fw,
+                height: fh,
                 timestamp_100ns: packet.meta.timestamp_100ns,
                 keyframe: packet.meta.keyframe,
             },

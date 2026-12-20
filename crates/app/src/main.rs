@@ -1065,6 +1065,11 @@ pub(crate) fn run_net_recv_on_socket(
                 // chỉ tạo hình rác, nên bỏ cho tới khung khoá.
                 let mut skipping = false;
                 let mut consecutive_errors: u32 = 0;
+                // Số gói liên tiếp bộ giải mã GPU nhận vào mà KHÔNG trả khung nào
+                // (Ok(None), không báo lỗi). Trước đây chỉ đổi sang phần mềm khi
+                // có lỗi; driver trả rỗng mãi thì máy phụ đứng ở "chưa giải mã
+                // được khung nào (lỗi giải mã: 0)" vô hạn.
+                let mut silent_no_output: u32 = 0;
                 loop {
                     let au = {
                         let (lock, cv) = &*queue;
@@ -1123,13 +1128,25 @@ pub(crate) fn run_net_recv_on_socket(
                         match dec.decode(&dp) {
                             Ok(Some(frame)) => {
                                 consecutive_errors = 0;
+                                silent_no_output = 0;
+                                let (dw, dh) = (frame.meta.width, frame.meta.height);
                                 if decoded_counter.fetch_add(1, Ordering::Relaxed) == 0 {
-                                    log_decode("da giai ma khung dau tien");
+                                    log_decode(&format!("da giai ma khung dau tien ({dw}x{dh})"));
                                 }
                                 push_decoded_frame(&tx, frame, &displayed_counter);
                             }
                             Ok(None) => {
                                 consecutive_errors = 0;
+                                if is_hw {
+                                    silent_no_output += 1;
+                                    if silent_no_output >= 30 {
+                                        log_decode(
+                                            "bo giai ma GPU khong xuat khung nao sau 30 goi, chuyen sang phan mem",
+                                        );
+                                        switch_to_software = true;
+                                        silent_no_output = 0;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 // Ghi vài lỗi đầu để chẩn đoán trên máy thật (exe không có console).
@@ -1144,6 +1161,7 @@ pub(crate) fn run_net_recv_on_socket(
                                     // đứng im.
                                     switch_to_software = true;
                                     consecutive_errors = 0;
+                                    silent_no_output = 0;
                                 }
                             }
                         }
