@@ -199,6 +199,53 @@ impl MfH264Encoder {
     }
 }
 
+/// Nhận diện NAL IDR (kiểu 5) trong dữ liệu H.264 để đặt cờ keyframe đáng tin cậy.
+///
+/// Trước đây `HwH264Encoder` chỉ dựa vào thuộc tính `MFSampleExtension_CleanPoint`
+/// của mẫu đầu ra; một số driver (QuickSync trên Iris Xe) không gắn thuộc tính này
+/// (hoặc bằng 0), nên cờ keyframe bị ghi đè thành false dù khung thực sự là IDR. Máy
+/// nhận khi đang chờ IDR sẽ bỏ qua mọi khung đó và gửi `TKRQ` mãi mãi. Quét chính
+/// bitstream (Annex B, dự phòng AVCC) cho kết quả không phụ thuộc driver.
+pub fn h264_contains_idr(bytes: &[u8]) -> bool {
+    // Annex B: start code 00 00 01 hoặc 00 00 00 01 rồi tới header NAL.
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        let nal_pos = if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+            Some(i + 3)
+        } else if i + 4 < bytes.len()
+            && bytes[i] == 0
+            && bytes[i + 1] == 0
+            && bytes[i + 2] == 0
+            && bytes[i + 3] == 1
+        {
+            Some(i + 4)
+        } else {
+            None
+        };
+        if let Some(p) = nal_pos {
+            if p < bytes.len() && (bytes[p] & 0x1F) == 5 {
+                return true;
+            }
+            i = p + 1;
+        } else {
+            i += 1;
+        }
+    }
+    // Dự phòng AVCC: chuỗi [độ dài 4 byte big-endian][NAL]...
+    let mut j = 0usize;
+    while j + 4 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[j], bytes[j + 1], bytes[j + 2], bytes[j + 3]]) as usize;
+        if len == 0 || j + 4 + len > bytes.len() {
+            return false;
+        }
+        if (bytes[j + 4] & 0x1F) == 5 {
+            return true;
+        }
+        j += 4 + len;
+    }
+    false
+}
+
 impl EncodeBackend for MfH264Encoder {
     fn encode(&mut self, frame: &VideoFrame) -> BackendResult<Option<EncodedPacket>> {
         let FramePayload::Cpu(nv12) = &frame.payload else {
@@ -227,10 +274,11 @@ impl EncodeBackend for MfH264Encoder {
             }
             all
         };
-        Ok(Some(EncodedPacket {
-            meta: frame.meta,
-            bytes,
-        }))
+        let mut meta = frame.meta;
+        if h264_contains_idr(&bytes) {
+            meta.keyframe = true;
+        }
+        Ok(Some(EncodedPacket { meta, bytes }))
     }
 
     fn force_keyframe(&mut self) {
@@ -549,6 +597,11 @@ impl HwH264Encoder {
                         )
                     } {
                         meta.keyframe = clean != 0;
+                    }
+                    // Không tin riêng CleanPoint (có driver không gắn thuộc tính này):
+                    // thấy NAL IDR thật trong bitstream thì chắc chắn là keyframe.
+                    if h264_contains_idr(&bytes) {
+                        meta.keyframe = true;
                     }
                     self.pending.push_back(EncodedPacket { meta, bytes });
                 }
@@ -1478,5 +1531,31 @@ mod diag_encoders {
                 unsafe { CoTaskMemFree(Some(raw as *const core::ffi::c_void)) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod idr_tests {
+    use super::h264_contains_idr;
+
+    #[test]
+    fn detects_annex_b_idr_and_ignores_non_idr() {
+        // SPS (7), PPS (8), IDR (5) với start code 4 byte và 3 byte.
+        let stream = [
+            0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xCE, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        assert!(h264_contains_idr(&stream));
+        let p_frame = [0, 0, 0, 1, 0x41, 0x9A, 0x00, 0x01];
+        assert!(!h264_contains_idr(&p_frame));
+        assert!(!h264_contains_idr(&[]));
+    }
+
+    #[test]
+    fn detects_avcc_idr() {
+        // [len=3][SPS] + [len=2][IDR]
+        let stream = [0, 0, 0, 3, 0x67, 0x42, 0x00, 0, 0, 0, 2, 0x65, 0x88];
+        assert!(h264_contains_idr(&stream));
+        let p_only = [0, 0, 0, 2, 0x41, 0x9A];
+        assert!(!h264_contains_idr(&p_only));
     }
 }

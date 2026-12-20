@@ -1417,9 +1417,13 @@ pub(crate) fn run_net_recv_on_socket(
                 };
                 if let Some(f) = reasm.push_packet(&dec_pkt) {
                     reassembled += 1;
+                    // Tự nhận IDR từ bitstream, không chỉ tin cờ gói UDP: nếu máy gửi
+                    // phiên bản cũ không đánh dấu keyframe đúng, máy nhận vẫn giải mã
+                    // tiếp được thay vì kẹt xin IDR (TKRQ) mãi mà không vẽ hình.
+                    let keyframe = f.keyframe || twinscreen_platform::h264_contains_idr(&f.payload);
                     // Đang chờ IDR: bỏ ngay khung P để hàng đợi không tràn liên tục
                     // (trước đây vừa tràn vừa ghi log hàng trăm dòng, vừa xin IDR dồn dập).
-                    if need_keyframe.load(Ordering::Relaxed) && !f.keyframe {
+                    if need_keyframe.load(Ordering::Relaxed) && !keyframe {
                         continue;
                     }
                     let mut overflowed = false;
@@ -1433,7 +1437,7 @@ pub(crate) fn run_net_recv_on_socket(
                             q.clear();
                             overflowed = true;
                         }
-                        q.push_back((f.payload, f.keyframe, std::time::Instant::now()));
+                        q.push_back((f.payload, keyframe, std::time::Instant::now()));
                     }
                     if overflowed {
                         let was_waiting = need_keyframe.swap(true, Ordering::Relaxed);

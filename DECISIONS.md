@@ -1631,3 +1631,51 @@ fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo te
    `TwinScreen-app.log` từ máy phụ (quan trọng nhất là các dòng `bat dau nghe UDP`, `bo giai ma`,
    `chan doan:`, `ket thuc nghe`) và kiểm tra trên máy phụ đã bấm Kết nối vai trò Máy phụ chưa,
    cổng hai máy cùng 9999, tường hồ sơ cho phép UDP 9999+10000.
+
+## D059 — Nhận diện IDR từ bitstream thay vì tin `CleanPoint` của MFT: sửa kẹt TKRQ vô hạn, máy phụ không vẽ được hình (v0.2.54)
+
+**Hiện tượng người dùng báo (ảnh chụp UI máy chính v0.2.53):** "ĐANG GỬI tới
+192.168.1.170:9999... máy phụ 192.168.1.170:9999 đã nhận gói và xin IDR nhưng chưa xác nhận
+vẽ được hình" — vẫn không kết nối được.
+
+**Bằng chứng từ log thật:**
+- `TwinScreen-encoder.log` (v0.2.53) ghi đúng `chup man hinh ao tai (1920,0) 1920x1080` (lỗi
+  chụp nhầm màn hình chính ở D058 đã hết), nhưng sau `=== bat dau phien gui` chỉ có các dòng
+  `may nhan 192.168.1.170:9999 xin IDR (TKRQ)` lặp lại mỗi ~250 ms và
+  `... da gui TKRQ nhung chua co TSAK sau 8s`, không có `da xac nhan (TSAK)`.
+- `TKRQ` được máy nhận gửi khi cờ `need_keyframe` bật (hàng đợi giải mã tràn) và lặp lại mỗi
+  250 ms cho tới khi nhận được khung có cờ `keyframe`. Cờ này lấy từ `UDP_FLAG_KEYFRAME` mà
+  máy chính đặt theo `pkt.meta.keyframe`.
+- Trong `HwH264Encoder::take_output_from_transform`, `meta.keyframe` bị **ghi đè** bằng
+  `MFSampleExtension_CleanPoint` của mẫu đầu ra (`meta.keyframe = clean != 0`) mà không kiểm
+  tra NAL trong bitstream. Driver QuickSync/NVENC có thể không gắn `CleanPoint` (hoặc bằng 0),
+  nên khung IDR thật bị gắn cờ `keyframe = false` và máy nhận đang chờ IDR bỏ qua mọi khung,
+  kẹt TKRQ vô hạn, không giải mã → không vẽ khung đầu → không gửi `TSAK`.
+- `MfH264Encoder` phần mềm cũng chỉ dựa vào `frame.meta.keyframe`, không tự nhận IDR từ
+  bitstream.
+
+**Quyết định:**
+1. Thêm hàm thuần `h264_contains_idr(bytes)` trong `crates/platform/src/encode.rs` (re-export
+   từ `twinscreen_platform`): quét NAL type 5 trong bitstream Annex B (`00 00 01` /
+   `00 00 00 01`), dự phòng AVCC (độ dài 4 byte). Có 2 unit test: `detects_annex_b_idr_and_ignores_non_idr`,
+   `detects_avcc_idr`.
+2. `HwH264Encoder::take_output_from_transform`: giữ `CleanPoint` nhưng nếu `h264_contains_idr`
+   thấy IDR thì đặt `meta.keyframe = true`. `MfH264Encoder::encode`: nếu bitstream có IDR thì
+   đặt `keyframe = true` cho gói trả ra.
+3. Máy nhận tự phòng vệ: trong vòng nhận chính, `keyframe = f.keyframe || h264_contains_idr(&f.payload)`
+   — kể cả máy chính chạy bản cũ đánh dấu thiếu thì máy phụ vẫn thoát khỏi chờ IDR và giải mã
+   tiếp.
+4. Không đổi giao thức UDP/PIN/định dạng gói; không tăng độ trễ (chỉ quét vài chục byte NAL
+   đầu khung khi có gói, rất nhẹ).
+
+**Kiểm chứng trong gate:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+warnings`, `cargo test --workspace`, `cargo build --release`, `check-exe` đều xanh (`TẤT CẢ
+XANH`). Chưa tự kiểm chứng được hai máy.
+
+**[CẦN NGƯỜI TEST]** trên máy chính + máy phụ (cả hai dùng v0.2.54):
+1. Cập nhật cả hai máy lên v0.2.54, máy phụ bấm Kết nối (Máy phụ) trước, máy chính nhập đúng
+   IP + PIN đang hiện ở máy phụ, cùng cổng 9999.
+2. Cửa sổ hình ở máy phụ phải hiện màn hình mở rộng (không phải màn hình chính), máy chính báo
+   Kết nối thành công (nhận TSAK) trong vài giây.
+3. Nếu vẫn lỗi, gửi `%TEMP%\TwinScreen-encoder.log` (máy chính) và
+   `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` (máy phụ).
