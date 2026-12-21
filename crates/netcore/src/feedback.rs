@@ -159,7 +159,11 @@ impl AdaptiveConfig {
     /// Cấu hình theo chất lượng người dùng chọn (bitrate/fps gốc).
     pub fn for_quality(base_bps: u32, base_fps: u32) -> Self {
         let base_fps = base_fps.max(1);
-        let min_fps = 45.min(base_fps).max(1);
+        // Sàn 30 fps thay vì 45: máy nhận yếu (giải mã/vẽ 1080p chỉ ~35 fps)
+        // không thể theo 45 fps, nên trước đây sàn 45 khiến nó tràn hàng đợi
+        // liên tục và xin IDR mỗi giây. 30 fps ổn định không mất khung mượt
+        // hơn 45 fps kèm bỏ khung/IDR.
+        let min_fps = 30.min(base_fps).max(1);
         Self {
             base_bps: base_bps.max(1),
             // Không hạ dưới 25% mức người dùng chọn (và ít nhất 1 Mbps nếu mức gốc cho phép).
@@ -168,7 +172,9 @@ impl AdaptiveConfig {
             min_fps,
             high_loss_permille: 20,
             low_loss_permille: 5,
-            stable_ms_before_increase: 1500,
+            // 2 giây êm mới nâng lại: nâng sớm (1,5 s) từng làm bitrate/fps
+            // nhảy lên rồi mất gói lại, lặp đi lặp lại và sinh IDR liên tục.
+            stable_ms_before_increase: 2000,
             queue_len_max_for_stable: 1,
         }
     }
@@ -209,14 +215,35 @@ impl AdaptiveController {
         self.fps
     }
 
-    /// Cập nhật theo phản hồi máy nhận. `interval_ms` là thời gian từ lần
+    /// Cập nhật theo phản hồi máy nhận. interval_ms là thời gian từ lần
     /// phản hồi trước (thường ~500 ms).
     pub fn on_feedback(&mut self, fb: &RecvFeedback, interval_ms: u32) -> RateDecision {
+        self.on_feedback_rate(fb, interval_ms, None)
+    }
+
+    /// Như on_feedback, kèm số khung máy gửi THẬT SỰ đã gửi trong khoảng
+    /// (sent_fps). Dùng để phát hiện mất cả khung: loss_permille chỉ đo mảnh
+    /// của những khung có ít nhất một mảnh tới, còn khung mất sạch (bão UDP trên
+    /// WiFi) không xuất hiện ở đó — nhìn rames_ok so với số đã gửi mới thấy.
+    pub fn on_feedback_rate(
+        &mut self,
+        fb: &RecvFeedback,
+        interval_ms: u32,
+        sent_fps: Option<f32>,
+    ) -> RateDecision {
         let prev_bps = self.bps;
         let prev_fps = self.fps;
-        let high = fb.loss_permille >= self.cfg.high_loss_permille || fb.queue_drops > 0;
+        let interval_ms = interval_ms.max(1);
+        let recv_fps = fb.frames_ok as f32 * 1000.0 / interval_ms as f32;
+        // Mất ≥20% số khung nguyên (và đủ mẫu để không nhiễu lúc mới nối):
+        // hạ như mất mảnh, dù bộ đo mảnh báo 0‰.
+        let whole_frame_loss = sent_fps
+            .is_some_and(|sent| sent > 10.0 && recv_fps > 2.0 && sent > recv_fps * 1.2 + 2.0);
+        let high = fb.loss_permille >= self.cfg.high_loss_permille
+            || fb.queue_drops > 0
+            || whole_frame_loss;
         if high {
-            self.bps = ((u64::from(self.bps) * 85 / 100) as u32).max(self.cfg.min_bps);
+            self.bps = ((u64::from(self.bps) * 80 / 100) as u32).max(self.cfg.min_bps);
             let reduced = ((u64::from(self.fps) * 90 / 100) as u32).max(self.cfg.min_fps);
             self.fps = reduced.min(self.cfg.base_fps);
             self.stable_ms = 0;
@@ -224,14 +251,14 @@ impl AdaptiveController {
             && fb.queue_drops == 0
             && fb.queue_len <= self.cfg.queue_len_max_for_stable
         {
-            self.stable_ms = self.stable_ms.saturating_add(interval_ms.max(1));
+            self.stable_ms = self.stable_ms.saturating_add(interval_ms);
             if self.stable_ms >= self.cfg.stable_ms_before_increase {
                 self.stable_ms = 0;
                 let raised =
-                    ((u64::from(self.bps) * 110 / 100) as u32).max(self.bps.saturating_add(50_000));
+                    ((u64::from(self.bps) * 108 / 100) as u32).max(self.bps.saturating_add(50_000));
                 self.bps = raised.min(self.cfg.base_bps);
                 if self.fps < self.cfg.base_fps {
-                    self.fps = (self.fps + 5).min(self.cfg.base_fps);
+                    self.fps = (self.fps + 3).min(self.cfg.base_fps);
                 }
             }
         } else {
@@ -332,7 +359,7 @@ mod tests {
         };
         let d = c.on_feedback(&lossy, 500);
         assert!(d.bitrate_changed && d.fps_changed);
-        assert_eq!(d.bitrate_bps, 20_400_000);
+        assert_eq!(d.bitrate_bps, 19_200_000);
         assert_eq!(d.fps, 54);
         let queued = RecvFeedback {
             loss_permille: 0,
@@ -340,15 +367,16 @@ mod tests {
             ..Default::default()
         };
         let d = c.on_feedback(&queued, 500);
-        assert_eq!(d.bitrate_bps, 17_340_000);
+        assert_eq!(d.bitrate_bps, 15_360_000);
         assert_eq!(d.fps, 48);
-        // 3 phản hồi êm * 500 ms = 1500 ms -> nâng lại.
+        // 4 phản hồi êm * 500 ms = 2000 ms -> nâng lại.
+        assert!(!c.on_feedback(&low, 500).bitrate_changed);
         assert!(!c.on_feedback(&low, 500).bitrate_changed);
         assert!(!c.on_feedback(&low, 500).bitrate_changed);
         let d = c.on_feedback(&low, 500);
         assert!(d.bitrate_changed);
-        assert!(d.bitrate_bps > 17_340_000);
-        assert_eq!(d.fps, 53);
+        assert!(d.bitrate_bps > 15_360_000);
+        assert_eq!(d.fps, 51);
         // Nâng tiếp không bao giờ vượt mức người dùng chọn.
         for _ in 0..200 {
             let d = c.on_feedback(&low, 500);
@@ -357,6 +385,30 @@ mod tests {
         }
         assert_eq!(c.bitrate_bps(), 24_000_000);
         assert_eq!(c.fps(), 60);
+    }
+
+    #[test]
+    fn whole_frame_loss_lowers_even_when_fragment_loss_is_zero() {
+        let cfg = AdaptiveConfig::for_quality(24_000_000, 60);
+        let mut c = AdaptiveController::new(cfg);
+        // Gửi 50 fps nhưng máy nhận chỉ ghép được 15 khung / 0,5 s (30 fps):
+        // mất cả khung, bộ đo mảnh vẫn báo 0‰ vì khung mất sạch không có mảnh nào.
+        let fb = RecvFeedback {
+            loss_permille: 0,
+            frames_ok: 15,
+            queue_len: 0,
+            queue_drops: 0,
+            ..Default::default()
+        };
+        let d = c.on_feedback_rate(&fb, 500, Some(50.0));
+        assert!(d.fps_changed, "mất cả khung phải hạ nhịp");
+        assert_eq!(d.fps, 54);
+        assert!(d.bitrate_changed);
+        assert_eq!(d.bitrate_bps, 19_200_000);
+        // Nguồn chỉ phát 30 fps, máy nhận nhận đủ 30 fps: không phải mất khung.
+        let mut c = AdaptiveController::new(cfg);
+        let d = c.on_feedback_rate(&fb, 500, Some(30.0));
+        assert!(!d.fps_changed && !d.bitrate_changed);
     }
 
     #[test]

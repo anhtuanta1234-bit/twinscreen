@@ -168,6 +168,14 @@ static INPUT_TARGET: std::sync::Mutex<Option<std::net::SocketAddr>> = std::sync:
 /// được điều khiển lại.
 const LOCAL_LEASE: Duration = Duration::from_millis(150);
 
+/// Lệch tối đa (Manhattan, điểm ảnh) giữa vị trí ta đặt và vị trí đọc lại mà
+/// KHÔNG coi là người dùng máy nhận tự rê chuột. `SetCursorPos`/DPI làm tròn
+/// 1–3 điểm ảnh; trước đây so sánh khác 1 điểm ảnh là nhận nhầm, khiến máy nhận
+/// liên tục giành quyền chuột, gửi TSIN về máy chính rồi máy chính lại gửi TSC1
+/// trở lại — vòng phản hồi hai máy làm con trỏ chạy lung tung và đè lên thao tác
+/// chuột/phím của chính máy chính.
+const CURSOR_JITTER_PX: i32 = 3;
+
 /// Trạng thái điều khiển con trỏ chia sẻ giữa hai luồng:
 /// - luồng con trỏ: áp vị trí `TSC1` từ máy chính (`remote_target`);
 /// - luồng nhập: phát hiện người dùng máy nhận tự rê/giữ nút (`local_sample`).
@@ -235,7 +243,7 @@ impl CursorMode {
             if !self.buttons_down
                 && self
                     .pending
-                    .is_some_and(|p| manhattan(p.0, p.1, target.0, target.1) <= 1)
+                    .is_some_and(|p| manhattan(p.0, p.1, target.0, target.1) <= CURSOR_JITTER_PX)
                 && self.applied != Some(target)
             {
                 // Máy chính đã bám tới đúng vị trí người dùng máy nhận đang giữ:
@@ -252,7 +260,7 @@ impl CursorMode {
         // khớp: bỏ qua đích cũ của máy chính thay vì kéo con trỏ giật lùi.
         if self.local_until.take().is_some() || self.pending.is_some() {
             self.pending = None;
-            if manhattan(pt.0, pt.1, target.0, target.1) > 1 {
+            if manhattan(pt.0, pt.1, target.0, target.1) > CURSOR_JITTER_PX {
                 self.stale = Some(target);
                 self.applied = Some(pt);
                 return None;
@@ -265,11 +273,14 @@ impl CursorMode {
             }
             self.stale = None;
         }
-        if self.applied != Some(target) {
-            self.applied = Some(target);
-            return Some(target);
+        if self.applied == Some(target) {
+            return None;
         }
-        None
+        // Đích mới được áp ngay (không bỏ qua 1–3 điểm ảnh) để con trỏ vẫn trượt
+        // mượt khi người dùng máy chính rê chậm; dung sai chỉ dùng ở chỗ nhận
+        // nhầm tay người máy nhận.
+        self.applied = Some(target);
+        Some(target)
     }
 
     /// Luồng nhập gọi mỗi ~1 ms. Trả toạ độ cần gửi `TSIN` vị trí đi, nếu có.
@@ -289,10 +300,11 @@ impl CursorMode {
         }
         if !self.local_active(now) && !any_sent_button {
             // Bắt đầu nhường quyền khi con trỏ thật lệch khỏi vị trí ta đã đặt
-            // (dù chỉ 1 điểm ảnh): đó là tay người dùng máy nhận đang rê chuột.
+            // quá ngưỡng làm tròn (xem CURSOR_JITTER_PX) — đó mới là tay người
+            // dùng máy nhận đang rê chuột.
             if over
                 && let Some(a) = self.applied
-                && a != pt
+                && manhattan(a.0, a.1, pt.0, pt.1) > CURSOR_JITTER_PX
             {
                 self.local_until = Some(now + LOCAL_LEASE);
                 self.pending = Some(pt);
@@ -529,7 +541,9 @@ fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle
                     send_tsin(s, kind, fx, fy);
                 }
             }
-            thread::sleep(Duration::from_millis(1));
+            // 2 ms (500 Hz) đủ để bắt cú bấm/kéo của chuột và gần như không
+            // tăng độ trễ, nhưng giảm một nửa số lần đánh thức so với 1 ms.
+            thread::sleep(Duration::from_millis(2));
         }
         // Không để nút bị kẹt ở máy chính nếu cửa sổ đóng giữa lúc đang giữ nút.
         if let Some((_, s)) = &sock {
@@ -865,13 +879,98 @@ impl Drop for NativeCursor {
     }
 }
 
+/// Dựng ảnh con trỏ trắng ruột + viền đen bao quanh từ mặt nạ alpha máy chính
+/// gửi sang. Mọi điểm ảnh có alpha>0 thành ruột trắng; vùng alpha=0 nằm sát hình
+/// (bán kính ~1 điểm ảnh gốc, tức 1–2 điểm ảnh sau khi phóng) thành viền đen, kể
+/// cả ở chân chữ I và mũi tên. Nhờ vậy con trỏ nổi rõ trên cả nền sáng lẫn nền
+/// tối (trước đây máy chính tô trắng toàn bộ nên mất viền đen, con trỏ trắng
+/// chìm vào nền trắng và chữ I trông như mất chân).
+///
+/// Ảnh được nới thêm `r` điểm ảnh mỗi phía cho viền; điểm nóng dời theo đúng `r`
+/// để đầu con trỏ vẫn trỏ đúng chỗ cũ. Trả `(bgra, w, h, hotspot_x, hotspot_y)`.
+fn render_cursor_white_outline(shape: &CursorShape, scale: f32) -> (Vec<u8>, u32, u32, u32, u32) {
+    let scale = scale.max(0.01);
+    let sw = shape.w.max(1);
+    let sh = shape.h.max(1);
+    let iw = ((shape.w as f32 * scale).round() as i32).clamp(1, 500) as u32;
+    let ih = ((shape.h as f32 * scale).round() as i32).clamp(1, 500) as u32;
+    let r = ((scale * 1.0).round() as i32).clamp(1, 3);
+    let w = (iw as i32 + 2 * r).min(512) as u32;
+    let h = (ih as i32 + 2 * r).min(512) as u32;
+    let hx = (((shape.hx as f32 * scale).round() as i32) + r).clamp(0, w as i32 - 1) as u32;
+    let hy = (((shape.hy as f32 * scale).round() as i32) + r).clamp(0, h as i32 - 1) as u32;
+
+    let (wusz, husz) = (w as usize, h as usize);
+    let mut fill = vec![0u8; wusz * husz];
+    for y in 0..ih {
+        let sy = ((y as f32 / scale) as u32).min(sh - 1);
+        for x in 0..iw {
+            let sx = ((x as f32 / scale) as u32).min(sw - 1);
+            let si = ((sy * sw + sx) * 4 + 3) as usize;
+            let px = x as i32 + r;
+            let py = y as i32 + r;
+            if let Some(a) = shape.bgra.get(si)
+                && px >= 0
+                && py >= 0
+                && (px as u32) < w
+                && (py as u32) < h
+            {
+                fill[py as usize * wusz + px as usize] = *a;
+            }
+        }
+    }
+    // Giãn nở alpha (lấy max trong ô (2r+1)²) để có vành ngoài của viền đen.
+    let mut dil = vec![0u8; wusz * husz];
+    for y in 0..husz {
+        for x in 0..wusz {
+            let mut m = 0u8;
+            for dy in -r..=r {
+                let yy = y as i32 + dy;
+                if yy < 0 || yy >= h as i32 {
+                    continue;
+                }
+                for dx in -r..=r {
+                    let xx = x as i32 + dx;
+                    if xx < 0 || xx >= w as i32 {
+                        continue;
+                    }
+                    m = m.max(fill[yy as usize * wusz + xx as usize]);
+                }
+            }
+            dil[y * wusz + x] = m;
+        }
+    }
+    let mut bgra = vec![0u8; wusz * husz * 4];
+    for i in 0..wusz * husz {
+        let f = u32::from(fill[i]);
+        let d = u32::from(dil[i]);
+        if d == 0 {
+            continue;
+        }
+        // Viền đen (d-f) nằm dưới, ruột trắng (f) phủ lên trên.
+        let o = d - f;
+        let a16 = f * 255 + o * (255 - f);
+        if a16 == 0 {
+            continue;
+        }
+        let alpha = ((a16 + 127) / 255).min(255) as u8;
+        let color = ((65025u32 * f + a16 / 2) / a16).min(255) as u8;
+        let di = i * 4;
+        bgra[di] = color;
+        bgra[di + 1] = color;
+        bgra[di + 2] = color;
+        bgra[di + 3] = alpha;
+    }
+    (bgra, w, h, hx, hy)
+}
+
 /// Dựng `HCURSOR` từ BGRA (alpha thật) + điểm nóng, phóng theo `scale` bằng lấy
-/// mẫu điểm gần nhất. Trả None nếu Windows từ chối (khi đó dùng mũi tên mặc định).
+/// mẫu điểm gần nhất, rồi thêm viền đen quanh ruột trắng. Trả None nếu Windows
+/// từ chối (khi đó dùng mũi tên mặc định).
 fn build_cursor(shape: &CursorShape, scale: f32) -> Option<NativeCursor> {
-    let w = ((shape.w as f32 * scale).round() as i32).clamp(1, 512);
-    let h = ((shape.h as f32 * scale).round() as i32).clamp(1, 512);
-    let hx = ((shape.hx as f32 * scale).round() as i32).clamp(0, w - 1) as u32;
-    let hy = ((shape.hy as f32 * scale).round() as i32).clamp(0, h - 1) as u32;
+    let (pixels, w, h, hx, hy) = render_cursor_white_outline(shape, scale);
+    let w = w as i32;
+    let h = h as i32;
 
     let hdc = unsafe { GetDC(None) };
     if hdc.is_invalid() {
@@ -909,18 +1008,7 @@ fn build_cursor(shape: &CursorShape, scale: f32) -> Option<NativeCursor> {
     }
     let dst_len = (w as usize) * (h as usize) * 4;
     let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), dst_len) };
-    for y in 0..h {
-        let sy = ((y as f32 / scale.max(f32::EPSILON)) as i32).clamp(0, shape.h as i32 - 1) as u32;
-        for x in 0..w {
-            let sx =
-                ((x as f32 / scale.max(f32::EPSILON)) as i32).clamp(0, shape.w as i32 - 1) as u32;
-            let si = ((sy * shape.w + sx) * 4) as usize;
-            let di = ((y as u32 * w as u32 + x as u32) * 4) as usize;
-            if si + 3 < shape.bgra.len() {
-                dst[di..di + 4].copy_from_slice(&shape.bgra[si..si + 4]);
-            }
-        }
-    }
+    dst.copy_from_slice(&pixels[..dst_len]);
     // Mặt nạ AND: bit 1 = trong suốt. Dựng theo alpha đã có để nếu Windows bỏ qua
     // kênh alpha (một số đường vẽ) vẫn không hiện hình chữ nhật đen bao quanh.
     let mask_stride = (w as usize).div_ceil(16) * 2;
@@ -1360,6 +1448,95 @@ mod tests {
         assert!(manhattan(100, 100, 103, 101) > 3);
     }
 
+    /// Kiểm chứng trực tiếp máy trạng thái con trỏ: lệch 1–3 điểm ảnh do làm tròn
+    /// KHÔNG được nhường quyền (không gửi TSIN), lệch 4 mới là người dùng máy nhận
+    /// rê chuột; còn khi đã nhường thì máy chính không được kéo con trỏ về.
+    #[test]
+    fn cursor_mode_ignores_jitter_and_hands_control_only_on_real_move() {
+        let now = Instant::now();
+        let mut m = CursorMode::new();
+        assert_eq!(
+            m.remote_target((500, 500), (100, 100), now, true, true),
+            Some((500, 500))
+        );
+        // Đọc lại lệch 1–3 điểm ảnh: vẫn là máy chính điều khiển.
+        assert_eq!(m.local_sample((503, 500), now, true, false), None);
+        assert_eq!(m.local_sample((501, 502), now, true, false), None);
+        assert!(!m.local_active(now), "lệch ≤3 px không được nhường quyền");
+        // Đích máy chính lệch 1–2 px vẫn phải được áp (trượt mượt); chỉ đúng
+        // bằng vị trí cũ mới bỏ qua.
+        assert_eq!(
+            m.remote_target((502, 501), (500, 500), now, true, true),
+            Some((502, 501))
+        );
+        assert_eq!(
+            m.remote_target((502, 501), (502, 501), now, true, true),
+            None
+        );
+        // Con trỏ thật lệch về đúng chỗ ta vừa đặt, rồi nhích tiếp 2 px nữa
+        // (tổng 4 so với vị trí đã đặt) mới coi là tay người máy nhận.
+        assert_eq!(m.local_sample((503, 501), now, true, false), None);
+        assert_eq!(
+            m.remote_target((506, 501), (502, 501), now, true, true),
+            Some((506, 501))
+        );
+        // Lệch 4 điểm ảnh so với vị trí đã đặt: bắt đầu nhường quyền.
+        let t1 = now + Duration::from_millis(1);
+        assert_eq!(
+            m.local_sample((510, 501), t1, true, false),
+            Some((510, 501))
+        );
+        assert!(m.local_active(t1));
+        // Trong lúc nhường, máy chính gửi đích cũ (xa pending >3 px) thì vẫn
+        // không được đụng vào con trỏ.
+        assert_eq!(
+            m.remote_target((506, 501), (510, 501), t1, true, true),
+            None
+        );
+        assert!(m.local_active(t1));
+        // Máy chính bám tới trong dung sai: trả quyền và bỏ qua đích vừa khớp.
+        assert_eq!(
+            m.remote_target((512, 502), (510, 501), t1, true, true),
+            None
+        );
+        assert!(!m.local_active(t1));
+        assert_eq!(
+            m.remote_target((512, 502), (510, 501), t1, true, true),
+            None,
+            "gói đích trùng kế tiếp không được kéo con trỏ lùi"
+        );
+    }
+
+    /// Ảnh con trỏ dựng ra phải có ruột trắng, viền đen quanh hình và điểm nóng
+    /// dời theo phần nới viền — đây là cái người dùng thiếu (trước đây chỉ trắng).
+    #[test]
+    fn cursor_render_has_white_fill_black_outline_and_shifted_hotspot() {
+        let shape = CursorShape {
+            w: 3,
+            h: 3,
+            hx: 1,
+            hy: 1,
+            // Chỉ điểm giữa đục; 8 điểm xung quanh trong suốt.
+            bgra: vec![
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // hàng 0
+                0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, // hàng 1: giữa đục
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // hàng 2
+            ],
+        };
+        let (bgra, w, h, hx, hy) = render_cursor_white_outline(&shape, 1.0);
+        assert_eq!((w, h), (5, 5), "nới 1 px mỗi phía cho viền");
+        assert_eq!((hx, hy), (2, 2), "điểm nóng dời theo phần nới viền");
+        let px = |x: u32, y: u32| &bgra[((y * w + x) * 4) as usize..((y * w + x) * 4) as usize + 4];
+        // Giữa: ruột trắng đục.
+        assert_eq!(px(2, 2), &[255, 255, 255, 255]);
+        // Bốn điểm kề: viền đen đục.
+        for (x, y) in [(1, 2), (3, 2), (2, 1), (2, 3)] {
+            assert_eq!(px(x, y), &[0, 0, 0, 255], "viền đen tại ({x},{y})");
+        }
+        // Góc xa: vẫn trong suốt hoàn toàn.
+        assert_eq!(px(0, 0)[3], 0);
+    }
+
     /// Hệ số phóng con trỏ chỉ được nằm trong 1,0–3,0 và mặc định phải lớn hơn
     /// 1,0 (người dùng phản ánh con trỏ ở máy phụ còn bé).
     #[test]
@@ -1410,22 +1587,24 @@ mod tests {
         if std::env::var_os("TWINSCREEN_SKIP_GDI").is_some() {
             return;
         }
-        let (w, h) = (8u32, 8u32);
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        // Ảnh đích 12×12 đủ chỗ cho con trỏ 8×8 + 1 px viền mỗi phía.
+        let (sw, sh) = (8u32, 8u32);
+        let mut bgra = vec![0u8; (sw * sh * 4) as usize];
         // Chữ thập đen đục ở giữa, toàn bộ viền trong suốt.
         for y in 3..5u32 {
             for x in 2..6u32 {
-                let p = ((y * w + x) * 4) as usize;
+                let p = ((y * sw + x) * 4) as usize;
                 bgra[p + 3] = 255;
             }
         }
         let shape = CursorShape {
-            w,
-            h,
+            w: sw,
+            h: sh,
             hx: 2,
             hy: 3,
             bgra,
         };
+        let (w, h) = (12u32, 12u32);
         let Some(nc) = build_cursor(&shape, 1.0) else {
             return;
         };
@@ -1461,26 +1640,41 @@ mod tests {
             }
         };
         let px = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize) };
-        px.fill(0xff);
+        px.fill(0x80);
         let memdc = unsafe { CreateCompatibleDC(hdc) };
         let old = unsafe { SelectObject(memdc, bmp) };
-        let _ = unsafe { DrawIconEx(memdc, 0, 0, nc.hcur, w as i32, h as i32, 0, None, DI_NORMAL) };
+        // Icon sau khi thêm 1 px viền mỗi phía là 10×10, điểm nóng (3,4).
+        // Vẽ đúng cỡ 10×10 (cx=cy=0 sẽ lấy cỡ icon hệ thống 32×32) trên nền
+        // xám: ruột trắng rơi vào (4..8,4..6) còn các ô xa vẫn giữ màu nền.
+        let _ = unsafe { DrawIconEx(memdc, 4, 4, nc.hcur, 10, 10, 0, None, DI_NORMAL) };
         unsafe {
             let _ = SelectObject(memdc, old);
         }
         // Đọc NGAY, trước khi giải phóng bitmap: `px` trỏ vào bộ nhớ của DIB.
         let corner = px[0];
-        let centre = px[((3 * w + 2) * 4) as usize];
+        // Trong ảnh icon, chữ thập nằm ở (3..7,4..6); vẽ tại (4,4) thì tâm rơi
+        // vào (9,9), viền đen ở (8..11, 7..10), ngoài ra vẫn là nền xám.
+        let centre = px[((9 * w + 9) * 4) as usize];
+        let border = px[((9 * w + 6) * 4) as usize];
+        let far = px[((2 * w + 2) * 4) as usize];
         unsafe {
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(memdc);
             let _ = ReleaseDC(None, hdc);
         }
         assert_eq!(
-            corner, 255,
+            corner, 0x80,
             "góc trên-trái bị tô đè (ô đen bao quanh con trỏ)"
         );
-        assert!(centre <= 8, "phần đục của con trỏ không được vẽ");
+        assert_eq!(far, 0x80, "vùng trong suốt xa hình bị tô đè");
+        assert!(
+            centre >= 200,
+            "phần đục (ruột trắng) của con trỏ không được vẽ: {centre}"
+        );
+        assert!(
+            border <= 8,
+            "viền đen quanh con trỏ không được vẽ: {border}"
+        );
     }
 
     /// Mô phỏng luồng nhập: cú bấm nhanh không mất, bấm ngoài cửa sổ không gửi,
@@ -1508,9 +1702,9 @@ mod tests {
         assert!(!t.any_sent());
     }
 
-    /// Nhường chuột cho người dùng máy nhận: nhích 1 điểm ảnh là nhận quyền,
-    /// máy chính không được kéo lùi trong lúc nhường, bám kịp thì trả quyền,
-    /// còn đang giữ nút (kéo thả) thì giữ quyền tới khi nhả.
+    /// Nhường chuột cho người dùng máy nhận: nhích hơn ngưỡng làm tròn (3 px)
+    /// là nhận quyền, máy chính không được kéo lùi trong lúc nhường, bám kịp thì
+    /// trả quyền, còn đang giữ nút (kéo thả) thì giữ quyền tới khi nhả.
     #[test]
     fn cursor_mode_yields_to_local_user_and_holds_drag() {
         let mut m = CursorMode::new();
@@ -1525,13 +1719,13 @@ mod tests {
         );
         let t1 = t0 + Duration::from_millis(10);
         assert_eq!(
-            m.local_sample((101, 100), t1, true, false),
-            Some((101, 100))
+            m.local_sample((104, 100), t1, true, false),
+            Some((104, 100))
         );
         assert_eq!(
             m.remote_target(
                 (100, 100),
-                (101, 100),
+                (104, 100),
                 t1 + Duration::from_millis(1),
                 true,
                 true
@@ -1541,8 +1735,8 @@ mod tests {
         assert!(m.local_active(t1 + Duration::from_millis(1)));
         assert_eq!(
             m.remote_target(
-                (101, 100),
-                (101, 100),
+                (104, 100),
+                (104, 100),
                 t1 + Duration::from_millis(20),
                 true,
                 true

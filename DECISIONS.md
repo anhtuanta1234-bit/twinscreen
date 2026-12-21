@@ -1916,3 +1916,73 @@ thể còn 0.2.56):
    (mặc định 1,75×; có thể chỉnh trong Cài đặt).
 4. Nếu còn lỗi: gửi `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`,
    `TwinScreen-encoder.log` (cả hai máy) để đối chiếu `mat_goi`, `hang_doi`, `bo`, `bitrate`.
+
+## D064 — Con trỏ trắng có viền đen, hết giành quyền chuột giả, giảm tải polling, điều tiết theo khung mất sạch (v0.2.59)
+
+**Bối cảnh:** người dùng test v0.2.58 phản hồi: con trỏ chỉ trắng không viền đen nên khó
+nhìn trên nền sáng; con trỏ chữ I mất chân; hình giật lag nặng; trỏ chuột chạy lung tung,
+không bám màn hình, phản hồi toàn trượt; thao tác chuột/phím ở chính máy chính cũng chậm
+giật. Log thật máy chính (`TwinScreen-encoder.log`) tới 192.168.1.170 cho thấy `ghep` chỉ
+17–29 khung/0,5 s (~35 fps) trong khi máy gửi gửi nhiều hơn, `dieu tiet` 106 lần (fps nâng
+45→60 rồi hạ liên tục), có lúc `mat_goi` 73–377‰; `TwinScreen-capture.log` có 40 lần mất
+quyền chụp và màn hình ảo đổi mode liên tục. Không có log máy phụ thật nên không phân biệt
+được nút thắt giải mã/vẽ hay mất khung trên mạng.
+
+**Thay đổi:**
+1. **Viền đen con trỏ (máy nhận):** thay việc phóng BGRA nguyên bản bằng
+   `render_cursor_white_outline(shape, scale)`: dựng mặt nạ alpha đã phóng, ruột trắng cho
+   mọi pixel alpha>0, giãn nở alpha bán kính ~1 px gốc (1–3 px sau phóng) làm **viền đen**
+   bao quanh (kể cả chân chữ I/mũi tên), nới ảnh thêm `r` mỗi phía và dời điểm nóng theo
+   `r`; alpha mép được trộn đúng (trắng phủ trên đen). `build_cursor` dùng ảnh này.
+2. **Con trỏ đơn sắc (I-beam kiểu AND/XOR):** `extract_cursor_image` thêm nhánh khi
+   `hbmColor` rỗng: đọc `hbmMask` cao gấp đôi (nửa trên AND, nửa dưới XOR), dựng alpha từ
+   cả hai nửa thay vì trả None — trước đây các con trỏ này bị mất hình. Vẫn tô trắng qua
+   `whiten_cursor_bgra` rồi thêm viền đen ở máy nhận.
+3. **Hết giành quyền chuột giả:** `CursorMode` thêm ngưỡng `CURSOR_JITTER_PX = 3`
+   (Manhattan): `local_sample` chỉ nhường quyền khi con trỏ thật lệch >3 px khỏi vị trí
+   ta đặt; `remote_target` so khớp `pending` với dung sai 3 px khi trả quyền, còn đích mới
+   từ máy chính vẫn áp ngay để trượt mượt (chỉ bỏ qua khi trùng đúng vị trí cũ). Trước
+   đây lệch 1 px do `SetCursorPos`/DPI làm tròn cũng kích hoạt nhường quyền → `TSIN` về
+   máy chính → `SetCursorPos`+`SendInput` → `TSC1` trở lại, vòng phản hồi hai máy làm con
+   trỏ chạy lung tung và nhiễu cả bàn phím/chuột máy chính.
+4. **Giảm tải polling/đường nóng:** máy chính `spawn_cursor_sender` và máy nhận
+   `spawn_input_thread`/`spawn_cursor_thread` lấy mẫu mỗi 2 ms (500 Hz) thay 1 ms, vẫn đủ
+   cho màn 60–144 Hz; máy chính khi con trỏ ra ngoài vùng chia sẻ gửi cố định
+   `(0,0,vis=false)` thay toạ độ kẹp mép (không đẻ gói TSC1 theo cử động chuột ở màn hình
+   chính); vẫn gửi cả cổng con trỏ riêng lẫn cổng hình để tương thích bản cũ.
+5. **Điều tiết ổn định hơn:** `AdaptiveController::on_feedback_rate` nhận thêm tốc độ gửi
+   thật (`sent_fps`): nếu gửi > nhận ×1,2 + 2 (mất cả khung dù `loss_permille` = 0‰) thì
+   coi như mất gói và hạ; thời gian êm trước khi nâng 1,5 s → **2 s**; sàn fps 45 → **30**
+   để máy nhận giải mã ~35 fps không bị tràn hàng đợi/xin IDR liên tục; nâng fps +3 thay vì
+   +5. Máy gửi truyền `sent_fps` đo từ `sent_frames` mỗi khoảng phản hồi và ghi `gui=..fps
+   nhan=.. khung` vào log `dieu tiet`.
+6. **Log chẩn đoán máy nhận:** đo riêng thời gian `decode()` (kể cả tải khung GPU về CPU)
+   và ghi `do tre may nhan (...): giai ma trung binh ... cao nhat ...` mỗi 120 khung để
+   lần sau có log máy phụ là biết ngay nút thắt giải mã hay vẽ.
+7. Test thêm/cập nhật: `cursor_mode_ignores_jitter_and_hands_control_only_on_real_move`,
+   `cursor_render_has_white_fill_black_outline_and_shifted_hotspot`,
+   `whole_frame_loss_lowers_even_when_fragment_loss_is_zero`; cập nhật
+   `cursor_mode_yields_to_local_user_and_holds_drag`, `cursor_icon_keeps_transparency`
+   (nền xám, kiểm cả ruột trắng lẫn viền đen), `adaptive_lowers_on_loss_or_queue_drop_and_raises_when_calm`.
+8. Không đổi giao thức (TSC1/TSC2/TSIN/TSFB/TKRQ/TSAK giữ nguyên định dạng), không đổi PIN,
+   cổng, bộ giải mã hay đường vẽ.
+
+**Kiểm chứng:** gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, v0.2.59);
+`cargo test -p twinscreen-netcore`: 27 passed; `cargo test -p twinscreen-app`: 26 passed
+(8 ignored). Loopback `--net-recv --port 19999 --low-latency` + `--net-send --target
+127.0.0.1:19999` (1920×1080, DXVA): máy gửi `sent_frames=120, sent_packets=1735`; máy nhận
+`raw=1866; hop_le=1735; sai_khoa=0; sai_dinh_dang=0; ghep=120; giai_ma=119; da_ve=119`;
+phản hồi ổn định `mat_goi=0‰ hang_doi=0 bo=0 ghep=22 giai_ma=22 ve=22 fps=42.0`. Đây là
+loopback một máy, **không** thay thế đo hai máy vật lý/WiFi; chưa tự kiểm chứng được con
+trỏ viền đen/I-beam trên máy phụ, hiện tượng chạy lung tung, độ mượt hay tải máy chính.
+
+**[CẦN NGƯỜI TEST]** (bắt buộc — cập nhật **cả hai máy** lên v0.2.59, kiểm tra số phiên
+bản trong app):
+1. Con trỏ trên máy phụ: mũi tên/bàn tay/chữ I đều trắng có **viền đen rõ**; chữ I trong
+   ô nhập liệu thấy đủ chân; kiểm tra cả trên nền trắng và nền đen.
+2. Rê chuột từ máy chính sang màn hình phụ: con trỏ có bám đúng chỗ, còn chạy lung tung
+   hay không; thao tác chuột/phím tại máy chính còn chậm/giật không.
+3. Độ mượt: xem còn giật lag nặng như trước không; nếu còn, gửi log **cả hai máy**:
+   `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-capture.log`,
+   `TwinScreen-encoder.log`, `TwinScreen-input.log` (máy phụ lấy ở user Windows đang chạy
+   app) và mô tả rõ đang rê chuột ở máy nào, vào vùng nào.

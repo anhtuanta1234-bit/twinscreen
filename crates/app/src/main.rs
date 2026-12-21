@@ -1122,6 +1122,11 @@ pub(crate) fn run_net_recv_on_socket(
                 // ghi trung bình mỗi 120 khung để biết chặng nào đang chậm.
                 let mut lat_sum_us: u64 = 0;
                 let mut lat_n: u32 = 0;
+                // Thời gian riêng của lời gọi giải mã (gồm tải khung GPU về CPU),
+                // để log máy phụ cho biết nút thắt nằm ở giải mã hay ở vẽ.
+                let mut dec_sum_us: u64 = 0;
+                let mut dec_max_us: u64 = 0;
+                let mut dec_n: u32 = 0;
                 loop {
                     let au = {
                         let (lock, cv) = &*queue;
@@ -1176,7 +1181,13 @@ pub(crate) fn run_net_recv_on_socket(
                     let mut switch_to_software = false;
                     if let Some(dec) = decoder.as_mut() {
                         let is_hw = dec.is_hardware();
-                        match dec.decode(&dp) {
+                        let dec_t0 = std::time::Instant::now();
+                        let dec_res = dec.decode(&dp);
+                        let dec_us = dec_t0.elapsed().as_micros() as u64;
+                        dec_sum_us += dec_us;
+                        dec_max_us = dec_max_us.max(dec_us);
+                        dec_n += 1;
+                        match dec_res {
                             Ok(Some(frame)) => {
                                 consecutive_errors = 0;
                                 silent_no_output = 0;
@@ -1191,12 +1202,17 @@ pub(crate) fn run_net_recv_on_socket(
                                 lat_n += 1;
                                 if lat_n >= 120 {
                                     log_decode(&format!(
-                                        "do tre may nhan (ghep du goi -> giai ma xong): trung binh {:.1} ms, gan nhat {:.1} ms",
+                                        "do tre may nhan (ghep du goi -> giai ma xong): trung binh {:.1} ms, gan nhat {:.1} ms; giai ma trung binh {:.1} ms, cao nhat {:.1} ms",
                                         lat_sum_us as f32 / lat_n as f32 / 1000.0,
-                                        wait_us as f32 / 1000.0
+                                        wait_us as f32 / 1000.0,
+                                        dec_sum_us as f32 / dec_n.max(1) as f32 / 1000.0,
+                                        dec_max_us as f32 / 1000.0
                                     ));
                                     lat_sum_us = 0;
                                     lat_n = 0;
+                                    dec_sum_us = 0;
+                                    dec_max_us = 0;
+                                    dec_n = 0;
                                 }
                             }
                             Ok(None) => {
@@ -1998,6 +2014,57 @@ fn extract_cursor_image(
             }
         }
     }
+    // Con trỏ đơn sắc kiểu cũ (một số bộ con trỏ chữ I / con trỏ hệ thống cũ):
+    // `hbmColor` rỗng, `hbmMask` cao gấp đôi ảnh — nửa trên là mặt nạ AND, nửa
+    // dưới là XOR. Trước đây nhánh này trả None nên máy nhận không bao giờ có
+    // hình, hoặc chỉ thấy mũi tên mặc định. Dựng mặt nạ alpha từ cả hai nửa
+    // (bit AND=0 hoặc XOR=1 là điểm vẽ).
+    if info.hbmColor.is_invalid() && !info.hbmMask.is_invalid() {
+        let mut bm = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                info.hbmMask,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            )
+        };
+        if got != 0 {
+            let w = bm.bmWidth.unsigned_abs();
+            let mh = bm.bmHeight.unsigned_abs();
+            if w > 0 && mh >= 2 && mh.is_multiple_of(2) && w <= 256 && mh <= 512 {
+                let h = mh / 2;
+                let bits = read_mask(info.hbmMask, w, mh);
+                let stride = (w.div_ceil(32) * 4) as usize;
+                let bit_at = |x: u32, row: u32| -> bool {
+                    // GetDIBits với chiều cao dương trả các hàng từ dưới lên.
+                    let src_row = (mh - 1 - row) as usize;
+                    let byte = bits
+                        .get(src_row * stride + (x / 8) as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    ((byte >> (7 - (x % 8))) & 1) != 0
+                };
+                let mut bgra = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let and_bit = bit_at(x, y);
+                        let xor_bit = bit_at(x, y + h);
+                        if !and_bit || xor_bit {
+                            let p = ((y * w + x) * 4) as usize;
+                            bgra[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                    }
+                }
+                result = Some(CursorImage {
+                    w: w as u16,
+                    h: h as u16,
+                    hx,
+                    hy,
+                    bgra,
+                });
+            }
+        }
+    }
     if !info.hbmMask.is_invalid() {
         let _ = unsafe { DeleteObject(info.hbmMask) };
     }
@@ -2087,7 +2154,9 @@ fn spawn_cursor_sender(
             CURSOR_SHOWING, CURSORINFO, CopyIcon, DestroyIcon, GetCursorInfo, HICON,
         };
         // Đồng hồ 1 ms: trước đây `sleep(4 ms)` thật sự ngủ ~15,6 ms nên con trỏ
-        // bên máy phụ trễ thấy rõ khi rê nhanh. Giờ lấy mẫu mỗi 1 ms.
+        // bên máy phụ trễ thấy rõ khi rê nhanh. Lấy mẫu mỗi 2 ms (500 Hz) là quá
+        // đủ cho màn hình 60–144 Hz, đồng thời giảm một nửa số lần đánh thức và
+        // gói UDP so với 1 ms — máy chính đỡ bị tranh CPU khi đang thao tác.
         let _timer = TimerGuard::new();
         // Gói con trỏ đi CỔNG RIÊNG (`port+1`) để không xếp hàng sau hàng trăm
         // gói hình trong đệm UDP; vẫn gửi kèm cổng hình để bản cũ/máy chặn cổng
@@ -2137,7 +2206,7 @@ fn spawn_cursor_sender(
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(2));
             let mut pt = windows::Win32::Foundation::POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
                 continue;
@@ -2190,39 +2259,43 @@ fn spawn_cursor_sender(
             let fy = (pt.y - oy) as f32 / oh;
             let in_bounds = (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
             let vis = visible_stable && in_bounds;
-            let cur = (fx, fy, vis, shape_id);
+            // Ngoài vùng màn hình chia sẻ (con trỏ đang ở màn hình chính): gửi
+            // toạ độ 0 cố định kèm vis=false thay vì toạ độ thật đã kẹp mép, để
+            // cử động chuột ở máy chính không đẻ ra hàng trăm gói TSC1 vô ích.
+            let (sfx, sfy) = if in_bounds {
+                (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0))
+            } else {
+                (0.0, 0.0)
+            };
+            let cur = (sfx, sfy, vis, shape_id);
             let changed = match &last {
                 Some((lx, ly, lv, ls)) => {
-                    (*lx - fx).abs() > 0.0001
-                        || (*ly - fy).abs() > 0.0001
+                    (*lx - sfx).abs() > 0.0001
+                        || (*ly - sfy).abs() > 0.0001
                         || *lv != vis
                         || *ls != shape_id
                 }
                 None => true,
             };
-            // Gửi cả khi vị trí không đổi (mỗi 40 ms): gói UDP 21 byte có thể mất
+            // Gửi cả khi vị trí không đổi (mỗi 40 ms): gói UDP 25 byte có thể mất
             // trên WiFi, không gửi lại thì con trỏ máy nhận đứng ở vị trí cũ
-            // đến lần nhích kế tiếp. Khi đổi thì gửi thêm một bản dự phòng tới
-            // cổng con trỏ riêng — tổng 63 byte/lần, không đáng kể.
+            // đến lần nhích kế tiếp. Gửi tới cả cổng con trỏ riêng lẫn cổng
+            // hình để bản nhận cũ (chỉ nghe cổng hình) vẫn chạy được.
             let keepalive = last_send_at.elapsed() >= Duration::from_millis(40);
             if changed || keepalive {
                 seq = seq.wrapping_add(1);
                 let mut cp = Vec::with_capacity(25);
                 cp.extend_from_slice(b"TSC1");
-                cp.extend_from_slice(&fx.clamp(0.0, 1.0).to_bits().to_le_bytes());
-                cp.extend_from_slice(&fy.clamp(0.0, 1.0).to_bits().to_le_bytes());
+                cp.extend_from_slice(&sfx.to_bits().to_le_bytes());
+                cp.extend_from_slice(&sfy.to_bits().to_le_bytes());
                 cp.push(if vis { 1 } else { 0 });
                 cp.extend_from_slice(&shape_id.to_le_bytes());
                 cp.extend_from_slice(&cursor_scale.to_le_bytes());
                 cp.extend_from_slice(&seq.to_le_bytes());
-                // Mỗi đích (cổng con trỏ riêng, cổng hình) nhận đúng một bản;
-                // bản trùng cũ chỉ làm tăng gói chứ không thêm thông tin.
                 if let Some(d) = &dedicated {
                     let _ = d.send_to(&cp, &cursor_target);
-                    let _ = sock.send_to(&cp, &target);
-                } else {
-                    let _ = sock.send_to(&cp, &target);
                 }
+                let _ = sock.send_to(&cp, &target);
                 last = Some(cur);
                 last_send_at = std::time::Instant::now();
             }
@@ -2657,6 +2730,9 @@ pub(crate) fn run_net_send_capture(
     );
     let mut last_feedback_seq: u64 = 0;
     let mut last_feedback_apply: Option<std::time::Instant> = None;
+    // Số khung đã gửi thật tại lần phản hồi trước, để tính tốc độ gửi thực và
+    // phát hiện khung mất sạch (không mảnh nào tới máy nhận).
+    let mut last_feedback_sent: u32 = 0;
     // Giới hạn nhịp do máy chính quá tải (bên dưới); nhịp thật là min với điều
     // tiết theo phản hồi máy nhận.
     let mut load_fps_cap = fps.max(1);
@@ -2690,11 +2766,16 @@ pub(crate) fn run_net_send_capture(
             }
             if let Some(fb) = incoming {
                 let now = std::time::Instant::now();
+                let had_prev = last_feedback_apply.is_some();
                 let interval_ms = last_feedback_apply
                     .map(|t| now.duration_since(t).as_millis().clamp(1, 60_000) as u32)
                     .unwrap_or(500);
                 last_feedback_apply = Some(now);
-                let d = controller.on_feedback(&fb, interval_ms);
+                let sent_now = sent_frames.load(std::sync::atomic::Ordering::Relaxed);
+                let sent_delta = sent_now.saturating_sub(last_feedback_sent);
+                last_feedback_sent = sent_now;
+                let sent_fps = had_prev.then(|| sent_delta as f32 * 1000.0 / interval_ms as f32);
+                let d = controller.on_feedback_rate(&fb, interval_ms, sent_fps);
                 if d.bitrate_changed {
                     if let Some(worker) = &hw_encoder {
                         worker.set_bitrate(d.bitrate_bps);
@@ -2705,10 +2786,12 @@ pub(crate) fn run_net_send_capture(
                 }
                 if d.bitrate_changed || d.fps_changed {
                     write_encoder_note(&format!(
-                        "dieu tiet theo may nhan: mat_goi={}‰ hang_doi={} bo={} -> bitrate={} kbps fps={}",
+                        "dieu tiet theo may nhan: mat_goi={}‰ hang_doi={} bo={} gui={:.1}fps nhan={} khung -> bitrate={} kbps fps={}",
                         fb.loss_permille,
                         fb.queue_len,
                         fb.queue_drops,
+                        sent_fps.unwrap_or(0.0),
+                        fb.frames_ok,
                         d.bitrate_bps / 1000,
                         d.fps
                     ));
