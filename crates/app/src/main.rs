@@ -2411,6 +2411,47 @@ fn send_encoded_packet(
     Ok(())
 }
 
+/// Quyết định hạ/nâng trần nhịp gửi do máy chính quá tải, xét sau mỗi cửa sổ
+/// thống kê (~2 giây). Trả `Some(trần mới)` khi cần đổi, `None` khi giữ nguyên.
+///
+/// Chỉ hạ khi màn hình THẬT SỰ có đủ khung mới (nhịp chụp gần bằng nhịp mục
+/// tiêu) mà nhịp gửi vẫn hụt: lúc đó mới là máy chính/đường nén quá tải. Nếu
+/// chính màn hình chỉ đổi ít (video 25/30/50 fps, màn hình đứng yên) thì nhịp
+/// gửi thấp là bình thường — hạ trần lúc này chỉ làm giật hình đang ổn định.
+fn load_cap_decision(
+    load_cap: u32,
+    base_fps: u32,
+    target_fps: u32,
+    win_captured: u32,
+    sent_in_window: u32,
+    elapsed_secs: f32,
+) -> Option<u32> {
+    if base_fps == 0 || load_cap == 0 || elapsed_secs < 0.5 || win_captured < 20 {
+        return None;
+    }
+    let target = target_fps.max(1) as f32;
+    let captured_fps = win_captured as f32 / elapsed_secs;
+    let actual = sent_in_window as f32 / elapsed_secs;
+    // Sàn 45 fps (với mức chọn ≥ 60) để kéo cửa sổ vẫn mượt, không rơi xuống 30.
+    let floor = ((base_fps * 3) / 4).max(45).min(base_fps);
+    if load_cap > floor && captured_fps >= target * 0.9 && actual < target * 0.85 {
+        let next = ((load_cap as f32 * 0.85) as u32).max(floor);
+        if next < load_cap {
+            return Some(next);
+        }
+    } else if load_cap < base_fps
+        && captured_fps >= target * 0.98
+        && actual > target * 0.98
+        && target >= load_cap as f32 * 0.98
+    {
+        let next = (load_cap + 5).min(base_fps);
+        if next > load_cap {
+            return Some(next);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_net_send_capture(
     target: &str,
@@ -3079,19 +3120,22 @@ pub(crate) fn run_net_send_capture(
         if win_start.elapsed() >= Duration::from_secs(2) {
             let sent_now = sent_count();
             let sent_in_window = sent_now.saturating_sub(win_sent_base);
-            if win_captured >= 20 {
-                let actual = sent_in_window as f32 / win_start.elapsed().as_secs_f32();
-                if load_fps_cap > 45 && actual < target_fps as f32 * 0.85 {
-                    // Hạ nhẹ (15%) và không xuống dưới 45 fps: kéo cửa sổ qua lại
-                    // phải còn mượt, không được rơi xuống 30 fps như trước.
-                    load_fps_cap = ((load_fps_cap as f32 * 0.85) as u32).max(45);
+            if let Some(next_cap) = load_cap_decision(
+                load_fps_cap,
+                fps,
+                target_fps,
+                win_captured,
+                sent_in_window,
+                win_start.elapsed().as_secs_f32(),
+            ) {
+                if next_cap < load_fps_cap {
                     write_encoder_note(&format!(
-                        "máy chính quá tải: gửi {actual:.1} fps, hạ nhịp {}",
-                        controller.fps().min(load_fps_cap)
+                        "may chinh qua tai: gui {:.1} fps, ha nhip {}",
+                        sent_in_window as f32 / win_start.elapsed().as_secs_f32(),
+                        controller.fps().min(next_cap)
                     ));
-                } else if load_fps_cap < fps && actual > target_fps as f32 * 0.98 {
-                    load_fps_cap = (load_fps_cap + 5).min(fps);
                 }
+                load_fps_cap = next_cap;
             }
             if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
                 let peer = tkrq_peer.lock().ok().and_then(|p| *p);
@@ -3631,6 +3675,32 @@ mod link_tests {
         assert!(!idle_expired(0, Duration::from_secs(86_400)));
         assert!(!idle_expired(30, Duration::from_secs(29)));
         assert!(idle_expired(30, Duration::from_secs(31)));
+    }
+
+    /// Hạ trần nhịp chỉ khi màn hình thật sự có đủ khung mới mà gửi không nổi;
+    /// màn hình đổi ít (video 50 fps, màn hình đứng yên) không được bị hạ oan.
+    #[test]
+    fn load_cap_only_lowers_when_source_is_busy_but_send_lags() {
+        // Nguồn 120 fps nhưng chỉ gửi 40 fps trong 2 s -> quá tải thật: hạ 15%.
+        assert_eq!(load_cap_decision(120, 120, 120, 240, 80, 2.0), Some(102));
+        // Nguồn video 50 fps: gửi 50 fps là bình thường, giữ nguyên trần.
+        assert_eq!(load_cap_decision(60, 60, 60, 100, 100, 2.0), None);
+        // Màn hình đứng yên: quá ít khung chụp, không kết luận quá tải.
+        assert_eq!(load_cap_decision(60, 60, 60, 10, 10, 2.0), None);
+        // Bộ điều tiết mạng đang tự hạ fps: trần quá tải không hạ theo oan.
+        assert_eq!(load_cap_decision(60, 60, 45, 120, 85, 2.0), None);
+    }
+
+    #[test]
+    fn load_cap_raises_to_base_and_never_below_floor() {
+        // Đã hạ còn 51, gửi/nhận đủ 60 fps -> nâng +5.
+        assert_eq!(load_cap_decision(51, 60, 51, 120, 120, 2.0), Some(56));
+        // Đã ở trần gốc thì không nâng quá.
+        assert_eq!(load_cap_decision(60, 60, 60, 120, 120, 2.0), None);
+        // Nguồn chỉ 40 fps không kéo trần lên được.
+        assert_eq!(load_cap_decision(45, 60, 45, 80, 90, 2.0), None);
+        // Sàn 45 khi fps chọn 60: hạ liên tục cũng không xuống dưới 45.
+        assert_eq!(load_cap_decision(45, 60, 45, 120, 40, 2.0), None);
     }
 }
 

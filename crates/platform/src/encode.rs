@@ -570,6 +570,13 @@ impl HwH264Encoder {
         self.need_input
     }
 
+    /// Bộ nén còn khung đã nhận mà chưa trả gói ra (còn việc phải chờ).
+    /// Dùng để luồng nén biết lúc nào được ngủ chờ khung mới thay vì thức
+    /// liên tục mỗi mili giây khi màn hình đứng yên.
+    pub fn has_pending_output(&self) -> bool {
+        !self.sent_meta.is_empty() || !self.pending.is_empty()
+    }
+
     pub fn take_output(&mut self) -> Option<EncodedPacket> {
         self.pending.pop_front()
     }
@@ -848,6 +855,33 @@ impl HwEncodeWorker {
                             let _ = enc.set_bitrate(wanted_bitrate);
                             applied_bitrate = wanted_bitrate;
                         }
+                        // Gom khung mới nhất đang chờ vào `pending`, kể cả lúc bộ
+                        // nén chưa sẵn sàng nhận: khung gửi đi luôn là khung mới
+                        // nhất, khung cũ hơn bị thay thế và trả lại bộ đệm.
+                        while let Ok((mut meta, buf)) = frame_rx.try_recv() {
+                            if force_idr_next || pending.as_ref().is_some_and(|(m, _)| m.keyframe) {
+                                meta.keyframe = true;
+                            }
+                            if let Some((_, old_buf)) = pending.replace((meta, buf)) {
+                                let _ = recycle_tx.try_send(old_buf);
+                            }
+                        }
+                        // Không còn khung chờ, bộ nén cũng không còn gói nào chưa
+                        // trả: ngủ hẳn tới khi có khung mới thay vì đánh thức
+                        // 1000 lần/giây lúc màn hình đứng yên (bớt tranh CPU với
+                        // luồng chụp/con trỏ, đỡ giật khi kéo cửa sổ).
+                        if pending.is_none() && !enc.has_pending_output() {
+                            match frame_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                                Ok((mut meta, buf)) => {
+                                    if force_idr_next {
+                                        meta.keyframe = true;
+                                    }
+                                    pending = Some((meta, buf));
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
                         // Chờ 1 ms thay vì 2 ms: bộ nén phần cứng thường xong trong 2–4 ms,
                         // nên giảm nhịp chờ là giảm thẳng độ trễ đầu ra của từng khung.
                         if enc.poll(1).is_err() {
@@ -866,38 +900,24 @@ impl HwEncodeWorker {
                                 break;
                             }
                         }
-                        if enc.wants_input() {
-                            // Chỉ giữ khung mới nhất: bỏ khung cũ nếu luồng gửi nhanh hơn.
-                            // Cờ keyframe của khung bị bỏ phải chuyển sang khung thay thế,
-                            // nếu không yêu cầu IDR (TKRQ) của máy nhận bị mất và hình
-                            // đứng tới hết GOP.
-                            while let Ok((mut meta, buf)) = frame_rx.try_recv() {
-                                if force_idr_next
-                                    || pending.as_ref().is_some_and(|(m, _)| m.keyframe)
-                                {
-                                    meta.keyframe = true;
-                                }
-                                if let Some((_, old_buf)) = pending.replace((meta, buf)) {
-                                    let _ = recycle_tx.try_send(old_buf);
-                                }
-                            }
-                            if let Some((meta, nv12)) = pending.take() {
-                                let submit_keyframe = meta.keyframe;
-                                match enc.submit(meta, &nv12) {
-                                    Ok(()) => force_idr_next = false,
-                                    Err(_) => {
-                                        // Đầu vào bị từ chối: khung đã bị lấy khỏi
-                                        // hàng đợi nên yêu cầu IDR (TKRQ) kèm theo
-                                        // phải được giữ lại cho khung kế tiếp,
-                                        // nếu không máy nhận kẹt chờ IDR mãi.
-                                        if submit_keyframe {
-                                            force_idr_next = true;
-                                        }
-                                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        if enc.wants_input()
+                            && let Some((meta, nv12)) = pending.take()
+                        {
+                            let submit_keyframe = meta.keyframe;
+                            match enc.submit(meta, &nv12) {
+                                Ok(()) => force_idr_next = false,
+                                Err(_) => {
+                                    // Đầu vào bị từ chối: khung đã bị lấy khỏi
+                                    // hàng đợi nên yêu cầu IDR (TKRQ) kèm theo
+                                    // phải được giữ lại cho khung kế tiếp,
+                                    // nếu không máy nhận kẹt chờ IDR mãi.
+                                    if submit_keyframe {
+                                        force_idr_next = true;
                                     }
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
                                 }
-                                let _ = recycle_tx.try_send(nv12);
                             }
+                            let _ = recycle_tx.try_send(nv12);
                         }
                     }
                     if !recreate {

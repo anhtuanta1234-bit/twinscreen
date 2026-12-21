@@ -2149,3 +2149,50 @@ v0.2.61 rồi kiểm:
    theo máy chính.
 3. Rê/bấm/kéo/cuộn/gõ phím vẫn phản hồi đúng. Nếu còn lệch, gửi ảnh chụp màn hình hai
    bên + log `%TEMP%\TwinScreen-*.log` cả hai máy kèm version.
+
+## D068 — v0.2.63: giảm giật/trễ ở máy gửi và máy nhận, giảm tải polling vô ích
+
+1. **Không hạ nhịp gửi oan khi chính màn hình đổi ít (`crates/app/src/main.rs`):**
+   trước đây mỗi 2 giây, hễ `win_captured >= 20` mà nhịp gửi thực < 85% nhịp mục
+   tiêu là hạ `load_fps_cap` 15% (sàn 45). Màn hình đổi tự nhiên 50 fps (video,
+   con lăn) trong khi mục tiêu 60 fps cũng bị hạ xuống 45 → hình đang mượt bỗng
+   giật. Tách logic thành hàm thuần `load_cap_decision()`: chỉ hạ khi **nhịp
+   chụp thật** đạt ≥ 90% nhịp mục tiêu (màn hình thật sự có đủ khung mới) mà
+   nhịp gửi vẫn < 85%; chỉ nâng khi cả nhịp chụp lẫn nhịp gửi ≥ 98% và bộ điều
+   tiết mạng không đang ghì trần. Sàn vẫn 45 fps với mức chọn ≥ 60.
+2. **Luồng nén phần cứng không còn thức 1000 lần/giây khi màn hình đứng yên
+   (`crates/platform/src/encode.rs`):** thêm `HwH264Encoder::has_pending_output()`;
+   luồng `HwEncodeWorker` gom khung mới nhất vào `pending` ở mọi vòng (kể cả lúc
+   bộ nén chưa sẵn sàng nhận, nên khung gửi đi luôn mới nhất), và khi không còn
+   khung chờ lẫn gói chưa trả thì `recv_timeout(20 ms)` thay vì `poll(1)` lặp.
+   Bớt tranh CPU với luồng chụp/con trỏ/vẽ lúc màn hình tĩnh; lúc có khung vẫn
+   `poll(1)` như cũ để không thêm trễ.
+3. **Luồng con trỏ máy nhận ngủ thưa khi không có gói (`crates/app/src/display.rs`):**
+   vẫn thức NGAY khi gói `TSC1` tới (`nudge_cursor`), nhưng hết hạn chờ tăng từ
+   1 ms lên 8 ms. Trước đây mỗi giây thức ~1000 lần, gọi `GetCursorPos` +
+   `WindowFromPoint` và khoá trạng thái dù chuột đứng yên; giờ ~125 lần/giây lúc
+   rảnh, nhường CPU cho luồng vẽ/giải mã. Luồng nhập (phát hiện tay người dùng
+   máy nhận) giữ nguyên nhịp 2 ms.
+4. **Test:** thêm `load_cap_only_lowers_when_source_is_busy_but_send_lags`,
+   `load_cap_raises_to_base_and_never_below_floor` (app 27 passed/8 ignored).
+5. **Đo loopback một máy (127.0.0.1:9999, 1920×1080, DXVA):** gửi
+   `sent_frames=120, sent_packets=976`; nhận `ghep=120; giai_ma=120; da_ve=120;
+   sai_khoa=0; sai_dinh_dang=0`; độ trễ máy nhận (ghép đủ gói → giải mã xong)
+   trung bình 8,3 ms, gần nhất 4,8 ms; giải mã trung bình 6,9 ms, cao nhất
+   39,2 ms (máy dev đang chạy thêm việc, màn hình gần như tĩnh nên số này chỉ để
+   tham khảo, không so trực tiếp với D067); phản hồi `mat_goi=0‰ hang_doi=0 bo=0`;
+   không có log `dieu tiet`/`qua tai`. Gate `tools\build.ps1 -Release` xanh
+   (`TẤT CẢ XANH`, v0.2.63).
+
+**[CẦN NGƯỜI TEST]** — trên **hai máy** thật, cập nhật cả hai lên v0.2.63:
+1. Kéo cửa sổ/thanh cuộn liên tục trên máy chính: hình máy phụ mượt, không còn
+   khựng nhịp hay tự tụt xuống 45 fps khi nội dung chỉ đổi ~50 fps; không thấy
+   log `may chinh qua tai` trong `%TEMP%\TwinScreen-encoder.log` khi máy chính
+   không thực sự quá tải.
+2. Con trỏ máy phụ vẫn bám sát khi rê nhanh/chậm, dừng lại đúng chỗ, không giật
+   lùi; màu/alpha/đúng cỡ như D067.
+3. Để yên màn hình (không thao tác) vài phút: hình không đứng, CPU máy phụ thấp
+   hơn (Task Manager), phiên không tự ngắt.
+4. Rê chuột qua lại giữa hai máy (nhường quyền): không giật qua lại, bấm/kéo
+   chuột và gõ phím vẫn phản hồi đúng. Có vấn đề gửi log `%TEMP%\TwinScreen-*.log`
+   cả hai máy kèm version.

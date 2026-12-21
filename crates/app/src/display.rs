@@ -571,9 +571,10 @@ fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle
     })
 }
 
-/// Điều khiển VỊ TRÍ con trỏ ở luồng riêng, chu kỳ ~1 ms, không phụ thuộc việc
-/// vẽ hình. Trước đây vị trí chỉ được cập nhật sau mỗi vòng vẽ (đổi NV12 sang
-/// BGRA + Present) nên con trỏ "trượt" so với máy chính.
+/// Điều khiển VỊ TRÍ con trỏ ở luồng riêng, thức ngay khi có gói `TSC1` mới
+/// (`nudge_cursor`), không phụ thuộc việc vẽ hình. Trước đây vị trí chỉ được
+/// cập nhật sau mỗi vòng vẽ (đổi NV12 sang BGRA + Present) nên con trỏ "trượt"
+/// so với máy chính.
 ///
 /// Chỉ điều khiển khi con trỏ thật đang nằm trên cửa sổ hình (`WindowFromPoint`):
 /// người dùng đang làm việc ở cửa sổ khác (giao diện TwinScreen, trình duyệt) thì
@@ -588,23 +589,26 @@ fn spawn_cursor_thread(
     thread::spawn(move || {
         let hwnd = HWND(raw as *mut core::ffi::c_void);
         let _ = unsafe { timeBeginPeriod(1) };
-        // Ngủ có tín hiệu: có gói vị trí mới thì thức ngay, hết 1 ms vẫn tự dậy
-        // để còn bám con trỏ khi máy chính không gửi gì thêm.
+        // Ngủ có tín hiệu: có gói vị trí mới (`nudge_cursor`) thì thức NGAY nên
+        // độ trễ áp vị trí không phụ thuộc nhịp ngủ; khi không có gói nào thì
+        // chỉ cần dậy thưa (8 ms) để tự kiểm tra lại trạng thái. Trước đây ngủ
+        // tối đa 1 ms nên luồng này thức ~1000 lần/giây, gọi GetCursorPos +
+        // WindowFromPoint liên tục dù chuột đứng yên, tranh CPU với luồng vẽ.
         let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
             *g = Some(wake_tx);
         }
         while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
             let Some((ox, oy, cw, ch)) = CURSOR_VIEW.lock().ok().and_then(|g| *g) else {
-                wait_cursor(&wake_rx, 2);
+                wait_cursor(&wake_rx, 8);
                 continue;
             };
             if cw == 0 || ch == 0 {
-                wait_cursor(&wake_rx, 1);
+                wait_cursor(&wake_rx, 8);
                 continue;
             }
             let Some((fx, fy, vis, _sid)) = cursor_state.lock().ok().and_then(|g| *g) else {
-                wait_cursor(&wake_rx, 1);
+                wait_cursor(&wake_rx, 8);
                 continue;
             };
             if !vis {
@@ -614,7 +618,7 @@ fn spawn_cursor_thread(
                 // nhận đang rê thì gói TSC1 của máy chính có thể báo ẩn vài chục
                 // ms trước khi kịp chạy theo vị trí TSIN vừa gửi; cứ để hết hạn
                 // tự nhiên.
-                wait_cursor(&wake_rx, 1);
+                wait_cursor(&wake_rx, 8);
                 continue;
             }
             let (tx, ty) = clamp_cursor_target(ox, oy, cw, ch, fx, fy);
@@ -632,7 +636,7 @@ fn spawn_cursor_thread(
                 }
             }
             drop(mode);
-            wait_cursor(&wake_rx, 1);
+            wait_cursor(&wake_rx, 8);
         }
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
             *g = None;
