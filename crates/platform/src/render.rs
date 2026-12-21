@@ -28,9 +28,10 @@ use windows::core::Interface;
 
 use crate::traits::{BackendError, BackendResult, FramePayload, RenderBackend, VideoFrame};
 
-/// Chế độ trình chiếu "độ trễ thấp nhất" (D056): `Present(0, ALLOW_TEARING)`
-/// thay vì khóa nhịp quét màn hình. Mặc định tắt (chống rách hình).
-static PRESENT_IMMEDIATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Chế độ trình chiếu "độ trễ thấp nhất" (D056, mặc định bật từ D065):
+/// `Present(0, ALLOW_TEARING)` thay vì khóa nhịp quét màn hình (~bớt tới 16,7 ms
+/// độ trễ hiển thị). Người dùng có thể chọn lại chống rách hình ở Cài đặt.
+static PRESENT_IMMEDIATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Bật/tắt chế độ trình chiếu không chờ nhịp quét.
 pub fn set_present_immediate(on: bool) {

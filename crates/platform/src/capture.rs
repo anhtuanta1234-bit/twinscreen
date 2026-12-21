@@ -307,8 +307,11 @@ impl CaptureBackend for DxgiCapture {
                 height: self.height,
                 timestamp_100ns: ts,
                 keyframe: false,
-                cursor_x: pp.Position.x - self.origin_x,
-                cursor_y: pp.Position.y - self.origin_y,
+                // DXGI trả toạ độ con trỏ tương đối so với góc trên-trái của chính
+                // output; trước đây trừ thêm origin nên trên màn hình ảo toạ độ
+                // thành số âm (sai).
+                cursor_x: pp.Position.x,
+                cursor_y: pp.Position.y,
                 cursor_visible: pp.Visible.as_bool(),
                 output_origin_x: self.origin_x,
                 output_origin_y: self.origin_y,

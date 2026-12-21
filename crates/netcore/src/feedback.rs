@@ -166,8 +166,10 @@ impl AdaptiveConfig {
         let min_fps = 30.min(base_fps).max(1);
         Self {
             base_bps: base_bps.max(1),
-            // Không hạ dưới 25% mức người dùng chọn (và ít nhất 1 Mbps nếu mức gốc cho phép).
-            min_bps: (base_bps / 4).max(1_000_000).min(base_bps.max(1)),
+            // Sàn bitrate = 50% mức người dùng chọn (ít nhất 4 Mbps): hạ sâu
+            // xuống 25% (6–9 Mbps) làm chữ/hình toàn màn hình bị nhòe; khi mạng
+            // yếu thì hạ fps trước để giảm tải mà vẫn giữ nét.
+            min_bps: (base_bps / 2).max(4_000_000).min(base_bps.max(1)),
             base_fps,
             min_fps,
             high_loss_permille: 20,
@@ -195,6 +197,11 @@ pub struct AdaptiveController {
     bps: u32,
     fps: u32,
     stable_ms: u32,
+    /// Số phản hồi liên tiếp có dấu hiệu quá tải (mất gói/tràn hàng đợi/mất
+    /// khung). Chỉ hạ khi tình trạng kéo dài ≥2 phản hồi (hoặc rất nặng), để
+    /// một lần tràn hàng đợi lúc khởi động / một cụm WiFi thoáng qua không kéo
+    /// tụt bitrate cả phiên.
+    high_streak: u32,
 }
 
 impl AdaptiveController {
@@ -204,6 +211,7 @@ impl AdaptiveController {
             fps: cfg.base_fps,
             cfg,
             stable_ms: 0,
+            high_streak: 0,
         }
     }
 
@@ -238,16 +246,26 @@ impl AdaptiveController {
         // Mất ≥20% số khung nguyên (và đủ mẫu để không nhiễu lúc mới nối):
         // hạ như mất mảnh, dù bộ đo mảnh báo 0‰.
         let whole_frame_loss = sent_fps
-            .is_some_and(|sent| sent > 10.0 && recv_fps > 2.0 && sent > recv_fps * 1.2 + 2.0);
-        let high = fb.loss_permille >= self.cfg.high_loss_permille
+            .is_some_and(|sent| sent > 12.0 && recv_fps > 2.0 && sent > recv_fps * 1.35 + 3.0);
+        let sample_bad = fb.loss_permille >= self.cfg.high_loss_permille
             || fb.queue_drops > 0
             || whole_frame_loss;
-        if high {
+        if sample_bad {
+            self.high_streak = self.high_streak.saturating_add(1);
+        } else {
+            self.high_streak = 0;
+        }
+        // Hạ ngay khi mất gói rất nặng (≥80‰) hoặc mất ≥3 khung trong một cửa
+        // sổ; các dấu hiệu nhẹ phải lặp lại ≥2 phản hồi liên tiếp mới hạ.
+        let heavy = fb.loss_permille >= 80 || fb.queue_drops >= 3;
+        if heavy || self.high_streak >= 2 {
             self.bps = ((u64::from(self.bps) * 80 / 100) as u32).max(self.cfg.min_bps);
             let reduced = ((u64::from(self.fps) * 90 / 100) as u32).max(self.cfg.min_fps);
             self.fps = reduced.min(self.cfg.base_fps);
             self.stable_ms = 0;
-        } else if fb.loss_permille <= self.cfg.low_loss_permille
+            self.high_streak = 0;
+        } else if !sample_bad
+            && fb.loss_permille <= self.cfg.low_loss_permille
             && fb.queue_drops == 0
             && fb.queue_len <= self.cfg.queue_len_max_for_stable
         {
@@ -361,11 +379,14 @@ mod tests {
         assert!(d.bitrate_changed && d.fps_changed);
         assert_eq!(d.bitrate_bps, 19_200_000);
         assert_eq!(d.fps, 54);
+        // Một lần tràn hàng đợi đơn lẻ (thường gặp lúc khởi động) chưa hạ;
+        // tràn liên tiếp 2 phản hồi mới hạ.
         let queued = RecvFeedback {
             loss_permille: 0,
             queue_drops: 1,
             ..Default::default()
         };
+        assert!(!c.on_feedback(&queued, 500).bitrate_changed);
         let d = c.on_feedback(&queued, 500);
         assert_eq!(d.bitrate_bps, 15_360_000);
         assert_eq!(d.fps, 48);
@@ -400,8 +421,10 @@ mod tests {
             queue_drops: 0,
             ..Default::default()
         };
+        // Một cửa sổ đơn lẻ chưa hạ (tránh hạ oan do lệch biên cửa sổ).
+        assert!(!c.on_feedback_rate(&fb, 500, Some(50.0)).fps_changed);
         let d = c.on_feedback_rate(&fb, 500, Some(50.0));
-        assert!(d.fps_changed, "mất cả khung phải hạ nhịp");
+        assert!(d.fps_changed, "mất cả khung kéo dài phải hạ nhịp");
         assert_eq!(d.fps, 54);
         assert!(d.bitrate_changed);
         assert_eq!(d.bitrate_bps, 19_200_000);
@@ -409,6 +432,37 @@ mod tests {
         let mut c = AdaptiveController::new(cfg);
         let d = c.on_feedback_rate(&fb, 500, Some(30.0));
         assert!(!d.fps_changed && !d.bitrate_changed);
+    }
+
+    #[test]
+    fn adaptive_ignores_single_startup_drop_but_lowers_on_sustained_or_heavy_loss() {
+        let cfg = AdaptiveConfig::for_quality(24_000_000, 60);
+        let mut c = AdaptiveController::new(cfg);
+        // Một lần bỏ 1 khung lúc khởi động: giữ nguyên cấu hình.
+        let startup = RecvFeedback {
+            queue_drops: 1,
+            queue_len: 0,
+            ..Default::default()
+        };
+        let d = c.on_feedback(&startup, 500);
+        assert!(!d.bitrate_changed && !d.fps_changed);
+        assert_eq!(c.bitrate_bps(), 24_000_000);
+        assert_eq!(c.fps(), 60);
+        // Mất gói rất nặng (≥80‰) hạ ngay trong một phản hồi.
+        let heavy = RecvFeedback {
+            loss_permille: 120,
+            ..Default::default()
+        };
+        let d = c.on_feedback(&heavy, 500);
+        assert!(d.bitrate_changed && d.fps_changed);
+        assert_eq!(d.bitrate_bps, 19_200_000);
+        assert_eq!(d.fps, 54);
+        // Sàn bitrate là 50% mức gốc (12 Mbps), không tụt xuống 25% gây nhòe.
+        for _ in 0..50 {
+            c.on_feedback(&heavy, 500);
+        }
+        assert_eq!(c.bitrate_bps(), 12_000_000);
+        assert_eq!(c.fps(), 30);
     }
 
     #[test]

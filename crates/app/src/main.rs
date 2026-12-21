@@ -1344,8 +1344,11 @@ pub(crate) fn run_net_recv_on_socket(
     let mut prev_queue_drops: u32 = 0;
     let mut feedback_video_started = false;
     let mut last_overflow_log = std::time::Instant::now() - Duration::from_secs(5);
-    // Hàng đợi giải mã tối đa 2 access unit (~33 ms @60fps).
-    const AU_QUEUE_MAX: usize = 2;
+    // Hàng đợi giải mã tối đa 3 access unit (~50 ms @60fps): đủ hấp thụ cụm
+    // khung tới dồn dập trên WiFi (trước đây 2 khung làm tràn ngay mỗi cụm,
+    // sinh TKRQ/IDR liên tục). Bộ giải mã 1080p chỉ ~7 ms/khung nên hàng đợi
+    // luôn rút cạn ngay, không cộng độ trễ thường trực.
+    const AU_QUEUE_MAX: usize = 3;
     while deadline.is_none_or(|d| std::time::Instant::now() < d) {
         if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
@@ -1824,26 +1827,10 @@ struct CursorImage {
     bgra: Vec<u8>,
 }
 
-/// Tô trắng mọi điểm ảnh đục của con trỏ (giữ nguyên kênh alpha để mép mượt).
-/// Yêu cầu người dùng: mọi con trỏ ở màn hình phụ đều màu trắng cho dễ nhìn,
-/// kể cả con trỏ chữ (I-beam) — trước đây nó bị đổi sang đen.
-fn whiten_cursor_bgra(bgra: &mut [u8]) {
-    for px in bgra.as_chunks_mut::<4>().0 {
-        if px[3] > 0 {
-            px[0] = 255;
-            px[1] = 255;
-            px[2] = 255;
-        } else {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        }
-    }
-}
-
 /// Trích hình con trỏ hiện tại từ một `HCURSOR`: sao chép icon, đọc bitmap màu
 /// 32bpp (kèm alpha của con trỏ màu); với con trỏ đơn sắc thì dựng từ mặt nạ AND/XOR.
-/// Mọi con trỏ được tô trắng để nổi trên nền tối.
+/// Giữ NGUYÊN màu/alpha gốc của máy chính — không tô lại, để con trỏ ở máy phụ
+/// đúng là con trỏ của máy chính.
 fn extract_cursor_image(
     hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
 ) -> Option<CursorImage> {
@@ -1984,8 +1971,8 @@ fn extract_cursor_image(
                             }
                             // I-beam và nhiều con trỏ hệ thống có mặt nạ AND toàn 1
                             // (trong suốt) và hình nằm ở các điểm ảnh khác 0. Khi đó
-                            // lấy chính các điểm ảnh đó làm hình, đổi sang màu tương
-                            // phản để nhìn rõ trên nền sáng lẫn nền tối.
+                            // lấy chính các điểm ảnh đó làm hình. Màu RGB giữ nguyên
+                            // như máy chính (đen/trắng đúng như con trỏ gốc).
                             let use_mask = mask_opaque > 0;
                             for y in 0..h as usize {
                                 for x in 0..w as usize {
@@ -2001,7 +1988,6 @@ fn extract_cursor_image(
                                 }
                             }
                         }
-                        whiten_cursor_bgra(&mut bgra);
                         result = Some(CursorImage {
                             w: w as u16,
                             h: h as u16,
@@ -2049,9 +2035,17 @@ fn extract_cursor_image(
                     for x in 0..w {
                         let and_bit = bit_at(x, y);
                         let xor_bit = bit_at(x, y + h);
-                        if !and_bit || xor_bit {
+                        // AND=1,XOR=0: trong suốt (giữ nền). AND=0,XOR=0: đen.
+                        // AND=0,XOR=1: trắng. AND=1,XOR=1 (đảo màu nền): xấp xỉ
+                        // bằng trắng để vẫn nhìn thấy con trỏ.
+                        let (r, g, b, a) = match (and_bit, xor_bit) {
+                            (true, false) => (0u8, 0u8, 0u8, 0u8),
+                            (false, false) => (0, 0, 0, 255),
+                            _ => (255, 255, 255, 255),
+                        };
+                        if a != 0 {
                             let p = ((y * w + x) * 4) as usize;
-                            bgra[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
+                            bgra[p..p + 4].copy_from_slice(&[b, g, r, a]);
                         }
                     }
                 }
@@ -2206,9 +2200,12 @@ fn spawn_cursor_sender(
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            // Đọc/lấy mẫu NGAY đầu vòng rồi mới ngủ ở cuối vòng: bỏ được 0–2 ms
+            // trễ lấy mẫu so với kiểu ngủ-trước-khi-đọc. Kênh đánh thức riêng
+            // báo vị trí mới chỉ cần một lần GetCursorPos + gửi UDP 25 byte.
             let mut pt = windows::Win32::Foundation::POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
+                std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
             let (ox, oy, ow, oh) = match origin_state.lock() {
@@ -2216,6 +2213,7 @@ fn spawn_cursor_sender(
                 Err(p) => *p.into_inner(),
             };
             if ow <= 0.0 || oh <= 0.0 {
+                std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
             let mut ci = CURSORINFO {
@@ -2299,6 +2297,8 @@ fn spawn_cursor_sender(
                 last = Some(cur);
                 last_send_at = std::time::Instant::now();
             }
+            // Ngủ 2 ms (500 Hz) ở CUỐI vòng; có đồng hồ 1 ms nên đây là 2 ms thật.
+            std::thread::sleep(Duration::from_millis(2));
         }
     });
 }
@@ -3586,20 +3586,6 @@ mod link_tests {
                 "vòng {round} thoát quá chậm"
             );
         }
-    }
-
-    #[test]
-    fn cursor_white_keeps_alpha_and_transparent_pixels_clear() {
-        let mut px = vec![0u8; 16];
-        px[0..4].copy_from_slice(&[10, 20, 30, 255]);
-        px[4..8].copy_from_slice(&[0, 0, 0, 80]);
-        px[8..12].copy_from_slice(&[5, 5, 5, 0]);
-        px[12..16].copy_from_slice(&[200, 100, 50, 255]);
-        whiten_cursor_bgra(&mut px);
-        assert_eq!(&px[0..4], &[255, 255, 255, 255]);
-        assert_eq!(&px[4..8], &[255, 255, 255, 80]);
-        assert_eq!(&px[8..12], &[0, 0, 0, 0]);
-        assert_eq!(&px[12..16], &[255, 255, 255, 255]);
     }
 
     #[test]

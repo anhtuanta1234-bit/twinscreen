@@ -1986,3 +1986,66 @@ bản trong app):
    `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-capture.log`,
    `TwinScreen-encoder.log`, `TwinScreen-input.log` (máy phụ lấy ở user Windows đang chạy
    app) và mô tả rõ đang rê chuột ở máy nào, vào vùng nào.
+
+## D065 — Một con trỏ gốc của Windows (bỏ dựng lại/zoom/tô viền), giảm trễ hiển thị, điều tiết không tụt oan, giao diện mới (v0.2.60)
+
+1. **Nguyên nhân “2 con trỏ” (theo ảnh người dùng gửi và mã v0.2.59):** máy nhận tự dựng
+   `HCURSOR` từ ảnh `TSC2` (`render_cursor_white_outline` phóng 175% + tô trắng + viền đen)
+   rồi `SetCursor` hình đó; cạnh đó Windows vẫn vẽ con trỏ gốc của chính nó (hình chuẩn,
+   đúng cỡ). Hai hình lệch nhau/hình dạng khác nhau lộ thành hai con trỏ, con tự dựng lại
+   xấu và to hơn. Đã đo lại bằng test chẩn đoán DDA (màn hình ảo và màn hình chính, con
+   trỏ thật nằm trong vùng chụp, nền trắng đổi màu liên tục): **khung DDA không chứa sẵn
+   con trỏ** (vùng quanh con trỏ đúng một màu nền), nên nguồn lỗi nằm ở phía máy nhận tự vẽ.
+2. **Quyết định dứt khoát:** máy nhận KHÔNG dựng lại `HCURSOR` từ `TSC2`, không tô trắng,
+   không phóng to, không cache `NativeCursor` (bỏ `render_cursor_scaled`/`build_cursor`/
+   `NativeCursor`, `CURRENT_CURSOR`, `whiten_cursor_bgra`). Lớp cửa sổ hình dùng con trỏ
+   mặc định của Windows (`IDC_ARROW`), `WM_SETCURSOR` để `DefWindowProc` xử lý; máy chính
+   báo ẩn con trỏ (`TSC1 vis=false`) thì `SetCursor(NULL)`, hiện lại thì `SetCursor(arrow)`.
+   Vị trí vẫn do luồng con trỏ riêng `SetCursorPos` theo `TSC1`; `CursorMode` giữ nguyên cơ
+   chế nhường quyền cho chuột máy nhận (đã debounce 2 mẫu lệch >3 px từ v0.2.59).
+   Gói `TSC2` vẫn nhận/ghép để tương thích bản cũ nhưng không dùng để vẽ; `/api/cursor-zoom`
+   vẫn nhận giá trị để tương thích nhưng không còn tác dụng (UI ghi rõ dùng con trỏ gốc).
+3. **Sửa toạ độ con trỏ DDA:** `DXGI_OUTDUPL_POINTER_POSITION.Position` là toạ độ tương đối
+   so với output; bỏ phép trừ `origin_x/origin_y` (trước đây ra số âm trên màn hình ảo).
+4. **Giảm trễ hiển thị:** chế độ trình chiếu mặc định chuyển sang `immediate`
+   (`Present(0, ALLOW_TEARING)`, bớt tới ~16,7 ms chờ nhịp quét) — vẫn đổi lại được
+   “Chống rách hình” trong Cài đặt; UI mặc định chọn ô “Độ trễ thấp nhất”. `AU_QUEUE_MAX`
+   tăng 2 → 3 để khung mới không bị bỏ khi giải mã bận một nhịp ngắn.
+5. **Điều tiết không kéo tụt oan:** sàn bitrate 50% mức gốc theo chất lượng (smooth 8 Mbps,
+   balanced 12 Mbps, sharp 18 Mbps); hạ do mất gói nhẹ yêu cầu 2 phản hồi liên tiếp
+   (`high_streak`), chỉ hạ ngay khi nặng (`loss ≥80‰` hoặc `queue_drops ≥ 3`), dung sai
+   `sent > recv_fps*1.35 + 3`; nhánh tăng yêu cầu mẫu không xấu. Không còn bị một lần tràn
+   hàng đợi khởi động kéo tụt từ 24 Mbps xuống ~6,4 Mbps.
+6. **Tối ưu nhỏ:** luồng nhập máy nhận gộp còn một lần `GetCursorPos`/`WindowFromPoint` và
+   đọc 3 nút trong cùng khoá `CURSOR_MODE`; luồng gửi `TSC1` bỏ `sleep(2ms)` ở đầu vòng
+   (ngủ cuối vòng, nhánh lỗi vẫn tự ngủ); `extract_cursor_image` giữ nguyên RGB/alpha gốc
+   (không tô trắng), nhánh đơn sắc AND/XOR dựng đúng đen/trắng/trong suốt.
+7. **Giao diện (`ui/index.html`):** làm mới bảng màu/nền, sidebar gradient + viền phải,
+   thẻ trắng bo 16 px có viền + bóng mềm, nút chính gradient, focus ring thống nhất, log
+   nền tối, chuyển panel có hiệu ứng nhẹ; cập nhật version hiển thị v0.2.60; mục con trỏ
+   thay nút zoom bằng ghi chú “dùng con trỏ gốc của Windows”; mặc định hiển thị “Độ trễ
+   thấp nhất”. Giữ nguyên ID/JS, tiếng Việt có dấu, grid 2 cột, không banner/hamburger.
+8. **Đo thật (loopback một máy, 1920×1080, DXVA, `--low-latency`):** máy gửi
+   `sent_frames=120, sent_packets=1781`; máy nhận `raw=1875; hop_le=1781; sai_khoa=0;
+   sai_dinh_dang=0; ghep=120; giai_ma=120; da_ve=120`; “do tre may nhan” trung bình 5,7 ms,
+   gần nhất 4,0 ms; giải mã trung bình 5,3 ms, cao nhất 21,4 ms; phản hồi đầu phiên
+   `mat_goi=0‰ hang_doi=0 bo=0`; **không có log `dieu tiet`** (không tụt bitrate oan),
+   không có log bỏ khung/đòi IDR. Số packet cao hơn v0.2.59 (1781 so với 1449) phù hợp
+   việc giữ bitrate cao thay vì bị kéo xuống.
+9. Gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, v0.2.60); `cargo test --workspace`
+   xanh (app 20 passed/8 ignored, netcore 28 passed, platform 11 passed/17 ignored).
+   Giới hạn vật lý: không thể “độ trễ bằng 0” hay “100% giống máy chính” (luôn có thời gian
+   chụp + nén + truyền WiFi + giải mã + quét màn hình, ước lượng tối thiểu vài chục ms).
+
+**[CẦN NGƯỜI TEST]** (chưa tự kiểm chứng được hai máy/WiFi thật) — cập nhật **cả hai máy**
+lên v0.2.60 (xem version trong app):
+1. Máy phụ: chỉ còn **một** con trỏ, đúng cỡ gốc, không tô viền, không bị hai con lệch
+   nhau (thử mũi tên/chữ I/bàn tay trên Chrome, ô nhập liệu, taskbar).
+2. Rê chuột từ máy chính sang màn hình phụ: con trỏ bám đúng chỗ, không giật/nhảy; bấm,
+   kéo cửa sổ, cuộn trang, gõ phím phản hồi đúng; con trỏ máy nhận tự rê vẫn nhường quyền
+   và không giật về.
+3. Độ mượt/độ nét khi xem video, cuộn trang, kéo cửa sổ; thử cả “Độ trễ thấp nhất” (mặc
+   định) và “Chống rách hình”; nếu còn giật, gửi log **cả hai máy**:
+   `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-capture.log`,
+   `TwinScreen-encoder.log`, `TwinScreen-input.log` (máy phụ lấy ở user Windows đang chạy
+   app), kèm mô tả đang làm gì và máy phụ đang chạy bản nào.
