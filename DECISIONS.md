@@ -2049,3 +2049,54 @@ lên v0.2.60 (xem version trong app):
    `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-capture.log`,
    `TwinScreen-encoder.log`, `TwinScreen-input.log` (máy phụ lấy ở user Windows đang chạy
    app), kèm mô tả đang làm gì và máy phụ đang chạy bản nào.
+
+## D066 — Máy phụ hiển thị đúng kiểu con trỏ của máy chính (bàn tay/chữ I/mũi tên), nguyên màu, đúng cỡ, chỉ một con trỏ (v0.2.61)
+
+1. **Bối cảnh:** v0.2.60 bỏ hẳn việc dựng `HCURSOR` từ ảnh `TSC2` nên máy phụ luôn chỉ
+   hiện mũi tên chuẩn của Windows, không còn khớp kiểu con trỏ bên máy chính (bàn tay khi
+   di chuột qua liên kết, chữ I trong ô nhập...).
+2. **Cách làm:** dựng lại `HCURSOR` ở máy nhận từ ảnh con trỏ THẬT máy chính gửi qua
+   `TSC2`, nhưng **nguyên màu/alpha gốc, đúng cỡ** (`scale = client_w / frame_w`, không
+   nhân hệ số zoom, không tô trắng, không thêm viền, không giãn nét). Đây là đúng một
+   `SetCursor` + `WM_SETCURSOR` trả về `CURRENT_CURSOR` (lớp đặt `hCursor = NULL` để
+   Windows không vẽ thêm mũi tên mặc định đè lên). Máy chính ẩn con trỏ thì đặt
+   `CURRENT_CURSOR = 0` / `SetCursor(NULL)`, hiện lại thì khôi phục hình đang dùng.
+3. **Sửa hai lỗi làm con trỏ dựng lại bị sai hình:**
+   - `extract_cursor_image` (máy chính): mặt nạ AND đọc bằng `GetDIBits` chiều cao dương
+     (hàng dưới lên) nhưng lại duyệt theo hàng trên xuống khi dựng alpha cho con trỏ màu
+     thiếu alpha (I-beam, một số con trỏ hệ thống) → mặt nạ bị lật dọc, hiện sai/cắt
+     hình con trỏ. Đã lật hàng `h - 1 - y` cho cả vòng đếm và vòng dựng alpha.
+   - `build_cursor` (máy nhận): mặt nạ AND trước đây tạo bằng `CreateBitmap` từ bộ đệm
+     top-down (dễ lật hàng); nay tạo bằng `CreateDIBSection` 1bpp chiều cao âm (top-down,
+     cùng thứ tự hàng với ảnh màu 32bpp) để khớp từng điểm ảnh.
+4. **Kiểm chứng cục bộ:** test mới `cursor_render_keeps_original_colors_and_scales_hotspot`
+   (hệ số 1,0 giống từng điểm ảnh, giữ màu/alpha, điểm nóng dời theo tỉ lệ) và
+   `cursor_icon_keeps_transparency_and_original_color` (vùng trên/dưới con trỏ trong suốt,
+   ruột giữ màu đỏ gốc — chứng minh mặt nạ không lật và không tô đè). Đã trích và dựng thử
+   bằng GDI các con trỏ hệ thống thật `IDC_ARROW`, `IDC_HAND`, `IDC_IBEAM` rồi vẽ ra BMP
+   xem bằng mắt: mũi tên/hand/chữ I hiện đúng hình, nền trong suốt, không có viền/không bị
+   lật. Đây là kiểm chứng trên máy dev, **chưa** kiểm chứng qua hai máy/WiFi thật.
+5. **Giao diện:** ghi chú mục con trỏ đổi thành “Máy phụ hiển thị đúng hình con trỏ đang
+   ở máy chính (mũi tên, bàn tay, chữ I...), nguyên màu và đúng cỡ, chỉ một con trỏ duy
+   nhất”; version v0.2.61. API `/api/cursor-zoom` vẫn nhận để tương thích nhưng không còn
+   tác dụng (zoom luôn 100%).
+6. **Đo thật (loopback một máy 1920×1080, DXVA, `--low-latency`):** máy gửi
+   `sent_frames=120, sent_packets=1756`; máy nhận `raw=2078; hop_le=1756; sai_khoa=0;
+   sai_dinh_dang=0; ghep=120; giai_ma=120; da_ve=120`; độ trễ máy nhận trung bình 7,5 ms,
+   gần nhất 6,6 ms; giải mã trung bình 6,7 ms, cao nhất 29,3 ms; phản hồi
+   `mat_goi=0‰ hang_doi=0 bo=0`; không có log `dieu tiet`, không bỏ khung/đòi IDR.
+7. Gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, v0.2.61); `cargo test --workspace`
+   xanh (app 22 passed/8 ignored, netcore 28, platform 11/17 ignored).
+
+**[CẦN NGƯỜI TEST]** (chưa tự kiểm chứng hai máy thật) — cập nhật **cả hai máy** lên
+v0.2.61 rồi kiểm:
+1. Đưa chuột qua liên kết (bàn tay), ô nhập chữ (chữ I), nút/vùng thường (mũi tên) trên
+   máy chính → máy phụ đổi đúng cùng kiểu, không còn luôn là mũi tên; chỉ có MỘT con trỏ,
+   không chồng/lệch, không bị ô đen bao quanh.
+2. Kích thước con trỏ ở máy phụ đúng cỡ gốc (không còn to 1,75×).
+3. Khi máy chính ẩn con trỏ (gõ phím, xem video toàn màn hình) thì máy phụ ẩn theo; hiện
+   lại khi máy chính hiện.
+4. Rê chuột/bấm/kéo/cuộn/gõ phím vẫn phản hồi đúng, con trỏ không giật/nhảy. Nếu lỗi gửi
+   log cả hai máy ở `%TEMP%` (`TwinScreen-capture.log`, `TwinScreen-encoder.log`,
+   `TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-input.log`) kèm mô tả
+   đang làm gì và version hai máy.

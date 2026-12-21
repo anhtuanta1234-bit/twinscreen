@@ -1960,10 +1960,15 @@ fn extract_cursor_image(
                             };
                             let stride = (w.div_ceil(32) * 4) as usize;
                             // Mặt nạ AND: bit 1 = trong suốt, bit 0 = vẽ.
+                            // `read_mask` đọc bằng GetDIBits với chiều cao dương
+                            // nên các hàng trong `mask` xếp từ dưới lên; ảnh BGRA ở
+                            // đây xếp từ trên xuống. Phải lật hàng, nếu không mặt
+                            // nạ trong suốt bị lệch làm con trỏ bị cắt/hiện sai hình.
+                            let mask_row = |y: usize| (h as usize - 1 - y) * stride;
                             let mut mask_opaque = 0usize;
                             for y in 0..h as usize {
                                 for x in 0..w as usize {
-                                    let byte = mask.get(y * stride + x / 8).copied().unwrap_or(0);
+                                    let byte = mask.get(mask_row(y) + x / 8).copied().unwrap_or(0);
                                     if (byte >> (7 - (x % 8))) & 1 == 0 {
                                         mask_opaque += 1;
                                     }
@@ -1979,7 +1984,7 @@ fn extract_cursor_image(
                                     let p = (y * w as usize + x) * 4;
                                     let opaque = if use_mask {
                                         let byte =
-                                            mask.get(y * stride + x / 8).copied().unwrap_or(0);
+                                            mask.get(mask_row(y) + x / 8).copied().unwrap_or(0);
                                         (byte >> (7 - (x % 8))) & 1 == 0
                                     } else {
                                         bgra[p] != 0 || bgra[p + 1] != 0 || bgra[p + 2] != 0

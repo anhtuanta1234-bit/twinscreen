@@ -1,9 +1,11 @@
 //! Cửa sổ hiển thị hình đã giải mã ở máy nhận.
 //!
-//! Con trỏ chuột dùng ĐÚNG một con trỏ gốc của Windows ở máy nhận: không dựng
-//! `HCURSOR` từ ảnh máy chính, không tô viền, không phóng to (trước đây dựng lại
-//! làm lộ hai con trỏ lệch nhau). Chỉ di chuyển con trỏ OS bằng `SetCursorPos`
-//! theo toạ độ `TSC1` máy chính gửi sang. Nhờ vậy DWM ghép con trỏ ở lớp riêng:
+//! Con trỏ chuột dùng ĐÚNG một con trỏ của Windows ở máy nhận, nhưng HÌNH được
+//! sao đúng từ máy chính: ảnh con trỏ thật máy chính gửi qua `TSC2` được dựng
+//! thành `HCURSOR` với NGUYÊN màu/alpha gốc, đúng cỡ (không tô trắng, không thêm
+//! viền, không phóng to), rồi `SetCursor` thay con trỏ OS. Nhờ vậy bàn tay/chữ
+//! I/mũi tên ở máy phụ khớp máy chính mà chỉ có một con trỏ duy nhất. Vị trí do
+//! `SetCursorPos` đặt theo toạ độ `TSC1`. Nhờ vậy DWM ghép con trỏ ở lớp riêng:
 //! không nhấp nháy, không phải tải lại khung hình mỗi lần nhích chuột, và bấm
 //! chuột luôn trúng đúng chỗ đang thấy.
 //!
@@ -19,7 +21,9 @@ use twinscreen_platform::{D3D11Renderer, nv12_to_bgra};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ReleaseDC,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,13 +31,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, HCURSOR, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetCursorPos,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_QUIT, WM_SETCURSOR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, HCURSOR, HWND_TOPMOST,
+    ICONINFO, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SetCursor, SetCursorPos, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_QUIT, WM_SETCURSOR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -41,9 +45,6 @@ use windows::core::{PCWSTR, w};
 pub type CursorState = std::sync::Arc<std::sync::Mutex<Option<(f32, f32, bool, u32)>>>;
 
 /// Hình con trỏ thật của máy chính (BGRA kèm điểm nóng), nhận qua gói TSC2.
-/// Máy nhận vẫn nhận/ghép gói TSC2 để tương thích giao thức với bản cũ nhưng
-/// KHÔNG dùng nó để dựng lại `HCURSOR` nữa (xem D065: dùng con trỏ gốc của OS).
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct CursorShape {
     pub w: u32,
@@ -156,9 +157,9 @@ static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
 /// luồng nhập riêng lấy ra gửi ngay, không chờ vòng vẽ.
 static INPUT_QUEUE: std::sync::Mutex<std::collections::VecDeque<(u8, i32, i32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
-/// Máy chính đang ẩn con trỏ (gõ phím, xem video...): ẩn luôn con trỏ OS ở máy
-/// nhận. Mặc định `false` = hiện con trỏ chuẩn của Windows.
-static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// `HCURSOR` đang dùng ở máy nhận (dựng từ hình con trỏ thật của máy chính,
+/// nguyên màu/alpha, đúng cỡ), để `WM_SETCURSOR` trả lại đúng hình (0 = ẩn).
+static CURRENT_CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// Vùng cửa sổ hình trên màn hình: `(x, y, rộng, cao)` theo điểm ảnh vật lý.
 /// Luồng con trỏ/luồng nhập chỉ điều khiển chuột khi con trỏ thật đang nằm
 /// trong vùng này.
@@ -362,8 +363,8 @@ fn local_control_active() -> bool {
 static CURSOR_MODE: std::sync::Mutex<CursorMode> = std::sync::Mutex::new(CursorMode::new());
 
 /// Hệ số phóng con trỏ (1,0–3,0) vẫn được lưu để tương thích API `/api/cursor-zoom`
-/// nhưng KHÔNG còn tác dụng: con trỏ ở máy nhận là con trỏ gốc của Windows, đúng
-/// cỡ gốc, không dựng lại/phóng to (xem D065).
+/// nhưng KHÔNG còn tác dụng: con trỏ ở máy nhận luôn đúng cỡ gốc của máy chính
+/// (không phóng to, không tô viền — xem D065/D066).
 static CURSOR_ZOOM_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
 pub fn set_cursor_zoom(zoom: f32) {
@@ -720,15 +721,12 @@ unsafe extern "system" fn display_wndproc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            // Chỉ dùng con trỏ gốc của Windows (một con trỏ duy nhất). Khi máy
-            // chính ẩn con trỏ thì ẩn luôn; còn lại để DefWindowProc đặt con trỏ
-            // mặc định của lớp cửa sổ (mũi tên chuẩn, đúng cỡ gốc).
-            if CURSOR_HIDDEN.load(Ordering::Relaxed) {
-                let _ = unsafe { SetCursor(HCURSOR(std::ptr::null_mut())) };
-                LRESULT(1)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+            // Luôn dùng đúng MỘT hình con trỏ: hình con trỏ thật của máy chính
+            // (dựng nguyên màu/alpha, đúng cỡ) hoặc ẩn nếu máy chính đang ẩn.
+            // Không để Windows tự đổi sang mũi tên mặc định của lớp.
+            let h = CURRENT_CURSOR.load(Ordering::Relaxed);
+            let _ = unsafe { SetCursor(HCURSOR(h as *mut core::ffi::c_void)) };
+            LRESULT(1)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
@@ -769,7 +767,7 @@ unsafe extern "system" fn display_wndproc(
 }
 
 /// Bật luồng cửa sổ hiển thị. Gửi frame đã giải mã qua `handle.tx`.
-pub fn spawn_display(cursor_state: CursorState, _cursor_shapes: CursorShapes) -> DisplayHandle {
+pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> DisplayHandle {
     let prev = PREV_DISPLAY_HWND.swap(0, Ordering::Relaxed);
     if prev != 0 {
         let prev_hwnd = HWND(prev as *mut core::ffi::c_void);
@@ -810,7 +808,13 @@ pub fn spawn_display(cursor_state: CursorState, _cursor_shapes: CursorShapes) ->
     });
 
     thread::spawn(move || {
-        run_display_loop(slot, cursor_state, closed_thread, rendered_thread);
+        run_display_loop(
+            slot,
+            cursor_state,
+            cursor_shapes,
+            closed_thread,
+            rendered_thread,
+        );
     });
 
     DisplayHandle {
@@ -873,10 +877,185 @@ fn to_wide(s: &str) -> Vec<u16> {
     v
 }
 
+/// Con trỏ Windows dựng từ hình máy chính gửi sang. Giữ luôn hai bitmap nguồn
+/// để GDI không giải phóng bộ nhớ mà `HCURSOR` còn tham chiếu.
+struct NativeCursor {
+    hcur: HCURSOR,
+    mask: windows::Win32::Graphics::Gdi::HBITMAP,
+    color: windows::Win32::Graphics::Gdi::HBITMAP,
+}
+
+impl Drop for NativeCursor {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(self.hcur.0));
+            let _ = DeleteObject(self.mask);
+            let _ = DeleteObject(self.color);
+        }
+    }
+}
+
+/// Đổi cỡ ảnh con trỏ GỐC của máy chính theo `scale` (lấy mẫu điểm gần nhất,
+/// giữ nguyên màu/alpha, không tô viền, không vẽ lại). Hệ số 1,0 trả lại ảnh
+/// giống từng điểm ảnh. Điểm nóng dời theo đúng tỉ lệ. Trả
+/// `(bgra, w, h, hotspot_x, hotspot_y)`.
+fn render_cursor_scaled(shape: &CursorShape, scale: f32) -> (Vec<u8>, u32, u32, u32, u32) {
+    let scale = scale.clamp(0.05, 8.0);
+    let sw = shape.w.max(1);
+    let sh = shape.h.max(1);
+    let iw = ((shape.w as f32 * scale).round() as i32).clamp(1, 500) as u32;
+    let ih = ((shape.h as f32 * scale).round() as i32).clamp(1, 500) as u32;
+    let hx = ((shape.hx as f32 * scale).round() as i32).clamp(0, iw as i32 - 1) as u32;
+    let hy = ((shape.hy as f32 * scale).round() as i32).clamp(0, ih as i32 - 1) as u32;
+    let need = (sw as usize) * (sh as usize) * 4;
+    if (iw, ih) == (sw, sh) && shape.bgra.len() >= need {
+        return (
+            shape.bgra[..need].to_vec(),
+            sw,
+            sh,
+            shape.hx.clamp(0, sw as i32 - 1) as u32,
+            shape.hy.clamp(0, sh as i32 - 1) as u32,
+        );
+    }
+    let mut bgra = vec![0u8; (iw as usize) * (ih as usize) * 4];
+    for y in 0..ih {
+        let sy = ((y as f32 / scale) as u32).min(sh - 1);
+        for x in 0..iw {
+            let sx = ((x as f32 / scale) as u32).min(sw - 1);
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * iw + x) * 4) as usize;
+            if let Some(px) = shape.bgra.get(si..si + 4) {
+                bgra[di..di + 4].copy_from_slice(px);
+            }
+        }
+    }
+    (bgra, iw, ih, hx, hy)
+}
+
+/// Dựng `HCURSOR` từ BGRA gốc (alpha thật) + điểm nóng, đổi cỡ theo `scale`.
+/// Không tô trắng/không thêm viền: con trỏ ở máy phụ đúng là hình con trỏ của
+/// máy chính (bàn tay, chữ I, mũi tên...). Trả None nếu Windows từ chối.
+fn build_cursor(shape: &CursorShape, scale: f32) -> Option<NativeCursor> {
+    let (pixels, w, h, hx, hy) = render_cursor_scaled(shape, scale);
+    let w = w as i32;
+    let h = h as i32;
+
+    let hdc = unsafe { GetDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            // Chiều cao âm: DIB kiểu top-down, đúng thứ tự hàng của BGRA.
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: (w * h * 4) as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let color = unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
+    let color = match color {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = unsafe { ReleaseDC(None, hdc) };
+            return None;
+        }
+    };
+    if bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(color);
+            let _ = ReleaseDC(None, hdc);
+        }
+        return None;
+    }
+    let dst_len = (w as usize) * (h as usize) * 4;
+    let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), dst_len) };
+    dst.copy_from_slice(&pixels[..dst_len]);
+
+    // Mặt nạ AND: bit 1 = trong suốt. Cũng là DIB 1bpp top-down (cùng thứ tự
+    // hàng với ảnh màu, tránh bị lật ngược làm lộ hình/mất nét con trỏ).
+    let mask_bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 1,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut mask_bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mask =
+        unsafe { CreateDIBSection(hdc, &mask_bmi, DIB_RGB_COLORS, &mut mask_bits_ptr, None, 0) };
+    let mask = match mask {
+        Ok(b) if !mask_bits_ptr.is_null() => b,
+        Ok(b) => {
+            unsafe {
+                let _ = DeleteObject(b);
+                let _ = DeleteObject(color);
+                let _ = ReleaseDC(None, hdc);
+            }
+            return None;
+        }
+        Err(_) => {
+            unsafe {
+                let _ = DeleteObject(color);
+                let _ = ReleaseDC(None, hdc);
+            }
+            return None;
+        }
+    };
+    let mask_stride = (w as usize).div_ceil(32) * 4;
+    let mask_buf = unsafe {
+        std::slice::from_raw_parts_mut(mask_bits_ptr.cast::<u8>(), mask_stride * h as usize)
+    };
+    mask_buf.fill(0);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let a = dst[(y * w as usize + x) * 4 + 3];
+            if a == 0 {
+                mask_buf[y * mask_stride + x / 8] |= 1 << (7 - (x % 8));
+            }
+        }
+    }
+    let info = ICONINFO {
+        fIcon: windows::Win32::Foundation::BOOL(0),
+        xHotspot: hx,
+        yHotspot: hy,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    let created = unsafe { CreateIconIndirect(&info) };
+    let _ = unsafe { ReleaseDC(None, hdc) };
+    match created {
+        Ok(hicon) => Some(NativeCursor {
+            hcur: HCURSOR(hicon.0),
+            mask,
+            color,
+        }),
+        Err(_) => {
+            unsafe {
+                let _ = DeleteObject(mask);
+                let _ = DeleteObject(color);
+            }
+            None
+        }
+    }
+}
+
 #[allow(unsafe_op_in_unsafe_fn)]
 fn run_display_loop(
     slot: Arc<FrameSlot>,
     cursor_state: CursorState,
+    cursor_shapes: CursorShapes,
     closed: Arc<AtomicBool>,
     rendered: Arc<AtomicBool>,
 ) {
@@ -919,9 +1098,10 @@ fn run_display_loop(
             // Không dùng CS_HREDRAW/CS_VREDRAW: chúng buộc vẽ lại toàn cửa sổ mỗi
             // lần đổi cỡ, gây nháy màn hình khi khởi động.
             style: Default::default(),
-            // Con trỏ mặc định của lớp là mũi tên chuẩn của Windows (do OS vẽ,
-            // KHÔNG tự dựng HCURSOR từ ảnh máy chính — nguồn gốc lỗi "2 con trỏ").
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            // Không để Windows tự vẽ mũi tên mặc định của lớp đè lên hình con trỏ
+            // thật của máy chính (tránh lộ hai con trỏ). Mọi thay đổi hình đều
+            // qua WM_SETCURSOR/SetCursor với CURRENT_CURSOR.
+            hCursor: HCURSOR(std::ptr::null_mut()),
             hInstance: HINSTANCE(hinstance.0),
             lpszClassName: class_name,
             lpfnWndProc: Some(display_wndproc),
@@ -1006,10 +1186,16 @@ fn run_display_loop(
     let input_thread = spawn_input_thread(hwnd, std::sync::Arc::clone(&closed));
 
     let mut quit = false;
+    // (shape_id, tỉ lệ) của hình con trỏ đang dùng — đổi cái nào cũng phải dựng lại.
+    let mut shown_key: Option<(u32, u32)> = None;
+    let mut ncur: u32 = 0;
+    // HCURSOR của hình đang dùng, để khôi phục sau khi máy chính ẩn con trỏ.
+    let mut shown_cursor: usize = 0;
+    let mut cursor_cache: HashMap<(u32, u32), NativeCursor> = HashMap::new();
     // Chỉ báo một lần khi phải quay về đường CPU, tránh ghi log mỗi khung.
     let mut gpu_warned = false;
     let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-    CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+    CURRENT_CURSOR.store(arrow.0 as usize, Ordering::Relaxed);
     // Máy này có độ phân giải đồng hồ hệ thống ~15,6 ms: `sleep(2ms)` thực tế ngủ
     // ~15 ms. Xin đồng hồ 1 ms trong lúc cửa sổ mở để chuột phản hồi như cắm dây.
     let _ = unsafe { timeBeginPeriod(1) };
@@ -1046,6 +1232,10 @@ fn run_display_loop(
         if cw > 0 && ch > 0 && (cw != client_w || ch != client_h) {
             client_w = cw;
             client_h = ch;
+            shown_key = None;
+            cursor_cache.clear();
+            CURRENT_CURSOR.store(arrow.0 as usize, Ordering::Relaxed);
+            shown_cursor = 0;
             let recreated = {
                 drop(renderer);
                 let hwnd_new: twinscreen_platform::PlatformHwnd =
@@ -1095,24 +1285,64 @@ fn run_display_loop(
             }
         }
 
-        // Đồng bộ ẩn/hiện con trỏ với máy chính. HÌNH con trỏ là con trỏ gốc của
-        // Windows ở máy nhận (một con trỏ duy nhất, không dựng lại); VỊ TRÍ do
+        // Đồng bộ HÌNH và ẩn/hiện con trỏ với máy chính. Vị trí do
         // `spawn_cursor_thread` lo bằng `SetCursorPos` theo `TSC1`.
+        // Hình con trỏ = ảnh con trỏ THẬT của máy chính (TSC2), nguyên màu/alpha,
+        // đúng cỡ (không tô trắng/không viền/không phóng to) — chỉ một con trỏ.
         let remote = cursor_state.lock().map(|g| *g).unwrap_or(None);
-        if let Some((_cfx, _cfy, cvis, _sid)) = remote {
+        if let Some((_cfx, _cfy, cvis, sid)) = remote {
             // Đang nhường chuột cho người dùng máy nhận (local control) thì con
             // trỏ phải luôn hiện: gói TSC1 của máy chính có thể còn báo ẩn vài
             // chục ms (con trỏ bên đó chưa kịp chạy tới vùng màn hình ảo) làm
             // con trỏ nhấp nháy/mất ngay lúc người dùng đang rê.
             let cvis = cvis || local_control_active();
+            // Cỡ con trỏ = tỉ lệ ĐIỂM ẢNH giữa cửa sổ và khung hình (không liên
+            // quan DPI của máy nào, không phóng to thêm).
+            let scale = client_w as f32 / frame_w.max(1) as f32;
+            let key = (sid, (scale * 100.0).round() as u32);
+            if sid != 0 && Some(key) != shown_key {
+                let shape = cursor_shapes.lock().ok().and_then(|m| m.get(&sid).cloned());
+                if let Some(shape) = shape {
+                    if !cursor_cache.contains_key(&key)
+                        && let Some(nc) = build_cursor(&shape, scale)
+                    {
+                        if cursor_cache.len() >= 48 {
+                            cursor_cache.clear();
+                        }
+                        cursor_cache.insert(key, nc);
+                    }
+                    if let Some(nc) = cursor_cache.get(&key) {
+                        CURRENT_CURSOR.store(nc.hcur.0 as usize, Ordering::Relaxed);
+                        let _ = unsafe { SetCursor(nc.hcur) };
+                        shown_key = Some(key);
+                        shown_cursor = nc.hcur.0 as usize;
+                        ncur += 1;
+                        if ncur <= 4 || ncur.is_multiple_of(60) {
+                            dlog(&format!(
+                                "cursor shape {sid} {}x{} @{}x{} scale={scale:.2} client={client_w} frame={frame_w}",
+                                shape.w, shape.h, shape.hx, shape.hy
+                            ));
+                        }
+                    }
+                }
+            }
             if !cvis {
                 // Máy chính đang ẩn con trỏ (gõ phím, xem video...): ẩn luôn ở đây.
-                if !CURSOR_HIDDEN.swap(true, Ordering::Relaxed) {
-                    let _ = unsafe { SetCursor(HCURSOR(std::ptr::null_mut())) };
+                CURRENT_CURSOR.store(0, Ordering::Relaxed);
+                let _ = unsafe { SetCursor(HCURSOR(std::ptr::null_mut())) };
+            } else {
+                // Bảo đảm Windows đang dùng đúng hình con trỏ, kể cả khi không có
+                // thông điệp WM_SETCURSOR nào (con trỏ đứng yên).
+                if CURRENT_CURSOR.load(Ordering::Relaxed) == 0 {
+                    let restore = if shown_cursor != 0 {
+                        shown_cursor
+                    } else {
+                        arrow.0 as usize
+                    };
+                    CURRENT_CURSOR.store(restore, Ordering::Relaxed);
                 }
-            } else if CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
-                // Hiện lại con trỏ chuẩn của Windows (cùng loại với con trỏ lớp).
-                let _ = unsafe { SetCursor(arrow) };
+                let cur = CURRENT_CURSOR.load(Ordering::Relaxed);
+                let _ = unsafe { SetCursor(HCURSOR(cur as *mut core::ffi::c_void)) };
             }
         }
 
@@ -1192,7 +1422,8 @@ fn run_display_loop(
     }
     let _ = cursor_thread.join();
     let _ = input_thread.join();
-    CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+    CURRENT_CURSOR.store(0, Ordering::Relaxed);
+    cursor_cache.clear();
     let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
     let _ = unsafe { ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE) };
 }
@@ -1353,6 +1584,144 @@ mod tests {
         assert!(
             rendered.load(Ordering::Relaxed),
             "không vẽ được khung nào (đường NV12 -> BGRA trên GPU và đường CPU đều hỏng)"
+        );
+    }
+
+    /// Ảnh con trỏ phải giữ NGUYÊN màu/alpha gốc của máy chính (không tô trắng,
+    /// không thêm viền), hệ số 1,0 giống từng điểm ảnh; khi đổi cỡ thì giữ màu,
+    /// điểm nóng dời theo tỉ lệ.
+    #[test]
+    fn cursor_render_keeps_original_colors_and_scales_hotspot() {
+        let shape = CursorShape {
+            w: 3,
+            h: 3,
+            hx: 1,
+            hy: 1,
+            bgra: vec![
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // hàng 0 trong suốt
+                0, 0, 0, 0, 30, 60, 230, 200, 0, 0, 0, 0, // hàng 1: giữa màu gốc
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // hàng 2 trong suốt
+            ],
+        };
+        let (bgra, w, h, hx, hy) = render_cursor_scaled(&shape, 1.0);
+        assert_eq!((w, h), (3, 3), "hệ số 1,0 phải giữ đúng cỡ gốc");
+        assert_eq!((hx, hy), (1, 1), "điểm nóng giữ nguyên");
+        assert_eq!(bgra, shape.bgra, "không được vẽ lại màu con trỏ");
+        let (bgra2, w2, h2, hx2, hy2) = render_cursor_scaled(&shape, 2.0);
+        assert_eq!((w2, h2), (6, 6));
+        assert_eq!((hx2, hy2), (2, 2), "điểm nóng dời theo tỉ lệ đổi cỡ");
+        let px =
+            |x: u32, y: u32| &bgra2[((y * w2 + x) * 4) as usize..((y * w2 + x) * 4) as usize + 4];
+        assert_eq!(px(2, 2), &[30, 60, 230, 200], "giữ nguyên màu/alpha gốc");
+        assert_eq!(px(3, 3), &[30, 60, 230, 200]);
+        assert_eq!(px(0, 0)[3], 0, "vùng trong suốt vẫn trong suốt");
+    }
+
+    /// `HCURSOR` dựng từ hình máy chính phải giữ vùng trong suốt và MÀU GỐC
+    /// (không tô trắng, không thêm ô đen bao quanh), để bàn tay/chữ I/mũi tên
+    /// ở máy phụ giống hệt máy chính.
+    #[test]
+    fn cursor_icon_keeps_transparency_and_original_color() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, SelectObject};
+        use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+        if std::env::var_os("TWINSCREEN_SKIP_GDI").is_some() {
+            return;
+        }
+        let (sw, sh) = (8u32, 8u32);
+        let mut bgra = vec![0u8; (sw * sh * 4) as usize];
+        // Chữ thập ĐỎ đục ở giữa, toàn bộ viền trong suốt.
+        for y in 3..5u32 {
+            for x in 2..6u32 {
+                let p = ((y * sw + x) * 4) as usize;
+                bgra[p] = 10;
+                bgra[p + 1] = 20;
+                bgra[p + 2] = 240;
+                bgra[p + 3] = 255;
+            }
+        }
+        let shape = CursorShape {
+            w: sw,
+            h: sh,
+            hx: 2,
+            hy: 3,
+            bgra,
+        };
+        let (w, h) = (12u32, 12u32);
+        let Some(nc) = build_cursor(&shape, 1.0) else {
+            return;
+        };
+        let hdc = unsafe { GetDC(None) };
+        if hdc.is_invalid() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bmp = match unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+            Ok(b) if !bits.is_null() => b,
+            Ok(b) => {
+                unsafe {
+                    let _ = DeleteObject(b);
+                    let _ = ReleaseDC(None, hdc);
+                }
+                return;
+            }
+            Err(_) => {
+                let _ = unsafe { ReleaseDC(None, hdc) };
+                return;
+            }
+        };
+        let px = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize) };
+        px.fill(0x80);
+        let memdc = unsafe { CreateCompatibleDC(hdc) };
+        let old = unsafe { SelectObject(memdc, bmp) };
+        // Icon 8×8 (không nới viền), điểm nóng (2,3), vẽ tại (2,2) đúng cỡ 8×8.
+        let _ = unsafe { DrawIconEx(memdc, 2, 2, nc.hcur, 8, 8, 0, None, DI_NORMAL) };
+        unsafe {
+            let _ = SelectObject(memdc, old);
+        }
+        let at = |x: u32, y: u32| {
+            let p = ((y * w + x) * 4) as usize;
+            (px[p], px[p + 1], px[p + 2])
+        };
+        let corner = px[0];
+        let far = px[(w + 1) as usize * 4];
+        // Điểm đục: shape (3,4) -> đích (2+3, 2+4) = (5,6): đỏ (B=10,G=20,R=240).
+        let (b, g, r) = at(5, 6);
+        // Điểm trong suốt ngay TRÊN vùng đục: shape (3,2) -> (5,4) không được lật
+        // mặt nạ (nếu lật, vùng này bị vẽ màu/đen).
+        let above = at(5, 4);
+        let below = at(5, 8);
+        unsafe {
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(memdc);
+            let _ = ReleaseDC(None, hdc);
+        }
+        assert_eq!(corner, 0x80, "góc trên-trái bị tô đè (ô đen bao quanh)");
+        assert_eq!(far, 0x80, "vùng trong suốt bị tô đè (thêm viền)");
+        assert_eq!(
+            above,
+            (0x80, 0x80, 0x80),
+            "mặt nạ AND bị lật dọc: vùng trên con trỏ phải trong suốt"
+        );
+        assert_eq!(
+            below,
+            (0x80, 0x80, 0x80),
+            "mặt nạ AND bị lật dọc: vùng dưới con trỏ phải trong suốt"
+        );
+        assert!(
+            r >= 200 && b <= 40 && g <= 40,
+            "phần đục phải giữ màu đỏ gốc của con trỏ, nhận được B={b} G={g} R={r}"
         );
     }
 }
