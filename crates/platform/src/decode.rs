@@ -706,6 +706,15 @@ impl MfDxvaDecoder {
         if desc.Width == 0 || desc.Height == 0 {
             return Err(BackendError::Message("TS-DEC-130 texture rỗng".into()));
         }
+        // Chỉ xử lý được NV12 8-bit đóng gói: định dạng lạ (vd P010) mà vẫn
+        // chép theo NV12 sẽ ra hình sai màu thay vì lỗi rõ ràng. Báo lỗi để
+        // luồng nhận tự lùi về bộ giải mã phần mềm (20 lỗi liên tiếp).
+        if desc.Format != DXGI_FORMAT_NV12 {
+            return Err(BackendError::Message(format!(
+                "TS-DEC-136 texture DXVA không phải NV12 (format={})",
+                desc.Format.0
+            )));
+        }
         let need_new = match &self.staging {
             Some((_, w, h)) => *w != desc.Width || *h != desc.Height,
             None => true,
@@ -756,6 +765,18 @@ impl MfDxvaDecoder {
         // mốc đọc UV sẽ đọc tràn ra ngoài vùng đã Map và sập tiến trình
         // (access violation 0xC0000005 ở máy nhận, đo thật bằng loopback).
         let uv_offset = nv12_uv_offset(row_pitch, desc.Height);
+        // Phòng vệ đọc tràn: byte cuối cùng định đọc phải nằm trong vùng đã
+        // Map (`DepthPitch` = tổng kích thước của cấp mip). Driver lạ trả
+        // pitch/độ sâu lệch chuẩn sẽ tạo hình sai màu hoặc sập tiến trình;
+        // báo lỗi để tự lùi về bộ giải mã phần mềm thay vì chép bậy.
+        let last_uv_end = uv_offset + (vh as usize / 2).saturating_sub(1) * row_pitch + vw as usize;
+        let depth = mapped.DepthPitch as usize;
+        if depth > 0 && last_uv_end > depth {
+            unsafe { self.context.Unmap(staging, 0) };
+            return Err(BackendError::Message(format!(
+                "TS-DEC-135 NV12 vượt vùng đã Map: cần {last_uv_end} > DepthPitch {depth}"
+            )));
+        }
         let src = mapped.pData as *const u8;
         if !src.is_null() && row_pitch >= vw as usize {
             let (y_dst, uv_dst) = out.split_at_mut((vw as usize) * (vh as usize));

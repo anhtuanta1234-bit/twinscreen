@@ -1735,3 +1735,48 @@ Loopback bằng bộ giải mã phần mềm vẫn chạy như trước. Gate
    "Kết nối thành công".
 4. Nếu vẫn lỗi, gửi `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` +
    `TwinScreen-app.log` (máy phụ) và `TwinScreen-encoder.log` (máy chính).
+
+## D061 — Phòng vệ đọc tràn trong `download_nv12`: texture lạ thì báo lỗi để tự lùi phần mềm, không đọc rác thành hình xanh (v0.2.56)
+
+**Hiện tượng người dùng báo sau v0.2.55 (kèm ảnh chụp máy phụ):** máy phụ báo "kết nối
+thành công" nhưng toàn màn hình xanh lá, không thấy hình. Tức là khung đã giải mã và vẽ
+ra cửa sổ (có `TSAK`), nhưng màu sai ở mức toàn khung.
+
+**Bằng chứng đo thật trên máy phát triển:**
+- Test vòng màu đã biết trước: nén khung màu thuần (Y/U/V cố định) bằng bộ nén phần
+  cứng, giải mã DXVA, đọc lại Y/U/V tại điểm ảnh giữa — đúng tuyệt đối cả 3 mẫu
+  (80/90/200, 200/160/60, 128/128/128).
+- Loopback đầy đủ ngay trên máy phát triển (gửi từ màn hình ảo → DXVA → vẽ GPU),
+  chụp trực tiếp nội dung cửa sổ hình bằng `PrintWindow`: hình nền Windows hiện đúng
+  sắc xanh dương chuẩn, không xanh lá. Tức chuỗi gửi→giải mã→vẽ đúng trên máy này.
+- Test GPU đổi màu NV12→BGRA trong gate (`gpu_nv12_convert_produces_expected_colors`)
+  xanh trên máy này.
+- Máy phụ (Dell Vostro 3520) không truy cập được từ máy phát triển (HTTP 17890
+  timeout, ping không hồi lúc kiểm tra), nên chưa xác định được nó đang chạy bản nào
+  và layout texture/DXVA của nó ra sao. Khả năng còn lại: (a) máy phụ chưa lên
+  v0.2.55 — bản cũ đọc UV từ `DepthPitch` ra vùng nhớ rác vẫn "vẽ" được và báo thành
+  công nhưng hình xanh; (b) driver DXVA ở máy phụ trả texture/pitch khác chuẩn.
+
+**Quyết định:**
+1. `download_nv12` (`crates/platform/src/decode.rs`): nếu texture không phải
+   `DXGI_FORMAT_NV12` thì báo lỗi `TS-DEC-136` thay vì chép bậy theo NV12.
+2. Trước vòng chép, kiểm tra byte cuối định đọc của mặt UV
+   (`uv_offset + (vh/2 - 1) * row_pitch + vw`) phải `<= DepthPitch` (vùng đã `Map`);
+   vượt thì `Unmap` và báo lỗi `TS-DEC-135`. Luồng nhận tự lùi về bộ giải mã phần mềm
+   sau 20 lỗi liên tiếp (D055), thay vì hiển thị hình sai màu/sập tiến trình trên
+   driver lạ.
+3. Không đổi hành vi trên driver chuẩn (đã kiểm chứng loopback cho màu đúng).
+
+**Kiểm chứng:** gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`); loopback DXVA
+trên máy phát triển vẫn cho hình đúng màu. Chưa tự kiểm chứng được máy phụ.
+
+**[CẦN NGƯỜI TEST]** (quan trọng — kiểm tra phiên bản trước):
+1. Nhìn số phiên bản ở góc trên-trái cửa sổ TwinScreen trên máy phụ: phải là
+   **v0.2.56**. Chưa phải thì cập nhật máy phụ trước khi kết luận (bản cũ hơn 0.2.55
+   sẽ cho hình xanh đúng như ảnh đã gửi).
+2. Cả hai máy v0.2.56, kết nối lại như D060. Nếu hình đúng màu thì xong.
+3. Nếu máy phụ là v0.2.56 mà vẫn xanh: ở máy phụ đổi "Bộ giải mã ở máy nhận" sang
+   "Bộ giải mã của Windows (phần mềm...)" rồi kết nối lại và cho biết màu đúng hay
+   vẫn xanh (để tách lỗi DXVA-tải-texture khỏi lỗi vẽ GPU), kèm gửi
+   `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-app.log`
+   từ máy phụ.
