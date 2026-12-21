@@ -854,9 +854,13 @@ impl HwEncodeWorker {
                                 match enc.submit(meta, &nv12) {
                                     Ok(()) => force_idr_next = false,
                                     Err(_) => {
-                                        // Đầu vào bị từ chối: nếu đó cũng là lỗi IDR
-                                        // ép buộc thì giữ cờ cho attempt kế tiếp.
-                                        let _ = submit_keyframe;
+                                        // Đầu vào bị từ chối: khung đã bị lấy khỏi
+                                        // hàng đợi nên yêu cầu IDR (TKRQ) kèm theo
+                                        // phải được giữ lại cho khung kế tiếp,
+                                        // nếu không máy nhận kẹt chờ IDR mãi.
+                                        if submit_keyframe {
+                                            force_idr_next = true;
+                                        }
                                         std::thread::sleep(std::time::Duration::from_millis(2));
                                     }
                                 }

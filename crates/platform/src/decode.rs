@@ -589,6 +589,14 @@ pub struct MfDxvaDecoder {
     _mf: MfGuard,
 }
 
+/// Vị trí mặt UV trong texture NV12 đã Map: ngay sau mặt Y
+/// (`row_pitch * chiều cao texture`). Tách thành hàm thuần để test được
+/// mà không cần GPU — trước đây mốc này lấy nhầm `DepthPitch` (tổng cả
+/// Y+UV) khiến vòng chép đọc tràn vùng đã Map và sập tiến trình nhận.
+fn nv12_uv_offset(row_pitch: usize, texture_height: u32) -> usize {
+    row_pitch * texture_height as usize
+}
+
 impl MfDxvaDecoder {
     pub fn new() -> BackendResult<Self> {
         Self::new_inner()
@@ -742,12 +750,12 @@ impl MfDxvaDecoder {
         let vh = self.height.min(desc.Height);
         let mut out = vec![0u8; (vw as usize) * (vh as usize) * 3 / 2];
         let row_pitch = mapped.RowPitch as usize;
-        let depth = mapped.DepthPitch as usize;
-        let uv_offset = if depth >= row_pitch * desc.Height as usize && depth > 0 {
-            depth
-        } else {
-            row_pitch * desc.Height as usize
-        };
+        // Mặt UV bắt đầu ngay sau mặt Y: `row_pitch * chiều cao texture`.
+        // KHÔNG dùng `DepthPitch`: đó là tổng kích thước cả mặt Y lẫn UV
+        // (vd texture 1920x1088: DepthPitch = 1920*1088*3/2), lấy nó làm
+        // mốc đọc UV sẽ đọc tràn ra ngoài vùng đã Map và sập tiến trình
+        // (access violation 0xC0000005 ở máy nhận, đo thật bằng loopback).
+        let uv_offset = nv12_uv_offset(row_pitch, desc.Height);
         let src = mapped.pData as *const u8;
         if !src.is_null() && row_pitch >= vw as usize {
             let (y_dst, uv_dst) = out.split_at_mut((vw as usize) * (vh as usize));
@@ -1039,6 +1047,18 @@ mod hw_decoder_bench {
             Some(0),
             "phai xuat ngay khung dau (0 khung dem)"
         );
+    }
+
+    /// Mốc UV phải là ngay sau mặt Y (`row_pitch * height`), KHÔNG phải
+    /// `DepthPitch` (tổng Y+UV). Lấy nhầm DepthPitch từng làm tiến trình
+    /// nhận sập bằng access violation khi chép mặt UV (đo thật loopback).
+    #[test]
+    fn uv_offset_is_right_after_y_plane() {
+        // Texture 1920x1088, row_pitch 1920: mặt Y chiếm 1920*1088 byte;
+        // DepthPitch (tổng) là 1920*1088*3/2 — mốc đúng phải nhỏ hơn thế.
+        assert_eq!(nv12_uv_offset(1920, 1088), 1920 * 1088);
+        assert_eq!(nv12_uv_offset(2048, 1080), 2048 * 1080);
+        assert_eq!(nv12_uv_offset(1920, 0), 0);
     }
 
     /// Bộ giải mã mặc định của giao diện phải chọn đường GPU khi máy có DXVA.

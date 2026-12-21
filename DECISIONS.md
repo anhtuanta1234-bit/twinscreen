@@ -1679,3 +1679,59 @@ XANH`). Chưa tự kiểm chứng được hai máy.
    Kết nối thành công (nhận TSAK) trong vài giây.
 3. Nếu vẫn lỗi, gửi `%TEMP%\TwinScreen-encoder.log` (máy chính) và
    `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` (máy phụ).
+
+## D060 — Sửa mốc mặt UV trong `download_nv12` lấy nhầm `DepthPitch`: tiến trình nhận DXVA sập access violation ở khung đầu (v0.2.55)
+
+**Hiện tượng người dùng báo (v0.2.54):** "vẫn không nhận được ở máy phụ và khi bấm kết nối
+ở máy chính thì tự máy chính nhận luôn, máy phụ không thấy". Log máy chính xác nhận phiên
+gửi tới `192.168.1.170:9999` đúng màn hình ảo `(1920,0)`, nhận `TKRQ` nhưng không có `TSAK`;
+không có phiên nghe (cổng 9999) thật nào trên máy chính trong `TwinScreen-decode.log`, và
+đường gửi/nghe trong UI + backend tách bạch theo radio vai trò — không có bằng chứng máy
+chính tự mở phiên nhận khi bấm Kết nối ở vai trò máy gửi.
+
+**Bằng chứng đo thật trên máy phát triển (loopback một máy, `--net-recv --low-latency` +
+`--net-send 127.0.0.1:19999` bằng exe v0.2.54):**
+- Tiến trình nhận DXVA chết với mã `0xC0000005` (access violation) ngay sau gói đầu;
+  bằng bộ giải mã phần mềm của Windows thì cùng phiên loopback giải mã/vẽ được 102 khung
+  và có `TSAK`.
+- Cắm mốc ghi log tạm vào `MfDxvaDecoder` xác định điểm sập: sau `download Map done`
+  (texture 1920x1088, row_pitch 1920, DepthPitch 3133440), chết trong vòng chép mặt UV.
+- Nguyên nhân: `download_nv12` đặt `uv_offset = DepthPitch` khi đủ điều kiện. Nhưng
+  `DepthPitch` là tổng kích thước cả mặt Y lẫn UV của cấp mip
+  (1920*1088*3/2 = 3133440), không phải điểm bắt đầu mặt UV (phải là
+  `row_pitch * chiều cao texture` = 1920*1088). Vòng chép UV đọc từ offset 3133440
+  tới ~4,17 MB, tràn ra ngoài vùng bộ nhớ đã `Map` (~3,13 MB) → sập tiến trình.
+  Test bench cũ không bắt được vì tiến trình test đọc tràn nhưng chưa chạm trang
+  không hợp lệ (đã kiểm chứng bộ giải mã DXVA giải mã đúng 60/60 gói nhiễu 400 KB
+  khi đọc trực tiếp — crash chỉ lộ khi chép UV trong tiến trình app).
+- Hệ quả ở máy phụ: tiến trình nhận có thể chết/sập ngay khung đầu khi tải khung DXVA
+  về RAM → không vẽ được hình, không gửi `TSAK`, máy chính kẹt ở "đã nhận gói, xin IDR
+  nhưng chưa xác nhận vẽ được hình". Tuỳ driver/máy, vùng nhớ sau bản đồ có thể đọc
+  được rác thay vì sập, nên biểu hiện có thể khác nhau giữa hai máy.
+
+**Quyết định:**
+1. Tách hàm thuần `nv12_uv_offset(row_pitch, texture_height) = row_pitch * texture_height`
+   trong `crates/platform/src/decode.rs`, dùng làm mốc mặt UV; xoá nhánh rẽ `DepthPitch`.
+   Thêm unit test `uv_offset_is_right_after_y_plane`.
+2. `HwEncodeWorker`: khi `enc.submit` trả `Err`, nếu khung bị từ chối có
+   `keyframe = true` thì giữ `force_idr_next = true` cho khung kế tiếp (trước đây
+   `let _ = submit_keyframe;` làm mất yêu cầu IDR từ `TKRQ`).
+3. Không đổi giao thức/PIN/cấu hình mặc định (DXVA vẫn mặc định, tự lùi phần mềm khi
+   không ra khung như D055).
+
+**Kiểm chứng:** loopback DXVA trên máy phát triển sau sửa: nhận 120 khung, giải mã 120,
+đã vẽ 120, có `TSAK`, cả hai tiến trình thoát mã 0 (trước sửa: sập `0xC0000005`).
+Loopback bằng bộ giải mã phần mềm vẫn chạy như trước. Gate
+`tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`). Chưa tự kiểm chứng được hai máy thật.
+
+**[CẦN NGƯỜI TEST]** trên máy chính + máy phụ (cả hai dùng v0.2.55):
+1. Cập nhật cả hai máy lên v0.2.55. Máy phụ: chọn "Máy nhận (màn hình mở rộng)", bấm
+   Kết nối trước, nhớ PIN đang hiện ở ô "Mã PIN của máy này" (đổi mỗi lần mở app).
+2. Máy chính: chọn "Máy gửi (màn hình chính)" (radio nằm NGAY DƯỚI nút Kết nối — nếu
+   đang chọn "Máy nhận" thì bấm Kết nối sẽ mở phiên nghe ngay trên máy chính, đúng
+   hiện tượng "máy chính tự nhận"), nhập IP máy phụ + PIN của máy phụ, cổng 9999,
+   tường lửa cho phép UDP 9999 và 10000 ở cả hai máy.
+3. Cửa sổ hình ở máy phụ phải hiện màn hình mở rộng trong vài giây và máy chính báo
+   "Kết nối thành công".
+4. Nếu vẫn lỗi, gửi `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` +
+   `TwinScreen-app.log` (máy phụ) và `TwinScreen-encoder.log` (máy chính).
