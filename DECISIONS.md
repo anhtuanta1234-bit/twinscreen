@@ -2100,3 +2100,52 @@ v0.2.61 rồi kiểm:
    log cả hai máy ở `%TEMP%` (`TwinScreen-capture.log`, `TwinScreen-encoder.log`,
    `TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-input.log`) kèm mô tả
    đang làm gì và version hai máy.
+
+## D067 — v0.2.62: con trỏ máy phụ đúng kích thước hiển thị và đúng màu như máy chính
+
+1. **Đính chính D041 (nguyên nhân gốc):** `GetCursorInfo`/`CopyIcon`/`GetIconInfo` +
+   `GetDIBits` chỉ trả bitmap gốc 32×32 không màu (ví dụ `aero_arrow.cur`). Trên máy
+   chính đang bật con trỏ lớn (`HKCU\Control Panel\Cursors\CursorBaseSize = 80`,
+   `Accessibility\CursorSize = 4`, DPI 96 → hiển thị thật 80 px) và màu con trỏ tùy chỉnh
+   (`Accessibility\CursorColor = 0x0000BFFF`, dạng COLORREF `0x00BBGGRR`). Windows tự
+   phóng và tô màu lúc hiển thị, nên ảnh 32×32 gửi sang máy phụ bị nhỏ và mất màu.
+2. **Đo lại trên máy dev:** DXGI Desktop Duplication `GetFramePointerShape` trả shape
+   80×80 (nội dung 32×48) và `DrawIconEx` với handle hệ thống ở `cx=cy=80` cũng ra
+   đúng vùng 32×48 — khớp cỡ hiển thị thật. Ảnh chụp màn hình bằng
+   Windows.Graphics.Capture (diag tạm, đã gỡ) xác nhận bbox con trỏ 32×48 tại cỡ 80.
+   Con trỏ tùy chỉnh 48×48 do app tạo được DDA trả lại đúng 48×48 (Windows không tự
+   phóng thêm HCURSOR của app), nên máy nhận chỉ cần dựng đúng ảnh đã phóng.
+3. **Cách làm mới (`crates/app/src/main.rs`):**
+   - `cursor_display_size()`: đọc `CursorBaseSize` (8..=512, thiếu thì `SM_CXCURSOR`)
+     nhân DPI/96 → cỡ pixel thật đang hiển thị.
+   - `render_cursor_on_color()`: vẽ `HCURSOR` bằng `DrawIconEx(DI_NORMAL)` ở cỡ thật lên
+     hai nền đen và trắng; `derive_cursor_bgra()` suy alpha + màu thẳng BGRA chính xác
+     (`A = 255 - (O_trang - O_den)`, `C = O_den * 255 / A`) — giữ khử răng cưa, viền,
+     bóng đổ như Windows đang vẽ.
+   - `cursor_custom_color()` + `apply_cursor_color()`: đọc `CursorColor` (bỏ qua
+     0/trắng), tô phần sáng theo màu COLORREF, giữ viền tối và alpha.
+   - Hotspot đổi theo tỉ lệ `scale_hotspot()`; ảnh 80×80 gửi qua `TSC2` (chia mảnh như
+     cũ, không đổi giao thức). Máy nhận vẫn nhân `client_w / frame_w` như mọi hình khác
+     nên con trỏ có cùng tỉ lệ với màn hình máy chính.
+4. **Test:** thêm `cursor_color_tests` (suy màu/alpha từ hai nền, tô màu COLORREF giữ
+   alpha, đổi hotspot); các test `cursor_render_*`/`cursor_icon_*` cũ vẫn xanh.
+5. **Giao diện:** ghi chú mục con trỏ cập nhật đúng cỡ/màu; version v0.2.62.
+6. **Chưa tự kiểm chứng được:** hình con trỏ thật trên máy phụ, cách Windows áp
+   `CursorColor` lên HCURSOR app tạo và màu thực tế người dùng chọn (đang đọc theo
+   COLORREF) — đánh dấu **[CẦN NGƯỜI TEST]**; nếu màu sai chỉ cần đổi cách giải mã
+   `CursorColor` trong `apply_cursor_color`.
+
+7. **Đo thật (loopback một máy 1920×1080, DXVA, `--low-latency`):** máy gửi
+   `sent_frames=120, sent_packets=1757`; máy nhận `raw=2448; hop_le=1757; sai_khoa=0;
+   sai_dinh_dang=0; ghep=120; giai_ma=120; da_ve=120`; độ trễ máy nhận trung bình
+   5,8 ms, gần nhất 5,4 ms; giải mã trung bình 5,5 ms, cao nhất 22,7 ms; phản hồi
+   `mat_goi=0‰ hang_doi=0 bo=0`; không có log `dieu tiet`. Gate
+   `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, v0.2.62).
+
+**[CẦN NGƯỜI TEST]** — cập nhật **cả hai máy** lên v0.2.62 rồi kiểm:
+1. Con trỏ mũi tên/bàn tay/chữ I trên máy phụ to đúng cỡ như máy chính (máy chính
+   đang đặt cỡ lớn) và đúng màu con trỏ đang thấy trên máy chính.
+2. Khi thu nhỏ/phóng to cửa sổ hình, con trỏ vẫn đúng tỉ lệ; chỉ một con trỏ; ẩn/hiện
+   theo máy chính.
+3. Rê/bấm/kéo/cuộn/gõ phím vẫn phản hồi đúng. Nếu còn lệch, gửi ảnh chụp màn hình hai
+   bên + log `%TEMP%\TwinScreen-*.log` cả hai máy kèm version.

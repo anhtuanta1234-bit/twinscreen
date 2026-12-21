@@ -27,10 +27,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, HMENU, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    RegisterClassW, SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYCURSOR, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1827,17 +1827,196 @@ struct CursorImage {
     bgra: Vec<u8>,
 }
 
-/// Trích hình con trỏ hiện tại từ một `HCURSOR`: sao chép icon, đọc bitmap màu
-/// 32bpp (kèm alpha của con trỏ màu); với con trỏ đơn sắc thì dựng từ mặt nạ AND/XOR.
-/// Giữ NGUYÊN màu/alpha gốc của máy chính — không tô lại, để con trỏ ở máy phụ
-/// đúng là con trỏ của máy chính.
+/// Đọc một giá trị DWORD trong `HKCU` (không ghi log/không ném lỗi).
+fn reg_dword_hkcu(subkey: &str, value: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    fn wide(s: &str) -> Vec<u16> {
+        let mut v: Vec<u16> = s.encode_utf16().collect();
+        v.push(0);
+        v
+    }
+    let sk = wide(subkey);
+    let va = wide(value);
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let st = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::PCWSTR(sk.as_ptr()),
+            windows::core::PCWSTR(va.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if st.0 == 0 && size == 4 {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// Cỡ con trỏ THẬT đang hiển thị trên máy chính (pixel): Windows 11 phóng con
+/// trỏ hệ thống theo `Control Panel\Cursors\CursorBaseSize` và tỉ lệ DPI, trong
+/// khi bitmap gốc `GetCursorInfo` vẫn chỉ 32×32. Bỏ qua giá trị vô lý; thiếu thì
+/// quay về `SM_CXCURSOR`.
+fn cursor_display_size() -> u32 {
+    let base = reg_dword_hkcu("Control Panel\\Cursors", "CursorBaseSize")
+        .filter(|v| (8..=512).contains(v))
+        .unwrap_or_else(|| unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(8) as u32);
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    ((base as f64) * (dpi as f64) / 96.0)
+        .round()
+        .clamp(8.0, 512.0) as u32
+}
+
+/// Màu con trỏ tùy chỉnh của Windows 11 (COLORREF `0x00BBGGRR`), nếu người
+/// dùng có đặt màu khác trắng mặc định. Trắng/0/thiếu khóa = không tô.
+fn cursor_custom_color() -> Option<u32> {
+    let c = reg_dword_hkcu("Software\\Microsoft\\Accessibility", "CursorColor")? & 0x00FF_FFFF;
+    if c == 0 || c == 0x00FF_FFFF {
+        None
+    } else {
+        Some(c)
+    }
+}
+
+/// Vẽ `HCURSOR` lên nền đặc `(B,G,R)` ở đúng cỡ hiển thị, trả ảnh BGRA
+/// top-down. Dùng GDI `DrawIconEx` để Windows tự nội suy đúng như con trỏ thật
+/// (kể cả con trỏ đơn sắc/AND-XOR hay con trỏ màu 32bpp).
+fn render_cursor_on_color(
+    hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+    size: u32,
+    bg: [u8; 3],
+) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+
+    let d = size as i32;
+    let hdc = unsafe { GetDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: d,
+            biHeight: -d,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: size * size * 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = match unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+        Ok(b) if !bits.is_null() => b,
+        Ok(b) => {
+            unsafe {
+                let _ = DeleteObject(b);
+                let _ = ReleaseDC(None, hdc);
+            }
+            return None;
+        }
+        Err(_) => {
+            let _ = unsafe { ReleaseDC(None, hdc) };
+            return None;
+        }
+    };
+    let len = (size as usize) * (size as usize) * 4;
+    let px = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), len) };
+    for p in px.as_chunks_mut::<4>().0 {
+        p[0] = bg[0];
+        p[1] = bg[1];
+        p[2] = bg[2];
+        p[3] = 255;
+    }
+    let memdc = unsafe { CreateCompatibleDC(hdc) };
+    if memdc.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(bmp);
+            let _ = ReleaseDC(None, hdc);
+        }
+        return None;
+    }
+    let old = unsafe { SelectObject(memdc, bmp) };
+    let ok = unsafe { DrawIconEx(memdc, 0, 0, hcursor, d, d, 0, None, DI_NORMAL) }.is_ok();
+    unsafe {
+        let _ = SelectObject(memdc, old);
+        let _ = DeleteDC(memdc);
+    }
+    let out = px.to_vec();
+    unsafe {
+        let _ = DeleteObject(bmp);
+        let _ = ReleaseDC(None, hdc);
+    }
+    ok.then_some(out)
+}
+
+/// Từ hai ảnh vẽ trên nền đen và trắng suy ra BGRA thẳng (màu gốc + alpha):
+/// `O_den = C * (A/255)`, `O_trang - O_den = 255 - A`. Nhờ vậy con trỏ ở máy
+/// phụ giữ đúng màu và độ mượt mà Windows đang vẽ ở máy chính.
+fn derive_cursor_bgra(black: &[u8], white: &[u8]) -> Vec<u8> {
+    let n = black.len().min(white.len()) / 4;
+    let mut out = vec![0u8; n * 4];
+    for i in 0..n {
+        let p = i * 4;
+        let diff = ((white[p] as f32 - black[p] as f32)
+            + (white[p + 1] as f32 - black[p + 1] as f32)
+            + (white[p + 2] as f32 - black[p + 2] as f32))
+            / 3.0;
+        let a = (255.0 - diff).round().clamp(0.0, 255.0) as u8;
+        if a == 0 {
+            continue;
+        }
+        let k = 255.0 / a as f32;
+        for c in 0..3 {
+            out[p + c] = ((black[p + c] as f32 * k).round()).clamp(0.0, 255.0) as u8;
+        }
+        out[p + 3] = a;
+    }
+    out
+}
+
+/// Tô màu con trỏ theo màu tùy chỉnh của Windows 11: phần trắng (sáng) thành
+/// `color_rgb` (COLORREF), phần đen/viền giữ tối, alpha giữ nguyên.
+fn apply_cursor_color(bgra: &mut [u8], color_rgb: u32) {
+    let r = color_rgb & 0xFF;
+    let g = (color_rgb >> 8) & 0xFF;
+    let b = (color_rgb >> 16) & 0xFF;
+    for p in bgra.as_chunks_mut::<4>().0 {
+        if p[3] == 0 {
+            continue;
+        }
+        let lum =
+            ((p[2] as u32 * 299 + p[1] as u32 * 587 + p[0] as u32 * 114 + 500) / 1000).min(255);
+        p[0] = ((b * lum + 127) / 255) as u8;
+        p[1] = ((g * lum + 127) / 255) as u8;
+        p[2] = ((r * lum + 127) / 255) as u8;
+    }
+}
+
+fn scale_hotspot(v: u32, from: u32, to: u32) -> u16 {
+    let from = from.max(1) as u64;
+    let to = to.max(1) as u64;
+    (((v as u64 * to + from / 2) / from).min(to - 1)) as u16
+}
+
+/// Trích hình con trỏ hiện tại từ một `HCURSOR` ở ĐÚNG cỡ đang hiển thị trên
+/// máy chính (kể cả phóng to theo thiết lập Windows / DPI) và đúng màu (kể cả
+/// màu con trỏ tùy chỉnh của Windows 11). Nhờ vậy máy phụ hiện con trỏ cùng
+/// kích thước, cùng màu, cùng độ nét như máy chính.
 fn extract_cursor_image(
     hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
 ) -> Option<CursorImage> {
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-        DeleteObject, GetDIBits, GetObjectW,
-    };
+    use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
     use windows::Win32::UI::WindowsAndMessaging::{CopyIcon, DestroyIcon, GetIconInfo, ICONINFO};
 
     if hcursor.0.is_null() {
@@ -1849,229 +2028,66 @@ fn extract_cursor_image(
         let _ = unsafe { DestroyIcon(icon) };
         return None;
     }
-    let hx = info.xHotspot.min(u16::MAX as u32) as u16;
-    let hy = info.yHotspot.min(u16::MAX as u32) as u16;
-
-    // Đọc mặt nạ AND/XOR 1bpp để suy alpha khi bitmap màu thiếu kênh alpha.
-    let read_mask = |hbmp: windows::Win32::Graphics::Gdi::HBITMAP, w: u32, h: u32| -> Vec<u8> {
-        let mut bm = BITMAP::default();
-        if unsafe {
-            GetObjectW(
-                hbmp,
-                std::mem::size_of::<BITMAP>() as i32,
-                Some(&mut bm as *mut _ as *mut _),
-            )
-        } == 0
-        {
-            return Vec::new();
-        }
-        let mw = bm.bmWidth.max(0) as u32;
-        let mh = bm.bmHeight.max(0) as u32;
-        if mw == 0 || mh == 0 {
-            return Vec::new();
-        }
-        let stride = (mw.div_ceil(32) * 4) as usize;
-        let mut bits = vec![0u8; stride * mh as usize];
-        let dc = unsafe { CreateCompatibleDC(None) };
-        if dc.is_invalid() {
-            return Vec::new();
-        }
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: mw as i32,
-                biHeight: mh as i32,
-                biPlanes: 1,
-                biBitCount: 1,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let _ = unsafe {
-            GetDIBits(
-                dc,
-                hbmp,
-                0,
-                mh,
-                Some(bits.as_mut_ptr().cast()),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        };
-        let _ = unsafe { DeleteDC(dc) };
-        let _ = w;
-        let _ = h;
-        bits
-    };
-
-    let mut result: Option<CursorImage> = None;
+    let mut raw_w = 0u32;
+    let mut raw_h = 0u32;
     if !info.hbmColor.is_invalid() {
         let mut bm = BITMAP::default();
-        let got = unsafe {
+        if unsafe {
             GetObjectW(
                 info.hbmColor,
                 std::mem::size_of::<BITMAP>() as i32,
                 Some(&mut bm as *mut _ as *mut _),
             )
-        };
-        if got != 0 {
-            let w = bm.bmWidth.unsigned_abs();
-            let h = bm.bmHeight.unsigned_abs();
-            if w > 0 && h > 0 && w <= 256 && h <= 256 {
-                let dc = unsafe { CreateCompatibleDC(None) };
-                if !dc.is_invalid() {
-                    let mut bgra = vec![0u8; (w * h * 4) as usize];
-                    let mut bmi = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: w as i32,
-                            biHeight: -(h as i32),
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: BI_RGB.0,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    let lines = unsafe {
-                        GetDIBits(
-                            dc,
-                            info.hbmColor,
-                            0,
-                            h,
-                            Some(bgra.as_mut_ptr().cast()),
-                            &mut bmi,
-                            DIB_RGB_COLORS,
-                        )
-                    };
-                    let _ = unsafe { DeleteDC(dc) };
-                    if lines != 0 {
-                        // Nhiều con trỏ màu để alpha = 0 cho vùng minh bạch: lấy
-                        // alpha đó. Còn lại (con trỏ 32bpp thiếu alpha như I-beam
-                        // của ô nhập chữ, hoặc con trỏ đơn sắc kiểu cũ) phải tự
-                        // dựng alpha, nếu không Windows sẽ vẽ cả hình chữ nhật đen.
-                        let any_alpha = bgra.iter().skip(3).step_by(4).any(|&a| a != 0);
-                        if !any_alpha {
-                            let mask = if info.hbmMask.is_invalid() {
-                                Vec::new()
-                            } else {
-                                read_mask(info.hbmMask, w, h)
-                            };
-                            let stride = (w.div_ceil(32) * 4) as usize;
-                            // Mặt nạ AND: bit 1 = trong suốt, bit 0 = vẽ.
-                            // `read_mask` đọc bằng GetDIBits với chiều cao dương
-                            // nên các hàng trong `mask` xếp từ dưới lên; ảnh BGRA ở
-                            // đây xếp từ trên xuống. Phải lật hàng, nếu không mặt
-                            // nạ trong suốt bị lệch làm con trỏ bị cắt/hiện sai hình.
-                            let mask_row = |y: usize| (h as usize - 1 - y) * stride;
-                            let mut mask_opaque = 0usize;
-                            for y in 0..h as usize {
-                                for x in 0..w as usize {
-                                    let byte = mask.get(mask_row(y) + x / 8).copied().unwrap_or(0);
-                                    if (byte >> (7 - (x % 8))) & 1 == 0 {
-                                        mask_opaque += 1;
-                                    }
-                                }
-                            }
-                            // I-beam và nhiều con trỏ hệ thống có mặt nạ AND toàn 1
-                            // (trong suốt) và hình nằm ở các điểm ảnh khác 0. Khi đó
-                            // lấy chính các điểm ảnh đó làm hình. Màu RGB giữ nguyên
-                            // như máy chính (đen/trắng đúng như con trỏ gốc).
-                            let use_mask = mask_opaque > 0;
-                            for y in 0..h as usize {
-                                for x in 0..w as usize {
-                                    let p = (y * w as usize + x) * 4;
-                                    let opaque = if use_mask {
-                                        let byte =
-                                            mask.get(mask_row(y) + x / 8).copied().unwrap_or(0);
-                                        (byte >> (7 - (x % 8))) & 1 == 0
-                                    } else {
-                                        bgra[p] != 0 || bgra[p + 1] != 0 || bgra[p + 2] != 0
-                                    };
-                                    bgra[p + 3] = if opaque { 255 } else { 0 };
-                                }
-                            }
-                        }
-                        result = Some(CursorImage {
-                            w: w as u16,
-                            h: h as u16,
-                            hx,
-                            hy,
-                            bgra,
-                        });
-                    }
-                }
-            }
+        } != 0
+        {
+            raw_w = bm.bmWidth.unsigned_abs();
+            raw_h = bm.bmHeight.unsigned_abs();
         }
     }
-    // Con trỏ đơn sắc kiểu cũ (một số bộ con trỏ chữ I / con trỏ hệ thống cũ):
-    // `hbmColor` rỗng, `hbmMask` cao gấp đôi ảnh — nửa trên là mặt nạ AND, nửa
-    // dưới là XOR. Trước đây nhánh này trả None nên máy nhận không bao giờ có
-    // hình, hoặc chỉ thấy mũi tên mặc định. Dựng mặt nạ alpha từ cả hai nửa
-    // (bit AND=0 hoặc XOR=1 là điểm vẽ).
-    if info.hbmColor.is_invalid() && !info.hbmMask.is_invalid() {
+    if raw_w == 0 && !info.hbmMask.is_invalid() {
         let mut bm = BITMAP::default();
-        let got = unsafe {
+        if unsafe {
             GetObjectW(
                 info.hbmMask,
                 std::mem::size_of::<BITMAP>() as i32,
                 Some(&mut bm as *mut _ as *mut _),
             )
-        };
-        if got != 0 {
-            let w = bm.bmWidth.unsigned_abs();
-            let mh = bm.bmHeight.unsigned_abs();
-            if w > 0 && mh >= 2 && mh.is_multiple_of(2) && w <= 256 && mh <= 512 {
-                let h = mh / 2;
-                let bits = read_mask(info.hbmMask, w, mh);
-                let stride = (w.div_ceil(32) * 4) as usize;
-                let bit_at = |x: u32, row: u32| -> bool {
-                    // GetDIBits với chiều cao dương trả các hàng từ dưới lên.
-                    let src_row = (mh - 1 - row) as usize;
-                    let byte = bits
-                        .get(src_row * stride + (x / 8) as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    ((byte >> (7 - (x % 8))) & 1) != 0
-                };
-                let mut bgra = vec![0u8; (w * h * 4) as usize];
-                for y in 0..h {
-                    for x in 0..w {
-                        let and_bit = bit_at(x, y);
-                        let xor_bit = bit_at(x, y + h);
-                        // AND=1,XOR=0: trong suốt (giữ nền). AND=0,XOR=0: đen.
-                        // AND=0,XOR=1: trắng. AND=1,XOR=1 (đảo màu nền): xấp xỉ
-                        // bằng trắng để vẫn nhìn thấy con trỏ.
-                        let (r, g, b, a) = match (and_bit, xor_bit) {
-                            (true, false) => (0u8, 0u8, 0u8, 0u8),
-                            (false, false) => (0, 0, 0, 255),
-                            _ => (255, 255, 255, 255),
-                        };
-                        if a != 0 {
-                            let p = ((y * w + x) * 4) as usize;
-                            bgra[p..p + 4].copy_from_slice(&[b, g, r, a]);
-                        }
-                    }
-                }
-                result = Some(CursorImage {
-                    w: w as u16,
-                    h: h as u16,
-                    hx,
-                    hy,
-                    bgra,
-                });
-            }
+        } != 0
+        {
+            raw_w = bm.bmWidth.unsigned_abs();
+            raw_h = bm.bmHeight.unsigned_abs() / 2;
         }
     }
+    let hx = info.xHotspot;
+    let hy = info.yHotspot;
     if !info.hbmMask.is_invalid() {
-        let _ = unsafe { DeleteObject(info.hbmMask) };
+        let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(info.hbmMask) };
     }
     if !info.hbmColor.is_invalid() {
-        let _ = unsafe { DeleteObject(info.hbmColor) };
+        let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(info.hbmColor) };
     }
+    if raw_w == 0 || raw_h == 0 {
+        raw_w = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(1) as u32;
+        raw_h = unsafe { GetSystemMetrics(SM_CYCURSOR) }.max(1) as u32;
+    }
+    let size = cursor_display_size();
+    let black = render_cursor_on_color(hcursor, size, [0, 0, 0]);
+    let white = render_cursor_on_color(hcursor, size, [255, 255, 255]);
     let _ = unsafe { DestroyIcon(icon) };
-    result
+    let (Some(black), Some(white)) = (black, white) else {
+        return None;
+    };
+    let mut bgra = derive_cursor_bgra(&black, &white);
+    if let Some(color) = cursor_custom_color() {
+        apply_cursor_color(&mut bgra, color);
+    }
+    Some(CursorImage {
+        w: size as u16,
+        h: size as u16,
+        hx: scale_hotspot(hx, raw_w, size),
+        hy: scale_hotspot(hy, raw_h, size),
+        bgra,
+    })
 }
 
 /// Gửi ảnh con trỏ `TSC2` chia mảnh (mỗi mảnh ≤ 1000 byte để vừa MTU) tới các
@@ -3615,5 +3631,48 @@ mod link_tests {
         assert!(!idle_expired(0, Duration::from_secs(86_400)));
         assert!(!idle_expired(30, Duration::from_secs(29)));
         assert!(idle_expired(30, Duration::from_secs(31)));
+    }
+}
+
+#[cfg(test)]
+mod cursor_color_tests {
+    use super::{apply_cursor_color, derive_cursor_bgra, scale_hotspot};
+
+    /// Hai nền đen/trắng phải suy lại đúng màu thẳng + alpha của con trỏ:
+    /// trắng đục trên nền đen ra trắng/đen, trắng mờ alpha 128 ra xám 128,
+    /// và alpha 0 giữ trong suốt.
+    #[test]
+    fn derive_cursor_bgra_recovers_color_and_alpha() {
+        let black = [255u8, 255, 255, 0, 128, 128, 128, 0, 0, 0, 0, 0];
+        let white = [255u8, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0];
+        let out = derive_cursor_bgra(&black, &white);
+        assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+        // trắng alpha ~128: màu gần 255, alpha 128
+        assert!(out[4] >= 250 && out[5] >= 250 && out[6] >= 250);
+        assert!((126..=128).contains(&out[7]));
+        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+    }
+
+    /// Màu tùy chỉnh theo COLORREF `0x00BBGGRR`: phần trắng thành đúng màu,
+    /// phần đen vẫn đen, alpha không đổi.
+    #[test]
+    fn apply_cursor_color_uses_colorref_and_keeps_alpha() {
+        let mut px = vec![
+            255, 255, 255, 255, // trắng đục -> thành màu
+            0, 0, 0, 255, // đen -> vẫn đen
+            255, 255, 255, 0, // trong suốt -> giữ nguyên
+        ];
+        apply_cursor_color(&mut px, 0x0000_BFFF); // R=255, G=191, B=0
+        assert_eq!(&px[0..4], &[0, 191, 255, 255]);
+        assert_eq!(&px[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&px[8..12], &[255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn scale_hotspot_scales_and_clamps() {
+        assert_eq!(scale_hotspot(0, 32, 80), 0);
+        assert_eq!(scale_hotspot(16, 32, 80), 40);
+        assert_eq!(scale_hotspot(31, 32, 80), 78);
+        assert_eq!(scale_hotspot(999, 32, 80), 79);
     }
 }
