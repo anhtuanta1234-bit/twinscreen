@@ -1,0 +1,378 @@
+//! Phản hồi của máy nhận (`TSFB`) và bộ điều tiết bitrate/fps phía máy gửi.
+//!
+//! Máy nhận gửi mỗi ~0,5 giây: mất gói (‰), hàng đợi giải mã, số khung bị bỏ,
+//! khung ghép được/giải mã/vẽ và fps vẽ. Máy gửi hạ bitrate/fps khi mất gói
+//! hoặc hàng đợi tràn, nâng lại từ từ khi mạng êm. Toàn bộ logic thuần, không
+//! gọi Windows API, để test được.
+
+use std::collections::{HashMap, HashSet};
+
+pub const FEEDBACK_MAGIC: &[u8; 4] = b"TSFB";
+pub const FEEDBACK_VERSION: u8 = 1;
+/// Kích thước gói TSFB cố định (byte).
+pub const FEEDBACK_LEN: usize = 28;
+
+/// Số liệu máy nhận gửi ngược cho máy gửi trong một khoảng ~0,5 giây.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecvFeedback {
+    /// Tỉ lệ mất mảnh UDP trong khoảng, phần nghìn (0..=1000).
+    pub loss_permille: u16,
+    /// Số access unit đang chờ giải mã lúc gửi.
+    pub queue_len: u16,
+    /// Số access unit bị bỏ do hàng đợi đầy trong khoảng.
+    pub queue_drops: u16,
+    /// Số khung ghép đủ mảnh trong khoảng.
+    pub frames_ok: u32,
+    /// Số khung giải mã được trong khoảng.
+    pub decoded: u32,
+    /// Số khung vẽ ra cửa sổ trong khoảng.
+    pub displayed: u32,
+    /// Fps vẽ quy đổi ×10 (600 = 60,0 fps).
+    pub fps_x10: u16,
+}
+
+/// Mã hoá phản hồi thành 28 byte little-endian.
+pub fn encode_feedback(fb: &RecvFeedback) -> [u8; FEEDBACK_LEN] {
+    let mut out = [0u8; FEEDBACK_LEN];
+    out[0..4].copy_from_slice(FEEDBACK_MAGIC);
+    out[4] = FEEDBACK_VERSION;
+    out[6..8].copy_from_slice(&fb.loss_permille.min(1000).to_le_bytes());
+    out[8..10].copy_from_slice(&fb.queue_len.to_le_bytes());
+    out[10..12].copy_from_slice(&fb.queue_drops.to_le_bytes());
+    out[12..16].copy_from_slice(&fb.frames_ok.to_le_bytes());
+    out[16..20].copy_from_slice(&fb.decoded.to_le_bytes());
+    out[20..24].copy_from_slice(&fb.displayed.to_le_bytes());
+    out[24..26].copy_from_slice(&fb.fps_x10.to_le_bytes());
+    out
+}
+
+/// Đọc gói phản hồi. Trả `None` nếu sai magic/phiên bản/độ dài.
+pub fn decode_feedback(buf: &[u8]) -> Option<RecvFeedback> {
+    if buf.len() < FEEDBACK_LEN || &buf[0..4] != FEEDBACK_MAGIC || buf[4] != FEEDBACK_VERSION {
+        return None;
+    }
+    let loss = u16::from_le_bytes([buf[6], buf[7]]).min(1000);
+    Some(RecvFeedback {
+        loss_permille: loss,
+        queue_len: u16::from_le_bytes([buf[8], buf[9]]),
+        queue_drops: u16::from_le_bytes([buf[10], buf[11]]),
+        frames_ok: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+        decoded: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+        displayed: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        fps_x10: u16::from_le_bytes([buf[24], buf[25]]),
+    })
+}
+
+/// Kết quả một cửa sổ đo mất mảnh UDP (0,5 giây).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LossSample {
+    /// Mất gói phần nghìn (0..=1000).
+    pub loss_permille: u16,
+    /// Số `frame_id` khác nhau có ít nhất một mảnh tới trong cửa sổ.
+    pub frames_seen: u32,
+    /// Số mảnh UDP duy nhất đã nhận (không tính gói trùng).
+    pub packets_received: u32,
+    /// Tổng số mảnh đáng lẽ phải nhận của các khung đã thấy.
+    pub packets_expected: u32,
+}
+
+/// Cửa sổ đo mất gói phía máy nhận: dựa trên `frag_count` trong header gói
+/// (không cần biết kích thước khung), bỏ gói trùng, tính cả khung chỉ tới một
+/// phần. Khung mất sạch (không gói nào tới) không xuất hiện trong cửa sổ này;
+/// số khung ghép được (`frames_ok`) bù cho phần đó ở máy gửi.
+#[derive(Debug, Default)]
+pub struct PacketLossWindow {
+    frames: HashMap<u32, (u16, HashSet<u16>)>,
+    newest_frame: u32,
+}
+
+impl PacketLossWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ghi nhận một gói video đã giải mã thành công (trước khi ráp mảnh).
+    pub fn on_packet(&mut self, frame_id: u32, frag_index: u16, frag_count: u16) {
+        if frag_count == 0 || frag_index >= frag_count {
+            return;
+        }
+        if frame_id > self.newest_frame {
+            self.newest_frame = frame_id;
+        }
+        let entry = self
+            .frames
+            .entry(frame_id)
+            .or_insert_with(|| (frag_count, HashSet::new()));
+        entry.1.insert(frag_index);
+    }
+
+    /// Lấy số liệu cửa sổ hiện tại. Khung đã đủ mảnh hoặc đã quá 2 khung
+    /// (chắc chắn mất mảnh) được chốt; khung còn đang bay ngang mép cửa sổ
+    /// được giữ lại cho cửa sổ kế tiếp để không bị tính thiếu mảnh oan.
+    pub fn take(&mut self) -> LossSample {
+        let mut expected = 0u32;
+        let mut received = 0u32;
+        let mut done = 0u32;
+        let newest = self.newest_frame;
+        self.frames.retain(|&id, (count, got)| {
+            let complete = got.len() == usize::from(*count);
+            let finalize = complete || newest.saturating_sub(id) >= 2;
+            if finalize {
+                expected = expected.saturating_add(u32::from(*count));
+                received = received.saturating_add(got.len() as u32);
+                done = done.saturating_add(1);
+            }
+            !finalize
+        });
+        let loss = if expected > 0 {
+            (u64::from(expected.saturating_sub(received)) * 1000 / u64::from(expected)) as u16
+        } else {
+            0
+        };
+        LossSample {
+            loss_permille: loss.min(1000),
+            frames_seen: done,
+            packets_received: received,
+            packets_expected: expected,
+        }
+    }
+}
+
+/// Tham số điều tiết bitrate/fps phía máy gửi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveConfig {
+    pub base_bps: u32,
+    pub min_bps: u32,
+    pub base_fps: u32,
+    pub min_fps: u32,
+    /// Mất gói từ mức này (‰) trở lên thì hạ.
+    pub high_loss_permille: u16,
+    /// Mất gói dưới mức này (‰) mới coi là êm.
+    pub low_loss_permille: u16,
+    /// Thời gian êm liên tục trước khi nâng lại.
+    pub stable_ms_before_increase: u32,
+    /// Hàng đợi máy nhận tối đa để coi là êm.
+    pub queue_len_max_for_stable: u16,
+}
+
+impl AdaptiveConfig {
+    /// Cấu hình theo chất lượng người dùng chọn (bitrate/fps gốc).
+    pub fn for_quality(base_bps: u32, base_fps: u32) -> Self {
+        let base_fps = base_fps.max(1);
+        let min_fps = 45.min(base_fps).max(1);
+        Self {
+            base_bps: base_bps.max(1),
+            // Không hạ dưới 25% mức người dùng chọn (và ít nhất 1 Mbps nếu mức gốc cho phép).
+            min_bps: (base_bps / 4).max(1_000_000).min(base_bps.max(1)),
+            base_fps,
+            min_fps,
+            high_loss_permille: 20,
+            low_loss_permille: 5,
+            stable_ms_before_increase: 1500,
+            queue_len_max_for_stable: 1,
+        }
+    }
+}
+
+/// Quyết định sau một lần nhận phản hồi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateDecision {
+    pub bitrate_bps: u32,
+    pub fps: u32,
+    pub bitrate_changed: bool,
+    pub fps_changed: bool,
+}
+
+/// Bộ điều tiết bitrate + fps phía máy gửi.
+pub struct AdaptiveController {
+    cfg: AdaptiveConfig,
+    bps: u32,
+    fps: u32,
+    stable_ms: u32,
+}
+
+impl AdaptiveController {
+    pub fn new(cfg: AdaptiveConfig) -> Self {
+        Self {
+            bps: cfg.base_bps,
+            fps: cfg.base_fps,
+            cfg,
+            stable_ms: 0,
+        }
+    }
+
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bps
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    /// Cập nhật theo phản hồi máy nhận. `interval_ms` là thời gian từ lần
+    /// phản hồi trước (thường ~500 ms).
+    pub fn on_feedback(&mut self, fb: &RecvFeedback, interval_ms: u32) -> RateDecision {
+        let prev_bps = self.bps;
+        let prev_fps = self.fps;
+        let high = fb.loss_permille >= self.cfg.high_loss_permille || fb.queue_drops > 0;
+        if high {
+            self.bps = ((u64::from(self.bps) * 85 / 100) as u32).max(self.cfg.min_bps);
+            let reduced = ((u64::from(self.fps) * 90 / 100) as u32).max(self.cfg.min_fps);
+            self.fps = reduced.min(self.cfg.base_fps);
+            self.stable_ms = 0;
+        } else if fb.loss_permille <= self.cfg.low_loss_permille
+            && fb.queue_drops == 0
+            && fb.queue_len <= self.cfg.queue_len_max_for_stable
+        {
+            self.stable_ms = self.stable_ms.saturating_add(interval_ms.max(1));
+            if self.stable_ms >= self.cfg.stable_ms_before_increase {
+                self.stable_ms = 0;
+                let raised =
+                    ((u64::from(self.bps) * 110 / 100) as u32).max(self.bps.saturating_add(50_000));
+                self.bps = raised.min(self.cfg.base_bps);
+                if self.fps < self.cfg.base_fps {
+                    self.fps = (self.fps + 5).min(self.cfg.base_fps);
+                }
+            }
+        } else {
+            self.stable_ms = 0;
+        }
+        RateDecision {
+            bitrate_bps: self.bps,
+            fps: self.fps,
+            bitrate_changed: self.bps != prev_bps,
+            fps_changed: self.fps != prev_fps,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feedback_roundtrip_and_rejects_bad_packets() {
+        let fb = RecvFeedback {
+            loss_permille: 37,
+            queue_len: 2,
+            queue_drops: 3,
+            frames_ok: 29,
+            decoded: 28,
+            displayed: 27,
+            fps_x10: 598,
+        };
+        let raw = encode_feedback(&fb);
+        assert_eq!(raw.len(), FEEDBACK_LEN);
+        assert_eq!(decode_feedback(&raw), Some(fb));
+        assert!(decode_feedback(&raw[..FEEDBACK_LEN - 1]).is_none());
+        let mut bad = raw;
+        bad[0] = b'X';
+        assert!(decode_feedback(&bad).is_none());
+        let mut bad_ver = raw;
+        bad_ver[4] = 9;
+        assert!(decode_feedback(&bad_ver).is_none());
+    }
+
+    #[test]
+    fn loss_window_counts_missing_and_ignores_duplicates() {
+        let mut w = PacketLossWindow::new();
+        // Khung 1: 4 mảnh, nhận 2 (trùng 1 gói) -> thiếu 2.
+        w.on_packet(1, 0, 4);
+        w.on_packet(1, 0, 4);
+        w.on_packet(1, 2, 4);
+        // Khung 2: 2 mảnh, nhận đủ.
+        w.on_packet(2, 0, 2);
+        w.on_packet(2, 1, 2);
+        // Khung 3: 1 mảnh đủ -> đẩy khung 1 quá 2 khung để chốt.
+        w.on_packet(3, 0, 1);
+        // Gói rác không được tính.
+        w.on_packet(9, 5, 4);
+        let s = w.take();
+        assert_eq!(s.frames_seen, 3);
+        assert_eq!(s.packets_received, 5);
+        assert_eq!(s.packets_expected, 7);
+        assert_eq!(s.loss_permille, 285);
+        let empty = w.take();
+        assert_eq!(empty.loss_permille, 0);
+        assert_eq!(empty.packets_expected, 0);
+    }
+
+    #[test]
+    fn loss_window_keeps_boundary_frame_for_next_window() {
+        let mut w = PacketLossWindow::new();
+        // Mảnh đầu của khung lớn rơi ngang mép cửa sổ.
+        w.on_packet(10, 0, 4);
+        w.on_packet(10, 1, 4);
+        let first = w.take();
+        assert_eq!(first.packets_expected, 0, "khung đang bay chưa được chốt");
+        // Phần còn lại tới ở cửa sổ sau: không bị tính thiếu mảnh oan.
+        w.on_packet(10, 2, 4);
+        w.on_packet(10, 3, 4);
+        let second = w.take();
+        assert_eq!(second.frames_seen, 1);
+        assert_eq!(second.packets_received, 4);
+        assert_eq!(second.packets_expected, 4);
+        assert_eq!(second.loss_permille, 0);
+    }
+
+    #[test]
+    fn adaptive_lowers_on_loss_or_queue_drop_and_raises_when_calm() {
+        let cfg = AdaptiveConfig::for_quality(24_000_000, 60);
+        let mut c = AdaptiveController::new(cfg);
+        let low = RecvFeedback {
+            loss_permille: 0,
+            queue_len: 0,
+            queue_drops: 0,
+            ..Default::default()
+        };
+        let lossy = RecvFeedback {
+            loss_permille: 80,
+            queue_len: 2,
+            ..Default::default()
+        };
+        let d = c.on_feedback(&lossy, 500);
+        assert!(d.bitrate_changed && d.fps_changed);
+        assert_eq!(d.bitrate_bps, 20_400_000);
+        assert_eq!(d.fps, 54);
+        let queued = RecvFeedback {
+            loss_permille: 0,
+            queue_drops: 1,
+            ..Default::default()
+        };
+        let d = c.on_feedback(&queued, 500);
+        assert_eq!(d.bitrate_bps, 17_340_000);
+        assert_eq!(d.fps, 48);
+        // 3 phản hồi êm * 500 ms = 1500 ms -> nâng lại.
+        assert!(!c.on_feedback(&low, 500).bitrate_changed);
+        assert!(!c.on_feedback(&low, 500).bitrate_changed);
+        let d = c.on_feedback(&low, 500);
+        assert!(d.bitrate_changed);
+        assert!(d.bitrate_bps > 17_340_000);
+        assert_eq!(d.fps, 53);
+        // Nâng tiếp không bao giờ vượt mức người dùng chọn.
+        for _ in 0..200 {
+            let d = c.on_feedback(&low, 500);
+            assert!(d.bitrate_bps <= 24_000_000);
+            assert!(d.fps <= 60);
+        }
+        assert_eq!(c.bitrate_bps(), 24_000_000);
+        assert_eq!(c.fps(), 60);
+    }
+
+    #[test]
+    fn adaptive_never_goes_below_floor() {
+        let cfg = AdaptiveConfig::for_quality(8_000_000, 60);
+        let mut c = AdaptiveController::new(cfg);
+        let awful = RecvFeedback {
+            loss_permille: 1000,
+            queue_len: 4,
+            queue_drops: 10,
+            ..Default::default()
+        };
+        for _ in 0..100 {
+            c.on_feedback(&awful, 500);
+        }
+        assert_eq!(c.bitrate_bps(), cfg.min_bps);
+        assert_eq!(c.fps(), cfg.min_fps);
+    }
+}

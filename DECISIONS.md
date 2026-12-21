@@ -1839,3 +1839,80 @@ trên máy phát triển vẫn cho màu đúng. Chưa tự kiểm chứng đư�
 3. Nếu vẫn xanh: gửi `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` từ máy phụ —
    log sẽ ghi rõ `loi giai ma #n: TS-DEC-138 ...` nếu vẫn chép ra khung toàn 0, hoặc
    `chuyen sang bo giai ma phan mem du phong` nếu đã tự lùi.
+
+## D063 — Chống nghẽn hàng đợi/IDR, phản hồi thích nghi bitrate–fps, con trỏ trắng & to hơn, giữ máy thức khi im chuột (v0.2.58)
+
+**Yêu cầu người dùng (sau v0.2.57):** làm mục 1 + 2 đã bàn (bỏ cơ chế xoá sạch hàng đợi
++ xin IDR liên tục; máy nhận báo ngược tình trạng để máy chính tự hạ/nâng bitrate, fps),
+cùng: để im chuột thì màn hình không tự nhảy ra khỏi desktop; con trỏ to hơn chút nữa;
+con trỏ chữ (I-beam) màu trắng không phải đen; tất cả con trỏ đều màu trắng.
+
+**Nguyên nhân đo được trong log thật:** `TwinScreen-encoder.log` phiên thật có hàng trăm
+dòng `may nhan ... xin IDR (TKRQ)` — do phía nhận mỗi lần hàng đợi giải mã đầy (2 khung) đã
+`q.clear()` sạch rồi bật `need_keyframe`, vòng nhận xin IDR mỗi 250 ms (4 lần/giây); máy gửi
+cũng không giới hạn TKRQ. `TwinScreen-capture.log` còn nhiều lần `TS-CAP-008` keyed mutex
+bị bỏ, tạo lại capture `mode=2`.
+
+**Quyết định:**
+1. **Hàng đợi giải mã phía nhận:** thêm `push_bounded_au` — hàng đợi đầy 2 access unit thì
+   bỏ **khung cũ nhất** (`pop_front`) rồi vẫn nhận/giải mã tiếp, KHÔNG xoá cả hàng đợi và
+   không dừng giải mã chờ IDR. Khi có khung bị bỏ thì đặt `need_keyframe` để sớm lành chuỗi
+   tham chiếu H.264.
+2. **Giới hạn `TKRQ`:** phía nhận chỉ gửi `TKRQ` tối đa **1 lần/giây**; phía gửi cũng chỉ
+   nhận và ép IDR tối đa **1 lần/giây** (kể cả khi máy nhận bản cũ gửi dồn dập). Nhờ vậy
+   không còn bão IDR làm nghẽn thêm.
+3. **Phản hồi máy nhận (`TSFB`):** gói UDP 28 byte nhị phân nhỏ-endian do `twinscreen-netcore`
+   định nghĩa (`crates/netcore/src/feedback.rs`, không gọi Windows API, có test): magic
+   `TSFB`, phiên bản, mất gói (‰), số khung đang chờ giải mã, số access unit bị bỏ trong cửa
+   sổ, số khung ghép được/giải mã được/vẽ được, fps vẽ ×10. Máy nhận gửi mỗi ~0,5 giây kể từ
+   khi có video. Mất gói đo bằng `PacketLossWindow` dựa trên `frame_id/frag_index/frag_count`
+   của từng gói video: bỏ gói trùng, khung còn bay ngang mép cửa sổ được giữ cho cửa sổ sau
+   (không tính thiếu mảnh oan — phát hiện khi test loopback thấy mất gói giả 35–52‰).
+4. **Điều tiết phía máy gửi:** `AdaptiveController` (thuần, test được): mất gói ≥ 20‰ hoặc
+   có khung bị bỏ thì hạ bitrate 15% và fps 10% (sàn 45 fps, bitrate sàn 25% mức người dùng
+   chọn, tối thiểu 1 Mbps); mất gói ≤ 5‰, không khung bỏ, hàng đợi ≤ 1 liên tục 1,5 giây
+   thì nâng bitrate 10% và fps +5, không vượt mức cấu hình. Nhịp chụp thật = min(fps thích
+   nghi, giới hạn quá tải máy chính 45 fps như cũ).
+5. **Đổi bitrate lúc chạy không dựng lại bộ nén:** `set_mft_bitrate` dùng
+   `ICodecAPI::SetValue(CODECAPI_AVEncCommonMeanBitRate)`; `MfH264Encoder::set_bitrate`,
+   `HwH264Encoder::set_bitrate`; `HwEncodeWorker` mang `Arc<AtomicU32>` bitrate và vòng nén
+   phần cứng áp khi giá trị đổi (không tạo IDR/nháy thêm). Khi `set_bitrate` lỗi thì bỏ qua,
+   phiên vẫn chạy.
+6. **Con trỏ trắng:** thêm `whiten_cursor_bgra` — mọi điểm ảnh có alpha > 0 được tô RGB
+   trắng (255,255,255), giữ nguyên alpha (mép mượt), điểm trong suốt đặt RGB 0. Áp sau khi
+   `extract_cursor_image` dựng xong alpha (cả con trỏ có alpha lẫn con trỏ dựng từ mặt nạ
+   AND), nên I-beam và mọi shape đều trắng, không còn hình chữ nhật đen. Hàm `luminance` cũ
+   bỏ. Có test đơn vị `cursor_white_keeps_alpha_and_transparent_pixels_clear`.
+7. **Con trỏ to hơn:** mặc định `CURSOR_ZOOM_PCT` 150 → **175** (1,75×, vẫn giới hạn
+   1,0–3,0×); giao diện `index.html` mặc định `cursorZoomPct = 175` và hiển thị `1,75×`;
+   test `cursor_zoom_is_clamped_and_default_is_larger` kiểm tra mặc định ≥ 1,7.
+8. **Im chuột không tự nhảy khỏi desktop:** thêm `SessionAwakeGuard` gọi
+   `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)` suốt
+   phiên gửi và phiên nhận, thả về `ES_CONTINUOUS` khi kết thúc — ngăn Windows tắt màn
+   hình/khoá máy/screensaver khi để im chuột (nguyên nhân khả dĩ làm cửa sổ hình nổi ra khỏi
+   desktop). Đây là **suy luận theo mã + API**, chưa tái hiện được hiện tượng gốc trên máy
+   thật nên được đánh dấu cần người test; nếu hiện tượng vẫn còn, cần mô tả chính xác hơn
+   (cửa sổ hình biến mất, bị đẩy xuống sau cửa sổ khác, hay nội dung đổi).
+9. Thêm test: `bounded_au_queue_drops_oldest_and_never_clears_all`,
+   `feedback_roundtrip_and_rejects_bad_packets`, `loss_window_counts_missing_and_ignores_duplicates`,
+   `loss_window_keeps_boundary_frame_for_next_window`, `adaptive_lowers_on_loss_or_queue_drop_and_raises_when_calm`,
+   `adaptive_never_goes_below_floor`.
+10. Không đổi PIN, cổng, cách chọn bộ giải mã hay đường vẽ.
+
+**Kiểm chứng:** gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, v0.2.58); loopback
+`--net-recv --port 19999 --low-latency` + `--net-send --target 127.0.0.1:19999`: gửi 120
+khung/915 gói, máy nhận `raw=1058; hop_le=915; ghep=120; giai_ma=119; da_ve=119`, log mới
+có dòng `phan hoi may nhan ... mat_goi=0‰ ...` và `dieu tiet theo may nhan` đúng khi có
+khung bị bỏ ban đầu rồi tự nâng lại. Chưa tự kiểm chứng được trên hai máy vật lý, chưa đo
+độ trễ/fps thật, chưa xác nhận trực quan màu/cỡ con trỏ hay hiện tượng im chuột.
+
+**[CẦN NGƯỜI TEST]** (bắt buộc — cập nhật **cả hai máy** lên v0.2.58, máy phụ trước đó có
+thể còn 0.2.56):
+1. Máy phụ: cập nhật lên v0.2.58 (kiểm tra số phiên bản trong app); máy chính cũng lên v0.2.58.
+2. Kết nối lại, xác nhận hình không còn xanh, chạy vài phút: xem có còn bão `TKRQ`/đứng hình
+   không; để im chuột một lúc (ít nhất bằng thời gian tắt màn hình đang cài) xem cửa sổ hình
+   có còn nguyên trên desktop không.
+3. Xem con trỏ mũi tên, con trỏ chữ (ô nhập liệu), bàn tay... đều trắng và to hơn mức cũ
+   (mặc định 1,75×; có thể chỉnh trong Cài đặt).
+4. Nếu còn lỗi: gửi `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`,
+   `TwinScreen-encoder.log` (cả hai máy) để đối chiếu `mat_goi`, `hang_doi`, `bo`, `bitrate`.

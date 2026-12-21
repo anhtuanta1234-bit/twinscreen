@@ -12,6 +12,7 @@ name = "TwinScreen"
 path = "src/main.rs"
 
 [dependencies]
+twinscreen-netcore = { path = "../netcore" }
 twinscreen-platform = { path = "../platform" }
 twinscreen-proto = { path = "../proto" }
 twinscreen-secure = { path = "../secure" }
@@ -28,6 +29,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_IO",
+    "Win32_System_Power",
     "Win32_Networking_WinSock",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Dwm",

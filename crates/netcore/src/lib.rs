@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod feedback;
 pub mod jitter;
 pub mod rate;
 pub mod sim;
@@ -11,6 +12,10 @@ pub mod state;
 pub mod tcp;
 pub mod udp;
 
+pub use feedback::{
+    AdaptiveConfig, AdaptiveController, FEEDBACK_LEN, LossSample, PacketLossWindow, RateDecision,
+    RecvFeedback, decode_feedback, encode_feedback,
+};
 pub use jitter::{FrameSlot, JitterBuffer};
 pub use rate::{BitrateConfig, NetSample, RateController};
 pub use sim::{SimConfig, SimLink, SimPacket};

@@ -329,10 +329,10 @@ fn local_control_active() -> bool {
 
 static CURSOR_MODE: std::sync::Mutex<CursorMode> = std::sync::Mutex::new(CursorMode::new());
 
-/// Kích thước con trỏ ở màn hình phụ, tính bằng phần trăm (150 = 1,5 lần).
+/// Kích thước con trỏ ở màn hình phụ, tính bằng phần trăm (175 = 1,75 lần).
 /// Đây là thiết lập RIÊNG của máy nhận: con trỏ thật của máy chính không đổi.
 /// Người dùng chỉnh bằng nút − / + ở mục Cài đặt của app.
-static CURSOR_ZOOM_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(150);
+static CURSOR_ZOOM_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(175);
 
 pub fn set_cursor_zoom(zoom: f32) {
     if zoom.is_finite() {
@@ -1365,7 +1365,10 @@ mod tests {
     #[test]
     fn cursor_zoom_is_clamped_and_default_is_larger() {
         let old = cursor_zoom();
-        assert!(old >= 1.0, "hệ số mặc định phải >= 1,0, đang là {old}");
+        assert!(
+            old >= 1.7,
+            "hệ số mặc định phải to hơn mức cũ 1,5 lần, đang là {old}"
+        );
         set_cursor_zoom(0.1);
         assert!((cursor_zoom() - 1.0).abs() < 0.001);
         set_cursor_zoom(9.0);

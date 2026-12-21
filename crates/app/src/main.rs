@@ -53,6 +53,47 @@ pub static SEND_CONNECTED: std::sync::atomic::AtomicBool =
 pub static DISPLAY_CONNECTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Giữ màn hình và hệ thống thức trong suốt phiên, để khi để im chuột thì
+/// Windows không tắt màn hình/khoá máy làm cửa sổ hình bật khỏi desktop.
+/// `SetThreadExecutionState` tính theo luồng nên mỗi luồng phiên tự giữ và thả.
+struct SessionAwakeGuard;
+
+impl SessionAwakeGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        unsafe {
+            let _ =
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        }
+        Self
+    }
+}
+
+impl Drop for SessionAwakeGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+/// Đẩy một access unit vào hàng đợi giới hạn `max`: đầy thì bỏ khung CŨ NHẤT
+/// (không xoá cả hàng đợi) để hình vẫn tiếp tục chạy. Trả `true` nếu có khung
+/// bị bỏ.
+fn push_bounded_au<T>(q: &mut std::collections::VecDeque<T>, item: T, max: usize) -> bool {
+    let mut dropped = false;
+    let max = max.max(1);
+    while q.len() >= max {
+        q.pop_front();
+        dropped = true;
+    }
+    q.push_back(item);
+    dropped
+}
+
 fn result_store() -> &'static Mutex<String> {
     RESULT_TEXT.get_or_init(|| Mutex::new(String::new()))
 }
@@ -971,6 +1012,7 @@ pub(crate) fn run_net_recv_on_socket(
     low_latency: bool,
 ) -> Result<String, String> {
     use std::sync::atomic::Ordering;
+    let _awake = SessionAwakeGuard::new();
     let key = derive_session_key(pin.as_bytes()).map_err(|e| e.to_string())?;
     let cipher = SessionCipher::new(&key);
     set_recv_buffer(&sock);
@@ -1103,20 +1145,19 @@ pub(crate) fn run_net_recv_on_socket(
                     let Some((bytes, keyframe, arrived)) = au else {
                         break;
                     };
-                    if need_keyframe.load(Ordering::Relaxed) {
-                        if !keyframe {
-                            skipping = true;
-                            continue;
-                        }
-                        // Đã tới IDR: giải mã lại bình thường.
+                    // Chỉ chờ IDR khi vừa đổi sang bộ giải mã phần mềm (cần bắt
+                    // đầu chuỗi tham chiếu mới). Tràn hàng đợi KHÔNG bỏ cả chuỗi
+                    // nữa: vẫn giải mã tiếp để hình chạy, IDR sẽ tới theo yêu cầu
+                    // giới hạn 1 lần/giây.
+                    if keyframe {
                         need_keyframe.store(false, Ordering::Relaxed);
-                        if skipping {
-                            log_decode("da nhan IDR, giai ma tiep");
-                        }
-                        skipping = false;
                     }
                     if skipping {
-                        continue;
+                        if !keyframe {
+                            continue;
+                        }
+                        log_decode("da nhan IDR, giai ma tiep");
+                        skipping = false;
                     }
                     let dp = twinscreen_platform::EncodedPacket {
                         meta: FrameMeta {
@@ -1276,6 +1317,19 @@ pub(crate) fn run_net_recv_on_socket(
     let started_at = std::time::Instant::now();
     let mut last_hint = std::time::Instant::now();
     let mut last_diag = std::time::Instant::now();
+    // Đo mất mảnh UDP + gửi phản hồi TSFB về máy gửi mỗi ~0,5 giây để nó tự
+    // điều tiết bitrate/fps theo tình trạng thật của máy nhận.
+    let mut loss_window = twinscreen_netcore::PacketLossWindow::new();
+    let mut last_feedback_at = std::time::Instant::now();
+    let mut prev_reassembled: u32 = 0;
+    let mut prev_decoded: u32 = 0;
+    let mut prev_displayed: u32 = 0;
+    let mut queue_drops: u32 = 0;
+    let mut prev_queue_drops: u32 = 0;
+    let mut feedback_video_started = false;
+    let mut last_overflow_log = std::time::Instant::now() - Duration::from_secs(5);
+    // Hàng đợi giải mã tối đa 2 access unit (~33 ms @60fps).
+    const AU_QUEUE_MAX: usize = 2;
     while deadline.is_none_or(|d| std::time::Instant::now() < d) {
         if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
@@ -1349,11 +1403,43 @@ pub(crate) fn run_net_recv_on_socket(
                 ack_count += 1;
             }
         }
-        // Hàng đợi giải mã từng tràn: xin máy chính phát IDR ngay (tối đa 4 lần/giây),
-        // thay vì để hình đứng tới hết GOP.
+        // Phản hồi cho máy gửi mỗi ~0,5 giây: mất gói, hàng đợi, khung bỏ, fps vẽ.
+        // Máy gửi dựa vào đây để tự hạ/nâng bitrate và fps.
+        if last_feedback_at.elapsed() >= Duration::from_millis(500) {
+            let interval_ms = last_feedback_at.elapsed().as_millis().clamp(1, 60_000) as u32;
+            last_feedback_at = std::time::Instant::now();
+            let sample = loss_window.take();
+            if feedback_video_started && let Some(p) = peer {
+                let dec_now = decoded_counter.load(Ordering::Relaxed);
+                let disp_now = displayed_counter.load(Ordering::Relaxed);
+                let frames_ok = reassembled.saturating_sub(prev_reassembled);
+                let decoded_delta = dec_now.saturating_sub(prev_decoded);
+                let displayed_delta = disp_now.saturating_sub(prev_displayed);
+                let drops_delta = queue_drops.saturating_sub(prev_queue_drops);
+                let fps_x10 = ((u64::from(displayed_delta) * 10_000 / u64::from(interval_ms))
+                    .min(u64::from(u16::MAX))) as u16;
+                let qlen = queue.0.lock().map(|q| q.len()).unwrap_or(0);
+                let fb = twinscreen_netcore::RecvFeedback {
+                    loss_permille: sample.loss_permille,
+                    queue_len: qlen.min(u16::MAX as usize) as u16,
+                    queue_drops: drops_delta.min(u32::from(u16::MAX)) as u16,
+                    frames_ok,
+                    decoded: decoded_delta,
+                    displayed: displayed_delta,
+                    fps_x10,
+                };
+                let _ = sock.send_to(&twinscreen_netcore::encode_feedback(&fb), p);
+                prev_reassembled = reassembled;
+                prev_decoded = dec_now;
+                prev_displayed = disp_now;
+                prev_queue_drops = queue_drops;
+            }
+        }
+        // Hàng đợi giải mã tràn: xin máy chính phát IDR, tối đa 1 lần/giây.
+        // Không xin dồn dập 4 lần/giây như trước (gây bão IDR làm nghẽn thêm).
         if need_keyframe.load(Ordering::Relaxed)
             && let Some(p) = peer
-            && last_kf_request.elapsed() >= Duration::from_millis(250)
+            && last_kf_request.elapsed() >= Duration::from_secs(1)
         {
             let _ = sock.send_to(b"TKRQ", p);
             last_kf_request = std::time::Instant::now();
@@ -1415,34 +1501,38 @@ pub(crate) fn run_net_recv_on_socket(
                     header: pkt.header,
                     payload: pt,
                 };
+                feedback_video_started = true;
+                loss_window.on_packet(
+                    dec_pkt.header.frame_id,
+                    dec_pkt.header.frag_index,
+                    dec_pkt.header.frag_count,
+                );
                 if let Some(f) = reasm.push_packet(&dec_pkt) {
                     reassembled += 1;
                     // Tự nhận IDR từ bitstream, không chỉ tin cờ gói UDP: nếu máy gửi
                     // phiên bản cũ không đánh dấu keyframe đúng, máy nhận vẫn giải mã
                     // tiếp được thay vì kẹt xin IDR (TKRQ) mãi mà không vẽ hình.
                     let keyframe = f.keyframe || twinscreen_platform::h264_contains_idr(&f.payload);
-                    // Đang chờ IDR: bỏ ngay khung P để hàng đợi không tràn liên tục
-                    // (trước đây vừa tràn vừa ghi log hàng trăm dòng, vừa xin IDR dồn dập).
-                    if need_keyframe.load(Ordering::Relaxed) && !keyframe {
-                        continue;
-                    }
                     let mut overflowed = false;
                     if let Ok(mut q) = queue.0.lock() {
-                        // 2 khung ≈ 33 ms đệm: đủ để chịu một nhịp giải mã chậm, và
-                        // ngắn hơn trước (4 khung ≈ 66 ms, 8 khung ≈ 133 ms) nên khi
-                        // máy phụ đuối thì độ trễ không phình ra. Đầy thì bỏ cả hàng
-                        // đợi (bỏ giữa chừng cũng hỏng chuỗi tham chiếu như nhau) và
-                        // xin IDR.
-                        if q.len() >= 2 {
-                            q.clear();
-                            overflowed = true;
-                        }
-                        q.push_back((f.payload, keyframe, std::time::Instant::now()));
+                        // Hàng đợi đầy: chỉ bỏ khung CŨ NHẤT rồi vẫn giải mã tiếp
+                        // khung mới (trước đây xoá cả hàng đợi rồi chờ IDR nên
+                        // hình đứng im hàng giây). IDR được xin tối đa 1 lần/giây
+                        // để chuỗi tham chiếu sớm lành lại.
+                        overflowed = push_bounded_au(
+                            &mut q,
+                            (f.payload, keyframe, std::time::Instant::now()),
+                            AU_QUEUE_MAX,
+                        );
                     }
                     if overflowed {
-                        let was_waiting = need_keyframe.swap(true, Ordering::Relaxed);
-                        if !was_waiting {
-                            log_decode("hang doi giai ma day: bo khung, xin IDR");
+                        queue_drops = queue_drops.saturating_add(1);
+                        need_keyframe.store(true, Ordering::Relaxed);
+                        if last_overflow_log.elapsed() >= Duration::from_secs(1) {
+                            last_overflow_log = std::time::Instant::now();
+                            log_decode(&format!(
+                                "hang doi giai ma day: bo khung cu (tong {queue_drops}), xin IDR toi da 1 lan/giay"
+                            ));
                         }
                     }
                     queue.1.notify_one();
@@ -1718,14 +1808,26 @@ struct CursorImage {
     bgra: Vec<u8>,
 }
 
-/// Trích hình con trỏ hiện tại từ một `HCURSOR`: sao chép icon, đọc bitmap màu
-/// 32bpp (kèm alpha của con trỏ màu); với con trỏ đơn sắc thì dựng từ mặt nạ AND/XOR.
-/// Độ sáng 0..255 theo công thức ITU-R BT.601 (dùng để chọn màu tương phản cho
-/// con trỏ đơn sắc không có kênh alpha).
-fn luminance(b: u8, g: u8, r: u8) -> u32 {
-    (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000
+/// Tô trắng mọi điểm ảnh đục của con trỏ (giữ nguyên kênh alpha để mép mượt).
+/// Yêu cầu người dùng: mọi con trỏ ở màn hình phụ đều màu trắng cho dễ nhìn,
+/// kể cả con trỏ chữ (I-beam) — trước đây nó bị đổi sang đen.
+fn whiten_cursor_bgra(bgra: &mut [u8]) {
+    for px in bgra.as_chunks_mut::<4>().0 {
+        if px[3] > 0 {
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
+        } else {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        }
+    }
 }
 
+/// Trích hình con trỏ hiện tại từ một `HCURSOR`: sao chép icon, đọc bitmap màu
+/// 32bpp (kèm alpha của con trỏ màu); với con trỏ đơn sắc thì dựng từ mặt nạ AND/XOR.
+/// Mọi con trỏ được tô trắng để nổi trên nền tối.
 fn extract_cursor_image(
     hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
 ) -> Option<CursorImage> {
@@ -1879,19 +1981,11 @@ fn extract_cursor_image(
                                     } else {
                                         bgra[p] != 0 || bgra[p + 1] != 0 || bgra[p + 2] != 0
                                     };
-                                    if opaque && !use_mask {
-                                        let lum = luminance(bgra[p], bgra[p + 1], bgra[p + 2]);
-                                        if !(56..200).contains(&lum) {
-                                            let v = if lum >= 200 { 0 } else { 255 };
-                                            bgra[p] = v;
-                                            bgra[p + 1] = v;
-                                            bgra[p + 2] = v;
-                                        }
-                                    }
                                     bgra[p + 3] = if opaque { 255 } else { 0 };
                                 }
                             }
                         }
+                        whiten_cursor_bgra(&mut bgra);
                         result = Some(CursorImage {
                             w: w as u16,
                             h: h as u16,
@@ -2251,6 +2345,7 @@ pub(crate) fn run_net_send_capture(
         target: target.clone(),
     });
     let _timer = TimerGuard::new();
+    let _awake = SessionAwakeGuard::new();
     SEND_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     // Máy nhận gửi "TSAK" khi đã VẼ được khung hình đầu tiên. Chỉ khi nhận được
     // xác nhận này máy chính mới báo "Kết nối thành công" — trước đây chỉ cần gửi
@@ -2261,6 +2356,11 @@ pub(crate) fn run_net_send_capture(
     // đúng chỗ đang tắc thay vì luôn đổ lỗi "kiểm tra IP/cổng/PIN/tường lửa".
     let tkrq_peer: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
+    // Phản hồi mới nhất từ máy nhận: (số thứ tự, số liệu). Vòng gửi đọc số thứ tự
+    // để chỉ xử lý mỗi phản hồi đúng một lần.
+    let feedback_inbox: std::sync::Arc<
+        std::sync::Mutex<(u64, Option<twinscreen_netcore::RecvFeedback>)>,
+    > = std::sync::Arc::new(std::sync::Mutex::new((0, None)));
     // Máy nhận đã gửi "TSST" (đóng cửa sổ hình hoặc bấm Dừng): dừng phiên gửi
     // ngay thay vì tiếp tục chụp/nén/gửi vào khoảng không.
     let peer_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2268,12 +2368,16 @@ pub(crate) fn run_net_send_capture(
         let cancel_ack = std::sync::Arc::clone(cancel);
         let force_keyframe = std::sync::Arc::clone(&force_keyframe);
         let tkrq_peer = std::sync::Arc::clone(&tkrq_peer);
+        let feedback_inbox = std::sync::Arc::clone(&feedback_inbox);
         let peer_stopped = std::sync::Arc::clone(&peer_stopped);
         if let Ok(ack_sock) = sock.try_clone() {
             std::thread::spawn(move || {
                 let _timer = TimerGuard::new();
                 let _ = ack_sock.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut buf = [0u8; 32];
+                // TKRQ tối đa 1 lần/giây kể cả khi máy nhận bản cũ gửi dồn dập.
+                let mut last_tkrq: Option<std::time::Instant> = None;
+                let mut last_fb_log = std::time::Instant::now() - Duration::from_secs(5);
                 while !cancel_ack.load(std::sync::atomic::Ordering::Relaxed) {
                     match ack_sock.recv_from(&mut buf) {
                         Ok((n, addr)) if n >= 4 && &buf[..4] == b"TSST" => {
@@ -2293,11 +2397,37 @@ pub(crate) fn run_net_send_capture(
                             SEND_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         Ok((n, addr)) if n >= 4 && &buf[..4] == b"TKRQ" => {
-                            force_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
                             if let Ok(mut p) = tkrq_peer.lock() {
                                 *p = Some(addr);
                             }
-                            write_encoder_note(&format!("may nhan {addr} xin IDR (TKRQ)"));
+                            let accept =
+                                last_tkrq.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                            if accept {
+                                last_tkrq = Some(std::time::Instant::now());
+                                force_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
+                                write_encoder_note(&format!("may nhan {addr} xin IDR (TKRQ)"));
+                            }
+                        }
+                        Ok((n, addr)) if n >= 4 && &buf[..4] == b"TSFB" => {
+                            if let Some(fb) = twinscreen_netcore::decode_feedback(&buf[..n]) {
+                                if let Ok(mut g) = feedback_inbox.lock() {
+                                    let seq = g.0.wrapping_add(1);
+                                    *g = (seq, Some(fb));
+                                }
+                                if last_fb_log.elapsed() >= Duration::from_secs(2) {
+                                    last_fb_log = std::time::Instant::now();
+                                    write_encoder_note(&format!(
+                                        "phan hoi may nhan {addr}: mat_goi={}‰ hang_doi={} bo={} ghep={} giai_ma={} ve={} fps={:.1}",
+                                        fb.loss_permille,
+                                        fb.queue_len,
+                                        fb.queue_drops,
+                                        fb.frames_ok,
+                                        fb.decoded,
+                                        fb.displayed,
+                                        f32::from(fb.fps_x10) / 10.0
+                                    ));
+                                }
+                            }
                         }
                         Ok(_) => {}
                         Err(ref e)
@@ -2519,9 +2649,17 @@ pub(crate) fn run_net_send_capture(
     let mut nv12_buf: Vec<u8> = Vec::new();
     let mut last_sent_at = std::time::Instant::now();
     let mut idle_since = std::time::Instant::now();
-    // Nhịp gửi mục tiêu. Bắt đầu đúng như cấu hình; chỉ hạ khi máy chính thật sự
-    // không theo kịp (xem phần thống kê cuối vòng lặp), và tự nâng lại khi hồi.
-    let mut target_fps = fps.max(1);
+    // Điều tiết bitrate/fps theo phản hồi thật của máy nhận (TSFB mỗi ~0,5 s):
+    // mất gói hoặc hàng đợi tràn thì hạ, êm liên tục thì nâng lại, không vượt
+    // mức người dùng chọn.
+    let mut controller = twinscreen_netcore::AdaptiveController::new(
+        twinscreen_netcore::AdaptiveConfig::for_quality(bitrate_bps, fps.max(1)),
+    );
+    let mut last_feedback_seq: u64 = 0;
+    let mut last_feedback_apply: Option<std::time::Instant> = None;
+    // Giới hạn nhịp do máy chính quá tải (bên dưới); nhịp thật là min với điều
+    // tiết theo phản hồi máy nhận.
+    let mut load_fps_cap = fps.max(1);
     let mut last_submit_at: Option<std::time::Instant> = None;
     let mut win_start = std::time::Instant::now();
     let mut win_sent_base: u32 = 0;
@@ -2540,6 +2678,44 @@ pub(crate) fn run_net_send_capture(
         {
             return Err(e.clone());
         }
+        // Xử lý phản hồi mới nhất từ máy nhận (chỉ một lần cho mỗi phản hồi).
+        {
+            let incoming = feedback_inbox
+                .lock()
+                .ok()
+                .and_then(|g| if g.0 != last_feedback_seq { g.1 } else { None });
+            let seq_now = feedback_inbox.lock().map(|g| g.0).unwrap_or(0);
+            if incoming.is_some() {
+                last_feedback_seq = seq_now;
+            }
+            if let Some(fb) = incoming {
+                let now = std::time::Instant::now();
+                let interval_ms = last_feedback_apply
+                    .map(|t| now.duration_since(t).as_millis().clamp(1, 60_000) as u32)
+                    .unwrap_or(500);
+                last_feedback_apply = Some(now);
+                let d = controller.on_feedback(&fb, interval_ms);
+                if d.bitrate_changed {
+                    if let Some(worker) = &hw_encoder {
+                        worker.set_bitrate(d.bitrate_bps);
+                    }
+                    if let Some(enc) = &encoder {
+                        let _ = enc.set_bitrate(d.bitrate_bps);
+                    }
+                }
+                if d.bitrate_changed || d.fps_changed {
+                    write_encoder_note(&format!(
+                        "dieu tiet theo may nhan: mat_goi={}‰ hang_doi={} bo={} -> bitrate={} kbps fps={}",
+                        fb.loss_permille,
+                        fb.queue_len,
+                        fb.queue_drops,
+                        d.bitrate_bps / 1000,
+                        d.fps
+                    ));
+                }
+            }
+        }
+        let target_fps = controller.fps().min(load_fps_cap);
         // Chỉ giãn nhịp khi đã hạ fps: ở nhịp đầy đủ thì luôn gửi ngay khi có
         // khung, không thêm độ trễ.
         if target_fps < fps {
@@ -2801,15 +2977,16 @@ pub(crate) fn run_net_send_capture(
             let sent_in_window = sent_now.saturating_sub(win_sent_base);
             if win_captured >= 20 {
                 let actual = sent_in_window as f32 / win_start.elapsed().as_secs_f32();
-                if target_fps > 45 && actual < target_fps as f32 * 0.85 {
+                if load_fps_cap > 45 && actual < target_fps as f32 * 0.85 {
                     // Hạ nhẹ (15%) và không xuống dưới 45 fps: kéo cửa sổ qua lại
                     // phải còn mượt, không được rơi xuống 30 fps như trước.
-                    target_fps = ((target_fps as f32 * 0.85) as u32).max(45);
+                    load_fps_cap = ((load_fps_cap as f32 * 0.85) as u32).max(45);
                     write_encoder_note(&format!(
-                        "may chinh qua tai: gui {actual:.1} fps, ha nhip {target_fps}"
+                        "máy chính quá tải: gửi {actual:.1} fps, hạ nhịp {}",
+                        controller.fps().min(load_fps_cap)
                     ));
-                } else if target_fps < fps && actual > target_fps as f32 * 0.98 {
-                    target_fps = (target_fps + 5).min(fps);
+                } else if load_fps_cap < fps && actual > target_fps as f32 * 0.98 {
+                    load_fps_cap = (load_fps_cap + 5).min(fps);
                 }
             }
             if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3326,6 +3503,33 @@ mod link_tests {
                 "vòng {round} thoát quá chậm"
             );
         }
+    }
+
+    #[test]
+    fn cursor_white_keeps_alpha_and_transparent_pixels_clear() {
+        let mut px = vec![0u8; 16];
+        px[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        px[4..8].copy_from_slice(&[0, 0, 0, 80]);
+        px[8..12].copy_from_slice(&[5, 5, 5, 0]);
+        px[12..16].copy_from_slice(&[200, 100, 50, 255]);
+        whiten_cursor_bgra(&mut px);
+        assert_eq!(&px[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&px[4..8], &[255, 255, 255, 80]);
+        assert_eq!(&px[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&px[12..16], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn bounded_au_queue_drops_oldest_and_never_clears_all() {
+        let mut q = std::collections::VecDeque::new();
+        assert!(!push_bounded_au(&mut q, 1, 2));
+        assert!(!push_bounded_au(&mut q, 2, 2));
+        assert!(push_bounded_au(&mut q, 3, 2));
+        assert_eq!(q.into_iter().collect::<Vec<_>>(), vec![2, 3]);
+        let mut q = std::collections::VecDeque::new();
+        assert!(!push_bounded_au(&mut q, 8, 1));
+        assert!(push_bounded_au(&mut q, 9, 1));
+        assert_eq!(q.into_iter().collect::<Vec<_>>(), vec![9]);
     }
 
     /// Phiên trong giao diện phải KHÔNG có hạn giờ và KHÔNG tự dừng vì im lặng:

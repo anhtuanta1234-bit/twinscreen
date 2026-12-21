@@ -5,17 +5,17 @@
 //! input NV12 CPU. Đường async/GPU sẽ thay thế ở bước tiếp theo.
 
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVEncVideoMaxNumRefFrame, ICodecAPI, IMFActivate, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_LOW_LATENCY,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncVideoEncodeQP,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame, ICodecAPI, IMFActivate,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL,
+    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -30,6 +30,17 @@ use crate::traits::{
 };
 
 const HNS_PER_SEC: i64 = 10_000_000;
+
+/// Đổi bitrate mục tiêu của MFT H.264 đang chạy (dùng cho điều tiết theo
+/// phản hồi máy nhận). Không dựng lại bộ nén nên không gây nháy/IDR thừa.
+fn set_mft_bitrate(transform: &IMFTransform, bitrate_bps: u32) -> BackendResult<()> {
+    let codec = transform
+        .cast::<ICodecAPI>()
+        .map_err(|e| BackendError::Message(format!("TS-ENC-140 ICodecAPI: {e}")))?;
+    let var = VARIANT::from(bitrate_bps);
+    unsafe { codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var) }
+        .map_err(|e| BackendError::Message(format!("TS-ENC-141 MeanBitRate: {e}")))
+}
 
 pub struct MfH264Encoder {
     transform: IMFTransform,
@@ -128,6 +139,11 @@ impl MfH264Encoder {
             provides_samples,
             out_capacity,
         })
+    }
+
+    /// Đổi bitrate mục tiêu khi phiên đang chạy.
+    pub fn set_bitrate(&self, bitrate_bps: u32) -> BackendResult<()> {
+        set_mft_bitrate(&self.transform, bitrate_bps)
     }
 
     fn sample_from_nv12(&mut self, nv12: &[u8]) -> BackendResult<IMFSample> {
@@ -510,6 +526,11 @@ impl HwH264Encoder {
         })
     }
 
+    /// Đổi bitrate mục tiêu của bộ nén phần cứng đang chạy.
+    pub fn set_bitrate(&self, bitrate_bps: u32) -> BackendResult<()> {
+        set_mft_bitrate(&self.transform, bitrate_bps)
+    }
+
     /// Đọc các sự kiện đang có. Chờ tối đa `wait_ms` nếu chưa có sự kiện nào.
     pub fn poll(&mut self, wait_ms: u64) -> BackendResult<()> {
         use windows::Win32::Media::MediaFoundation::{
@@ -738,6 +759,8 @@ pub struct HwEncodeWorker {
     pending_keyframe: bool,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Bitrate mục tiêu hiện tại; vòng nén phần cứng đọc và áp vào MFT.
+    bitrate: std::sync::Arc<std::sync::atomic::AtomicU32>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -778,6 +801,8 @@ impl HwEncodeWorker {
         let stop_thread = Arc::clone(&stop);
         let alive = Arc::new(AtomicBool::new(true));
         let alive_thread = Arc::clone(&alive);
+        let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(bitrate_bps));
+        let bitrate_thread = Arc::clone(&bitrate);
 
         let handle = std::thread::Builder::new()
             .name("ts-hwenc".into())
@@ -796,7 +821,8 @@ impl HwEncodeWorker {
                 // khi người dùng dừng kết nối. Giờ tạo lại bộ nén và ép IDR cho
                 // khung đầu tiên đi qua bộ nén mới.
                 while !stop_thread.load(Ordering::Relaxed) {
-                    let mut enc = match HwH264Encoder::new(width, height, fps, bitrate_bps) {
+                    let start_bitrate = bitrate_thread.load(Ordering::Relaxed);
+                    let mut enc = match HwH264Encoder::new(width, height, fps, start_bitrate) {
                         Ok(e) => {
                             if !signed_in {
                                 let _ = init_tx.send(Ok(()));
@@ -814,8 +840,14 @@ impl HwEncodeWorker {
                         }
                     };
                     let mut force_idr_next = true;
+                    let mut applied_bitrate = start_bitrate;
                     let mut recreate = false;
                     while !stop_thread.load(Ordering::Relaxed) {
+                        let wanted_bitrate = bitrate_thread.load(Ordering::Relaxed);
+                        if wanted_bitrate != applied_bitrate {
+                            let _ = enc.set_bitrate(wanted_bitrate);
+                            applied_bitrate = wanted_bitrate;
+                        }
                         // Chờ 1 ms thay vì 2 ms: bộ nén phần cứng thường xong trong 2–4 ms,
                         // nên giảm nhịp chờ là giảm thẳng độ trễ đầu ra của từng khung.
                         if enc.poll(1).is_err() {
@@ -885,6 +917,7 @@ impl HwEncodeWorker {
                 pending_keyframe: false,
                 stop,
                 alive,
+                bitrate,
                 handle: Some(handle),
             }),
             Ok(Err(msg)) => {
@@ -898,6 +931,12 @@ impl HwEncodeWorker {
                 ))
             }
         }
+    }
+
+    /// Đổi bitrate mục tiêu khi bộ nén đang chạy (không dựng lại MFT).
+    pub fn set_bitrate(&self, bitrate_bps: u32) {
+        self.bitrate
+            .store(bitrate_bps.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Gửi khung mới nhất (chép dữ liệu vào bộ đệm của worker). Trả `false`

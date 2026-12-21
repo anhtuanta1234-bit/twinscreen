@@ -273,7 +273,7 @@
           <label>Kích thước con trỏ ở màn hình phụ</label>
           <div class="zoom-ctl">
             <button type="button" onclick="bumpZoom(-0.25)" title="Nhỏ lại">−</button>
-            <div class="zoom-val" id="zoomVal">1,50×</div>
+            <div class="zoom-val" id="zoomVal">1,75×</div>
             <button type="button" onclick="bumpZoom(0.25)" title="To hơn">+</button>
             <span class="hint" style="margin:0 0 0 4px">Chỉ đổi con trỏ trên màn hình mở rộng. Con trỏ ở máy chính giữ nguyên.</span>
           </div>
@@ -413,7 +413,7 @@
       setStatus(added ? 'Đã lưu ' + ip + ' vào danh sách ưa thích. Bấm mũi tên nhỏ để chọn lại lần sau.' : 'Đã bỏ ' + ip + ' khỏi danh sách ưa thích.', true);
     }
     // ---------- Kích thước con trỏ ở màn hình phụ ----------
-    let cursorZoomPct = 150;
+    let cursorZoomPct = 175;
     function renderZoom(){
       const el = document.getElementById('zoomVal');
       if (el) el.textContent = (cursorZoomPct / 100).toFixed(2).replace('.', ',') + '×';
