@@ -1780,3 +1780,62 @@ trên máy phát triển vẫn cho hình đúng màu. Chưa tự kiểm chứng 
    vẫn xanh (để tách lỗi DXVA-tải-texture khỏi lỗi vẽ GPU), kèm gửi
    `%TEMP%\TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-app.log`
    từ máy phụ.
+
+## D062 — `download_nv12` chép texture bằng `CopyResource` cả texture mảng của DXVA: staging toàn số 0 → màn hình xanh lá dù máy phụ đã v0.2.56 (v0.2.57)
+
+**Hiện tượng người dùng báo sau v0.2.56 (ảnh chụp máy phụ):** máy phụ vẫn xanh toàn màn
+dù đã báo "kết nối thành công".
+
+**Bằng chứng đo thật (không phải suy đoán):**
+- Máy phụ đang chạy **đúng v0.2.56**: `GET http://192.168.1.170:17890/api/version` trả
+  `{"version":"0.2.56","exe_size":6037125}` trong lúc kiểm tra.
+- Trạng thái phiên nghe của máy phụ (`GET /api/peer-status` trên cổng LAN 17890, ngay sau
+  phiên vừa rồi): `XONG: Nghe UDP cổng 9999: packets=16076, reassembled=353, decoded=141,
+  displayed=141, kết thúc: đã đóng cửa sổ hình`. Tức là máy phụ **giải mã và vẽ được 141
+  khung** (không phải chưa giải mã được), nhưng nội dung khung sai màu. Vì thế thông báo
+  "kết nối thành công" là đúng theo nghĩa đã vẽ khung, còn hình là xanh.
+- Log máy chính (`TwinScreen-encoder.log`, phiên tới 192.168.1.170:9999): có
+  `da xac nhan (TSAK) - ket noi thanh cong` lúc đầu, sau đó `TKRQ` lặp lại mỗi ~250 ms tới
+  hết phiên (hàng đợi giải mã tràn vì máy phụ xử lý không kịp), kết thúc `sent_frames=626`.
+- NV12 toàn số 0 (Y=0, U=0, V=0) khi đổi sang RGB cho đúng **màu xanh lá** (xanh lục), đúng
+  ảnh người dùng gửi. Bộ giải mã DXVA (Media Foundation) cấp khung ra dưới dạng
+  `Texture2DArray` (nhiều lát cho DPB) và ghi rõ lát chứa ảnh qua
+  `IMFDXGIBuffer::GetSubresourceIndex`, nhưng `download_nv12` lại gọi
+  `CopyResource(staging_2D, tex_mang)` — không hợp lệ khi ArraySize > 1: driver bỏ qua,
+  staging giữ nguyên toàn 0. Giải mã vẫn trả `Ok` nên "decoded=141, displayed=141" mà hình
+  xanh; không kích hoạt đường lùi phần mềm (chỉ lùi khi có lỗi hoặc không có khung ra).
+- **Tái hiện đúng cơ chế ngay trên máy phát triển** bằng D3D11 thật: tạo texture NV12 mảng
+  2 lát (lát 0 Y=40/U=V=16, lát 1 Y=200/U=64/V=240), chép bằng `CopyResource` sang texture
+  staging 2D mới → đọc lại được **Y=0, UV=0** (toàn số 0). Cùng dữ liệu đó, chép lát 1 bằng
+  `CopySubresourceRegion` → đọc đúng **Y=200, UV=(64,240)**. Test này nằm trong gate.
+- Vì sao loopback trên máy này trước đây vẫn đúng màu: texture ra của bộ giải mã DXVA trên
+  máy này chỉ có 1 lát (ArraySize=1) nên `CopyResource` tình cờ hợp lệ; driver máy phụ trả
+  nhiều lát nên lỗi lộ ra.
+
+**Quyết định:**
+1. `MfDxvaDecoder::download_nv12(&mut self, tex, subresource)`: thay `CopyResource` bằng
+   `CopySubresourceRegion(staging, 0, 0, 0, 0, tex, subresource, None)`.
+2. `drain_outputs`: lấy `subresource = IMFDXGIBuffer::GetSubresourceIndex()` của mẫu ra và
+   truyền vào `download_nv12` (mặc định 0 nếu driver không có chỉ số).
+3. Phòng vệ `TS-DEC-138`: sau khi chép, nếu toàn bộ NV12 (lấy mẫu cách 4096 byte) đều bằng 0
+   thì coi là chép/giải mã hỏng, trả lỗi (kèm cỡ texture, ArraySize, subresource) để luồng
+   nhận tự lùi về bộ giải mã phần mềm sau 20 lỗi liên tiếp — thay vì báo thành công với màn
+   hình xanh. Ảnh thật không thể toàn 0 (kể cả đen dải giới hạn cũng có Y=16, UV=128).
+4. Thêm test `copy_subresource_from_nv12_array_reads_selected_slice` chạy D3D11 thật, khẳng
+   định đọc đúng lát được chỉ định của texture NV12 mảng (bỏ qua nếu máy không tạo được
+   texture mảng NV12).
+5. Không đổi giao thức UDP, PIN, cách chọn bộ giải mã hay đường vẽ GPU.
+
+**Kiểm chứng:** gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, gồm test D3D11 mới); loopback
+trên máy phát triển vẫn cho màu đúng. Chưa tự kiểm chứng được trên máy phụ.
+
+**[CẦN NGƯỜI TEST]** (bắt buộc — máy phụ phải chạy v0.2.57):
+1. Cập nhật **máy phụ** lên v0.2.57 (trong app bấm "Kiểm tra phiên bản" / cập nhật từ máy
+   chính, hoặc tải `TwinScreen.exe` của release v0.2.57 rồi thay file đang chạy và mở lại app).
+   Số phiên bản góc trên-trái cửa sổ TwinScreen ở máy phụ phải hiện **v0.2.57**.
+2. Kết nối lại như trước (máy phụ chọn "Máy nhận" bấm Kết nối trước, máy chính chọn "Máy gửi"
+   nhập IP + PIN đang hiện, cổng 9999). Hình ở máy phụ phải hiện đúng màn hình mở rộng
+   (hình nền/cửa sổ), không còn xanh toàn màn.
+3. Nếu vẫn xanh: gửi `%TEMP%\TwinScreen-decode.log` + `TwinScreen-display.log` từ máy phụ —
+   log sẽ ghi rõ `loi giai ma #n: TS-DEC-138 ...` nếu vẫn chép ra khung toàn 0, hoặc
+   `chuyen sang bo giai ma phan mem du phong` nếu đã tự lùi.

@@ -700,7 +700,11 @@ impl MfDxvaDecoder {
     /// phần hiển thị, bỏ phần đệm căn 16 (vd 1920x1088 -> 1920x1080). Trả kèm
     /// kích thước THẬT đã cắt để bộ gọi không được âm thầm bỏ khung khi texture
     /// của driver có cỡ khác kích thước ảnh hiển thị (lỗi "decoded=0, lỗi=0").
-    fn download_nv12(&mut self, tex: &ID3D11Texture2D) -> BackendResult<(Vec<u8>, u32, u32)> {
+    fn download_nv12(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        subresource: u32,
+    ) -> BackendResult<(Vec<u8>, u32, u32)> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
         if desc.Width == 0 || desc.Height == 0 {
@@ -748,7 +752,16 @@ impl MfDxvaDecoder {
         let Some((staging, _, _)) = &self.staging else {
             return Err(BackendError::Message("TS-DEC-133 thiếu staging".into()));
         };
-        unsafe { self.context.CopyResource(staging, tex) };
+        // Bộ giải mã DXVA (Media Foundation) thường cấp khung ra dưới dạng
+        // Texture2DArray (nhiều lát cho DPB) và ghi rõ lát đang chứa ảnh qua
+        // GetSubresourceIndex. CopyResource cả texture mảng sang Texture2D
+        // không hợp lệ: driver bỏ qua im lặng, staging để nguyên toàn số 0
+        // (NV12 0/0 -> màn hình xanh lá) mà giải mã vẫn báo thành công.
+        // Chép đúng subresource đã chỉ định sang lát 0 của staging.
+        unsafe {
+            self.context
+                .CopySubresourceRegion(staging, 0, 0, 0, 0, tex, subresource, None)
+        };
         let mut mapped = windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             self.context
@@ -799,7 +812,18 @@ impl MfDxvaDecoder {
                 }
             }
         }
+        // Phòng vệ: khung NV12 toàn số 0 (Y=0, U=V=0 -> xanh lá) không phải
+        // ảnh thật (ảnh đen dải giới hạn có Y=16). Nếu chép texture hỏng
+        // (driver lạ, lát sai) thì báo lỗi để luồng nhận tự lùi phần mềm thay
+        // vì "kết nối thành công" với màn hình xanh.
+        let all_zero = out.is_empty() || out.iter().step_by(4096).all(|&b| b == 0);
         unsafe { self.context.Unmap(staging, 0) };
+        if all_zero {
+            return Err(BackendError::Message(format!(
+                "TS-DEC-138 khung NV12 toan so 0 (texture {}x{}, array={}, sub={})",
+                desc.Width, desc.Height, desc.ArraySize, subresource
+            )));
+        }
         Ok((out, vw, vh))
     }
 
@@ -846,8 +870,11 @@ impl MfDxvaDecoder {
                                 .map_err(|e| {
                                     BackendError::Message(format!("TS-DEC-143 GetResource: {e}"))
                                 })?;
+                                // Lát trong texture mảng của bộ giải mã (mặc định
+                                // lát 0 khi driver không cung cấp chỉ số).
+                                let sub = unsafe { dxgi.GetSubresourceIndex() }.unwrap_or(0);
                                 if let Some(tex) = res_tex {
-                                    latest = Some(self.download_nv12(&tex)?);
+                                    latest = Some(self.download_nv12(&tex, sub)?);
                                 }
                             }
                             Err(_) => {
@@ -1080,6 +1107,107 @@ mod hw_decoder_bench {
         assert_eq!(nv12_uv_offset(1920, 1088), 1920 * 1088);
         assert_eq!(nv12_uv_offset(2048, 1080), 2048 * 1080);
         assert_eq!(nv12_uv_offset(1920, 0), 0);
+    }
+
+    /// Bộ giải mã DXVA đưa khung ra dưới dạng texture mảng (nhiều lát cho DPB)
+    /// và chỉ rõ lát chứa ảnh bằng `GetSubresourceIndex`. `CopyResource` cả mảng
+    /// sang staging 2D không hợp lệ (driver bỏ qua, staging toàn 0 -> màn hình
+    /// xanh), nên phải chép đúng lát bằng `CopySubresourceRegion`.
+    #[test]
+    fn copy_subresource_from_nv12_array_reads_selected_slice() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT,
+        };
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        if created.is_err() {
+            eprintln!("bỏ qua: không tạo được thiết bị D3D11");
+            return;
+        }
+        let device = device.expect("device");
+        let context = context.expect("context");
+        let (w, h) = (64u32, 32u32);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 2,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut arr: Option<ID3D11Texture2D> = None;
+        if unsafe { device.CreateTexture2D(&desc, None, Some(&mut arr)) }.is_err() {
+            eprintln!("bỏ qua: driver không tạo được texture NV12 mảng");
+            return;
+        }
+        let arr = arr.expect("array texture");
+        // Lát 0: ảnh xám tối (Y=40, U=V=16); lát 1: Y=200, U=64, V=240.
+        let make = |y: u8, u: u8, v: u8| {
+            let mut b = vec![y; (w * h) as usize];
+            for _ in 0..(w * h / 2) {
+                b.push(u);
+                b.push(v);
+            }
+            b
+        };
+        let d0 = make(40, 16, 16);
+        let d1 = make(200, 64, 240);
+        let depth = w * h * 3 / 2;
+        unsafe {
+            context.UpdateSubresource(&arr, 0, None, d0.as_ptr().cast(), w, depth);
+            context.UpdateSubresource(&arr, 1, None, d1.as_ptr().cast(), w, depth);
+        }
+        let sdesc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&sdesc, None, Some(&mut staging)) }.expect("staging");
+        let staging = staging.expect("staging texture");
+        // Chép lát 1 (không phải lát 0) sang staging.
+        unsafe { context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &arr, 1, None) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map");
+        let src = mapped.pData as *const u8;
+        let row = mapped.RowPitch as usize;
+        let uv = unsafe { *src.add(row * h as usize) };
+        let v = unsafe { *src.add(row * h as usize + 1) };
+        let y = unsafe { *src };
+        unsafe { context.Unmap(&staging, 0) };
+        assert_eq!(y, 200, "phải đọc mặt Y của lát được chỉ định");
+        assert_eq!((uv, v), (64, 240), "phải đọc mặt UV của lát 1");
     }
 
     /// Bộ giải mã mặc định của giao diện phải chọn đường GPU khi máy có DXVA.
