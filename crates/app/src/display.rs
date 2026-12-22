@@ -461,6 +461,7 @@ fn frac_bits(origin: (i32, i32), size: (u32, u32), pt: (i32, i32)) -> (i32, i32)
 fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     let raw = hwnd.0 as usize;
     thread::spawn(move || {
+        crate::boost_input_priority();
         let hwnd = HWND(raw as *mut core::ffi::c_void);
         let _ = unsafe { timeBeginPeriod(1) };
         let mut sock: Option<(std::net::SocketAddr, std::net::UdpSocket)> = None;
@@ -474,6 +475,11 @@ fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle
             (VK_MBUTTON.0 as i32, 5u8, 6u8),
         ];
         let mut last_frac = (0i32, 0i32);
+        let mut events: Vec<(u8, usize)> = Vec::with_capacity(8);
+        // Nhớ lần dò `WindowFromPoint` gần nhất: con trỏ đứng yên và cửa sổ
+        // không đổi thì `over` không đổi, khỏi gọi lại mỗi 2 ms.
+        type HitCache = ((i32, i32, i32, i32), (i32, i32), bool, Instant);
+        let mut hit_cache: Option<HitCache> = None;
         while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
             let now = Instant::now();
             let target = INPUT_TARGET.lock().ok().and_then(|g| *g);
@@ -510,9 +516,8 @@ fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle
             // chỉ cần MỘT lần GetCursorPos/WindowFromPoint mỗi vòng (trước đây
             // hai lần, cộng thêm khoá làm chậm vòng phản hồi chuột/phím).
             let mut pt = POINT::default();
-            let mut events: Vec<(u8, usize)> = Vec::new();
+            events.clear();
             let pos_to_send;
-            let (fx, fy);
             {
                 let mut mode = CURSOR_MODE.lock().unwrap_or_else(|p| p.into_inner());
                 if unsafe { GetCursorPos(&mut pt) }.is_err() {
@@ -520,11 +525,23 @@ fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                let over = pt.x >= ox
-                    && pt.y >= oy
-                    && pt.x < ox + cw as i32
-                    && pt.y < oy + ch as i32
-                    && unsafe { WindowFromPoint(pt) } == hwnd;
+                let view_key = (ox, oy, cw as i32, ch as i32);
+                let in_bounds =
+                    pt.x >= ox && pt.y >= oy && pt.x < ox + cw as i32 && pt.y < oy + ch as i32;
+                let over = match hit_cache {
+                    Some((vk, p, o, at))
+                        if vk == view_key
+                            && p == (pt.x, pt.y)
+                            && at.elapsed() < Duration::from_millis(50) =>
+                    {
+                        o
+                    }
+                    _ => {
+                        let o = in_bounds && unsafe { WindowFromPoint(pt) } == hwnd;
+                        hit_cache = Some((view_key, (pt.x, pt.y), o, now));
+                        o
+                    }
+                };
                 let mut raw_states = [(false, false); 3];
                 for (i, (vk, _, _)) in buttons.iter().enumerate() {
                     let ks = unsafe { GetAsyncKeyState(*vk) } as u16;
@@ -536,23 +553,28 @@ fn spawn_input_thread(hwnd: HWND, closed: Arc<AtomicBool>) -> thread::JoinHandle
                 }
                 let any_sent = tracker.any_sent();
                 pos_to_send = mode.local_sample((pt.x, pt.y), now, over, any_sent);
-                (fx, fy) = frac_bits((ox, oy), (cw, ch), (pt.x, pt.y));
             }
-            last_frac = (fx, fy);
             if let Some(s) = sock_ref {
                 if let Some(p) = pos_to_send {
                     let (sfx, sfy) = frac_bits((ox, oy), (cw, ch), p);
+                    last_frac = (sfx, sfy);
                     send_tsin(s, 0, sfx, sfy);
                 }
-                for &(action, i) in &events {
-                    let kind = if action == 1 {
-                        buttons[i].1
-                    } else {
-                        buttons[i].2
-                    };
-                    // Gói nút mang kèm toạ độ hiện tại: máy chính đặt đúng chỗ rồi
-                    // bấm trong cùng một gói, không chờ gói vị trí trước đó.
-                    send_tsin(s, kind, fx, fy);
+                if !events.is_empty() {
+                    // Chỉ tính phân số khi thật sự gửi gói (bình thường không có
+                    // sự kiện nào thì khỏi tốn phép chia mỗi 2 ms).
+                    let (fx, fy) = frac_bits((ox, oy), (cw, ch), (pt.x, pt.y));
+                    last_frac = (fx, fy);
+                    for &(action, i) in &events {
+                        let kind = if action == 1 {
+                            buttons[i].1
+                        } else {
+                            buttons[i].2
+                        };
+                        // Gói nút mang kèm toạ độ hiện tại: máy chính đặt đúng chỗ
+                        // rồi bấm trong cùng một gói, không chờ gói vị trí trước đó.
+                        send_tsin(s, kind, fx, fy);
+                    }
                 }
             }
             // 2 ms (500 Hz) đủ để bắt cú bấm/kéo của chuột và gần như không
@@ -587,11 +609,12 @@ fn spawn_cursor_thread(
     // `HWND` không phải kiểu Send, nên luồng nhận con số rồi tự dựng lại handle.
     let raw = hwnd.0 as usize;
     thread::spawn(move || {
+        crate::boost_input_priority();
         let hwnd = HWND(raw as *mut core::ffi::c_void);
         let _ = unsafe { timeBeginPeriod(1) };
         // Ngủ có tín hiệu: có gói vị trí mới (`nudge_cursor`) thì thức NGAY nên
         // độ trễ áp vị trí không phụ thuộc nhịp ngủ; khi không có gói nào thì
-        // chỉ cần dậy thưa (8 ms) để tự kiểm tra lại trạng thái. Trước đây ngủ
+        // chỉ cần dậy thưa (20 ms) để tự kiểm tra lại trạng thái. Trước đây ngủ
         // tối đa 1 ms nên luồng này thức ~1000 lần/giây, gọi GetCursorPos +
         // WindowFromPoint liên tục dù chuột đứng yên, tranh CPU với luồng vẽ.
         let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
@@ -599,16 +622,17 @@ fn spawn_cursor_thread(
             *g = Some(wake_tx);
         }
         while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
+            const IDLE_WAIT_MS: u64 = 20;
             let Some((ox, oy, cw, ch)) = CURSOR_VIEW.lock().ok().and_then(|g| *g) else {
-                wait_cursor(&wake_rx, 8);
+                wait_cursor(&wake_rx, IDLE_WAIT_MS);
                 continue;
             };
             if cw == 0 || ch == 0 {
-                wait_cursor(&wake_rx, 8);
+                wait_cursor(&wake_rx, IDLE_WAIT_MS);
                 continue;
             }
             let Some((fx, fy, vis, _sid)) = cursor_state.lock().ok().and_then(|g| *g) else {
-                wait_cursor(&wake_rx, 8);
+                wait_cursor(&wake_rx, IDLE_WAIT_MS);
                 continue;
             };
             if !vis {
@@ -618,7 +642,7 @@ fn spawn_cursor_thread(
                 // nhận đang rê thì gói TSC1 của máy chính có thể báo ẩn vài chục
                 // ms trước khi kịp chạy theo vị trí TSIN vừa gửi; cứ để hết hạn
                 // tự nhiên.
-                wait_cursor(&wake_rx, 8);
+                wait_cursor(&wake_rx, IDLE_WAIT_MS);
                 continue;
             }
             let (tx, ty) = clamp_cursor_target(ox, oy, cw, ch, fx, fy);
@@ -628,15 +652,26 @@ fn spawn_cursor_thread(
             // (tránh nhận nhầm là người dùng máy nhận tự rê chuột, và tránh kéo
             // con trỏ về chỗ cũ ngay sau khi người dùng vừa nhích).
             let mut mode = CURSOR_MODE.lock().unwrap_or_else(|p| p.into_inner());
-            let mut pt = POINT::default();
-            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                let over = unsafe { WindowFromPoint(pt) } == hwnd;
-                if let Some((x, y)) = mode.remote_target((tx, ty), (pt.x, pt.y), now, vis, over) {
-                    let _ = unsafe { SetCursorPos(x, y) };
+            // Gói TSC1 lặp lại (keepalive mỗi 40 ms, hoặc gói trùng trên đường
+            // hình) mà đích không đổi, không có phiên nhường chuột/đích cũ: khỏi
+            // gọi GetCursorPos + WindowFromPoint. Luồng nhập vẫn tự phát hiện
+            // người dùng máy nhận rê chuột và xoá trạng thái khi rời cửa sổ.
+            let same_target = mode.applied == Some((tx, ty))
+                && mode.pending.is_none()
+                && mode.stale.is_none()
+                && !mode.local_active(now);
+            if !same_target {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    let over = unsafe { WindowFromPoint(pt) } == hwnd;
+                    if let Some((x, y)) = mode.remote_target((tx, ty), (pt.x, pt.y), now, vis, over)
+                    {
+                        let _ = unsafe { SetCursorPos(x, y) };
+                    }
                 }
             }
             drop(mode);
-            wait_cursor(&wake_rx, 8);
+            wait_cursor(&wake_rx, IDLE_WAIT_MS);
         }
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
             *g = None;
@@ -1195,6 +1230,10 @@ fn run_display_loop(
     let mut ncur: u32 = 0;
     // HCURSOR của hình đang dùng, để khôi phục sau khi máy chính ẩn con trỏ.
     let mut shown_cursor: usize = 0;
+    // Hình con trỏ đã thực sự gọi `SetCursor` gần nhất và lúc gọi: chỉ gọi lại
+    // khi hình/ẩn-hiện đổi (hoặc thỉnh thoảng đồng bộ lại), không gọi mỗi khung.
+    let mut applied_cursor: Option<usize> = None;
+    let mut applied_cursor_at = Instant::now();
     let mut cursor_cache: HashMap<(u32, u32), NativeCursor> = HashMap::new();
     // Chỉ báo một lần khi phải quay về đường CPU, tránh ghi log mỗi khung.
     let mut gpu_warned = false;
@@ -1240,6 +1279,7 @@ fn run_display_loop(
             cursor_cache.clear();
             CURRENT_CURSOR.store(arrow.0 as usize, Ordering::Relaxed);
             shown_cursor = 0;
+            applied_cursor = None;
             let recreated = {
                 drop(renderer);
                 let hwnd_new: twinscreen_platform::PlatformHwnd =
@@ -1294,6 +1334,7 @@ fn run_display_loop(
         // Hình con trỏ = ảnh con trỏ THẬT của máy chính (TSC2), nguyên màu/alpha,
         // đúng cỡ (không tô trắng/không viền/không phóng to) — chỉ một con trỏ.
         let remote = cursor_state.lock().map(|g| *g).unwrap_or(None);
+        let mut want_cursor: Option<usize> = None;
         if let Some((_cfx, _cfy, cvis, sid)) = remote {
             // Đang nhường chuột cho người dùng máy nhận (local control) thì con
             // trỏ phải luôn hiện: gói TSC1 của máy chính có thể còn báo ẩn vài
@@ -1317,7 +1358,6 @@ fn run_display_loop(
                     }
                     if let Some(nc) = cursor_cache.get(&key) {
                         CURRENT_CURSOR.store(nc.hcur.0 as usize, Ordering::Relaxed);
-                        let _ = unsafe { SetCursor(nc.hcur) };
                         shown_key = Some(key);
                         shown_cursor = nc.hcur.0 as usize;
                         ncur += 1;
@@ -1333,7 +1373,7 @@ fn run_display_loop(
             if !cvis {
                 // Máy chính đang ẩn con trỏ (gõ phím, xem video...): ẩn luôn ở đây.
                 CURRENT_CURSOR.store(0, Ordering::Relaxed);
-                let _ = unsafe { SetCursor(HCURSOR(std::ptr::null_mut())) };
+                want_cursor = Some(0);
             } else {
                 // Bảo đảm Windows đang dùng đúng hình con trỏ, kể cả khi không có
                 // thông điệp WM_SETCURSOR nào (con trỏ đứng yên).
@@ -1345,9 +1385,19 @@ fn run_display_loop(
                     };
                     CURRENT_CURSOR.store(restore, Ordering::Relaxed);
                 }
-                let cur = CURRENT_CURSOR.load(Ordering::Relaxed);
-                let _ = unsafe { SetCursor(HCURSOR(cur as *mut core::ffi::c_void)) };
+                want_cursor = Some(CURRENT_CURSOR.load(Ordering::Relaxed));
             }
+        }
+        // Chỉ gọi `SetCursor` khi hình/ẩn-hiện thật sự đổi, hoặc đồng bộ lại
+        // mỗi 500 ms (lỡ WM_SETCURSOR của hệ thống ghi đè). Trước đây gọi mỗi
+        // vòng vẽ (~60 lần/giây) dù không đổi — thừa và tranh việc với luồng vẽ.
+        if let Some(cur) = want_cursor
+            && (applied_cursor != Some(cur)
+                || applied_cursor_at.elapsed() >= Duration::from_millis(500))
+        {
+            let _ = unsafe { SetCursor(HCURSOR(cur as *mut core::ffi::c_void)) };
+            applied_cursor = Some(cur);
+            applied_cursor_at = Instant::now();
         }
 
         // Lấy khung MỚI NHẤT: khung nào tới sau ghi đè khung chưa vẽ.

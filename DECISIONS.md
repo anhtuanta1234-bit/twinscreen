@@ -2196,3 +2196,66 @@ v0.2.61 rồi kiểm:
 4. Rê chuột qua lại giữa hai máy (nhường quyền): không giật qua lại, bấm/kéo
    chuột và gõ phím vẫn phản hồi đúng. Có vấn đề gửi log `%TEMP%\TwinScreen-*.log`
    cả hai máy kèm version.
+
+## D069 — v0.2.64: con trỏ luôn trắng viền đen như máy chính; giảm độ trễ chuột/nhập khi máy bận (mở trình duyệt)
+
+**Bối cảnh / yêu cầu người dùng:** sau v0.2.63 vẫn thấy máy phụ hơi trễ khi mở ứng dụng trình
+duyệt và khi kéo chuột bị delay nhẹ; con trỏ ở máy phụ phải lấy từ chính máy chính, hiển thị
+đúng màu trắng viền đen như các con trỏ trên máy chính.
+
+**Nguyên nhân tìm thấy trong mã:**
+1. `extract_cursor_image` tô lại phần sáng của ảnh con trỏ theo khóa `CursorColor` của Windows
+   (`HKCU\Software\Microsoft\Accessibility\CursorColor`, máy dev đang là `0xbfff` → RGB gần trắng
+   ngà). Với `CursorColor` khác trắng tinh, con trỏ máy phụ bị ngả màu thay vì trắng viền đen gốc.
+2. Ba luồng chuột/nhập (gửi vị trí `TSC1` ở máy chính, nhận `TSC1` ở máy phụ, gửi/nhận nhập
+   `TSIN` hai phía) chạy ưu tiên mặc định; khi máy chính bận GPU/CPU vừa mở trình duyệt, chúng
+   bị xếp sau luồng chụp/nén/vẽ. Luồng gửi con trỏ còn gọi `GetCursorInfo` mỗi 2 ms kể cả khi
+   con trỏ đứng yên; luồng nhập máy phụ gọi `WindowFromPoint` mỗi 2 ms; luồng con trỏ máy phụ
+   dậy 8 ms/lần và gọi `GetCursorPos`+`WindowFromPoint` dù đích `TSC1` không đổi; vòng vẽ gọi
+   `SetCursor` mỗi khung hình.
+3. Log thật phiên LAN v0.2.62 (`192.168.1.170`): nhịp gửi và vẽ thực tế ~35 fps, `ghep = giai_ma
+   = da_ve` từng cửa sổ 0,5 s (không mất gói, không tràn hàng đợi), tức nghẽn nằm ở nhịp nguồn
+   cập nhật màn hình ảo, không phải bỏ khung trong app; chỉ có 1 lần mất quyền chụp trong cả
+   phiên. Vì vậy đợt này không hứa tăng fps nguồn, chỉ cắt việc thừa và ưu tiên luồng chuột/nhập.
+
+**Quyết định:**
+1. **Bỏ tô màu con trỏ:** xóa `cursor_custom_color`/`apply_cursor_color`; `extract_cursor_image`
+   giữ nguyên màu gốc của Windows (ruột trắng, viền đen, khử răng cưa). Test
+   `derive_cursor_bgra_keeps_white_fill_and_black_outline` khẳng định trong suốt/đen/trắng đúng
+   sau khi suy alpha; giữ test cũ `derive_cursor_bgra_recovers_color_and_alpha`.
+2. **Ưu tiên luồng chuột/nhập:** thêm `boost_input_priority()` dùng
+   `SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST)` cho luồng gửi `TSC1`, luồng
+   nhận `TSC1` (cổng `port+1`), luồng nhận `TSIN` (máy chính), luồng gửi `TSIN` và luồng áp vị
+   trí con trỏ (máy phụ). Các luồng này gần như luôn ngủ nên không chiếm CPU; không áp dụng cho
+   luồng chụp/nén/giải mã/vẽ.
+3. **Bớt gọi API thừa trên đường nóng:**
+   - Gửi `TSC1`: chỉ gọi `GetCursorInfo` (ẩn/hiện + đổi hình) khi con trỏ vừa di chuyển, khi
+     đứng yên thì dò thưa mỗi 16 ms; vị trí vẫn lấy mẫu mỗi 2 ms. Gói 25 byte dùng mảng trên
+     stack thay `Vec` (không cấp phát mỗi gói).
+   - Nhận/áp vị trí con trỏ: gói `TSC1` trùng đích khi đã áp, không có đích chờ/đích cũ và
+     không trong thời gian nhường chuột thì bỏ qua `GetCursorPos`+`WindowFromPoint`; hết hạn
+     chờ rảnh 8 ms → 20 ms (vẫn thức ngay theo `nudge_cursor`).
+   - Luồng nhập máy phụ: nhớ kết quả `WindowFromPoint` theo (vùng cửa sổ, toạ độ, 50 ms) để con
+     trỏ đứng yên khỏi dò lại mỗi vòng; chỉ tính `frac_bits` khi thật sự gửi gói.
+   - Vòng vẽ máy phụ: chỉ `SetCursor` khi hình/ẩn-hiện đổi, đồng bộ lại mỗi 500 ms thay vì mỗi
+     khung hình.
+4. **Không đổi giao thức** (`TSC1`/`TSC2`/`TSIN`/`TSFB`) và không đổi hành vi nhường chuột
+   D064–D068; giữ `LOCAL_LEASE = 150 ms`, `CURSOR_JITTER_PX = 3`, `LOCAL_TAKEOVER_SAMPLES = 2`.
+5. **Kiểm chứng:** gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, v0.2.64; app 27 passed/8
+   ignored, netcore 28, platform 11 passed/17 ignored). Loopback một máy (127.0.0.1:9999,
+   1920×1080, DXVA, `--low-latency`): máy gửi `sent_frames=120, sent_packets=1620`; máy nhận
+   `ghep=120; giai_ma=120; da_ve=120; sai_khoa=0; sai_dinh_dang=0`; độ trễ máy nhận (ghép đủ
+   gói → giải mã xong) trung bình 6,6 ms, gần nhất 5,3 ms; giải mã trung bình 5,9 ms, cao nhất
+   28,5 ms. Chưa đo được trên hai máy/WiFi thật; không hứa delay bằng 0, việc giảm trễ thật khi
+   mở trình duyệt trên máy chính và cảm giác kéo chuột ở máy phụ là **[CẦN NGƯỜI TEST]**.
+
+**[CẦN NGƯỜI TEST]** — cập nhật **cả hai máy** lên v0.2.64 rồi kiểm:
+1. Con trỏ mũi tên/bàn tay/chữ I ở máy phụ đúng **trắng ruột, viền đen**, cùng cỡ, cùng kiểu
+   như con trỏ trên máy chính, kể cả khi máy chính đặt màu con trỏ tùy chỉnh khác.
+2. Mở Chrome/Edge/Cốc Cốc trên máy chính (lần đầu, nhiều tab) và kéo cửa sổ liên tục: hình máy
+   phụ hồi nhanh, không đứng lâu; kéo chuột trên máy phụ ít/không còn trễ.
+3. Kéo chuột nhanh/chậm, dừng lại đúng chỗ, bấm/kéo/thả/gõ phím và lăn chuột vẫn phản hồi
+   đúng; nhường quyền qua lại giữa hai máy không giật.
+4. So sánh CPU máy chính/máy phụ khi để yên (Task Manager) và xem log
+   `%TEMP%\TwinScreen-encoder.log`, `TwinScreen-display.log` nếu có bất thường; gửi kèm
+   version hai máy.

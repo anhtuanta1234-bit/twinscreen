@@ -891,6 +891,7 @@ fn spawn_cursor_receiver(
     display_closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        boost_input_priority();
         let _timer = TimerGuard::new();
         let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
         let mut buf = [0u8; 65_536];
@@ -979,6 +980,19 @@ impl Drop for TimerGuard {
         unsafe {
             let _ = windows::Win32::Media::timeEndPeriod(1);
         }
+    }
+}
+
+/// Nâng ưu tiên luồng chuột/nhập lên mức cao nhất của tiến trình. Các luồng này
+/// gần như luôn ngủ chờ gói/tín hiệu nên không chiếm CPU, nhưng khi CPU bận
+/// (vừa mở trình duyệt, tải trang, nén khung...) chúng vẫn được lên lịch trước
+/// luồng chụp/nén/vẽ — giảm độ trễ chuột và cú bấm. KHÔNG dùng cho luồng video.
+pub(crate) fn boost_input_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
 
@@ -1642,6 +1656,7 @@ fn spawn_input_listener(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
+        boost_input_priority();
         // Cổng 9998 có thể còn bị luồng của phiên trước giữ vài trăm ms: thử lại
         // thay vì bỏ luôn, nếu không phiên mới mất điều khiển chuột.
         let mut bound = None;
@@ -1872,17 +1887,6 @@ fn cursor_display_size() -> u32 {
         .clamp(8.0, 512.0) as u32
 }
 
-/// Màu con trỏ tùy chỉnh của Windows 11 (COLORREF `0x00BBGGRR`), nếu người
-/// dùng có đặt màu khác trắng mặc định. Trắng/0/thiếu khóa = không tô.
-fn cursor_custom_color() -> Option<u32> {
-    let c = reg_dword_hkcu("Software\\Microsoft\\Accessibility", "CursorColor")? & 0x00FF_FFFF;
-    if c == 0 || c == 0x00FF_FFFF {
-        None
-    } else {
-        Some(c)
-    }
-}
-
 /// Vẽ `HCURSOR` lên nền đặc `(B,G,R)` ở đúng cỡ hiển thị, trả ảnh BGRA
 /// top-down. Dùng GDI `DrawIconEx` để Windows tự nội suy đúng như con trỏ thật
 /// (kể cả con trỏ đơn sắc/AND-XOR hay con trỏ màu 32bpp).
@@ -1985,23 +1989,10 @@ fn derive_cursor_bgra(black: &[u8], white: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Tô màu con trỏ theo màu tùy chỉnh của Windows 11: phần trắng (sáng) thành
-/// `color_rgb` (COLORREF), phần đen/viền giữ tối, alpha giữ nguyên.
-fn apply_cursor_color(bgra: &mut [u8], color_rgb: u32) {
-    let r = color_rgb & 0xFF;
-    let g = (color_rgb >> 8) & 0xFF;
-    let b = (color_rgb >> 16) & 0xFF;
-    for p in bgra.as_chunks_mut::<4>().0 {
-        if p[3] == 0 {
-            continue;
-        }
-        let lum =
-            ((p[2] as u32 * 299 + p[1] as u32 * 587 + p[0] as u32 * 114 + 500) / 1000).min(255);
-        p[0] = ((b * lum + 127) / 255) as u8;
-        p[1] = ((g * lum + 127) / 255) as u8;
-        p[2] = ((r * lum + 127) / 255) as u8;
-    }
-}
+// Con trỏ giữ nguyên màu gốc của Windows (mũi tên/bàn tay/chữ I: ruột trắng,
+// viền đen, khử răng cưa) — KHÔNG tô lại theo màu tùy chỉnh `CursorColor` để
+// con trỏ máy phụ luôn trắng viền đen như con trỏ chuẩn trên máy chính (yêu
+// cầu người dùng; xem D069).
 
 fn scale_hotspot(v: u32, from: u32, to: u32) -> u16 {
     let from = from.max(1) as u64;
@@ -2010,9 +2001,9 @@ fn scale_hotspot(v: u32, from: u32, to: u32) -> u16 {
 }
 
 /// Trích hình con trỏ hiện tại từ một `HCURSOR` ở ĐÚNG cỡ đang hiển thị trên
-/// máy chính (kể cả phóng to theo thiết lập Windows / DPI) và đúng màu (kể cả
-/// màu con trỏ tùy chỉnh của Windows 11). Nhờ vậy máy phụ hiện con trỏ cùng
-/// kích thước, cùng màu, cùng độ nét như máy chính.
+/// máy chính (kể cả phóng to theo thiết lập Windows / DPI), giữ nguyên màu gốc
+/// (trắng + viền đen, kể cả khử răng cưa). Nhờ vậy máy phụ hiện con trỏ cùng
+/// kích thước, cùng màu, cùng độ nét như con trỏ máy chính.
 fn extract_cursor_image(
     hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
 ) -> Option<CursorImage> {
@@ -2077,10 +2068,7 @@ fn extract_cursor_image(
     let (Some(black), Some(white)) = (black, white) else {
         return None;
     };
-    let mut bgra = derive_cursor_bgra(&black, &white);
-    if let Some(color) = cursor_custom_color() {
-        apply_cursor_color(&mut bgra, color);
-    }
+    let bgra = derive_cursor_bgra(&black, &white);
     Some(CursorImage {
         w: size as u16,
         h: size as u16,
@@ -2168,6 +2156,7 @@ fn spawn_cursor_sender(
         use windows::Win32::UI::WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, CopyIcon, DestroyIcon, GetCursorInfo, HICON,
         };
+        boost_input_priority();
         // Đồng hồ 1 ms: trước đây `sleep(4 ms)` thật sự ngủ ~15,6 ms nên con trỏ
         // bên máy phụ trễ thấy rõ khi rê nhanh. Lấy mẫu mỗi 2 ms (500 Hz) là quá
         // đủ cho màn hình 60–144 Hz, đồng thời giảm một nửa số lần đánh thức và
@@ -2217,6 +2206,8 @@ fn spawn_cursor_sender(
         // khi đã ẩn liên tục ≥ 60 ms; báo hiện lại thì ngay lập tức.
         let mut hidden_since: Option<std::time::Instant> = None;
         let mut visible_stable = false;
+        let mut last_pt: Option<(i32, i32)> = None;
+        let mut last_info_at = std::time::Instant::now() - Duration::from_millis(20);
         loop {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
@@ -2237,41 +2228,50 @@ fn spawn_cursor_sender(
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
-            let mut ci = CURSORINFO {
-                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-                ..Default::default()
-            };
-            let raw_showing = unsafe { GetCursorInfo(&mut ci) }.is_ok()
-                && (ci.flags.0 & CURSOR_SHOWING.0) != 0
-                && !ci.hCursor.0.is_null();
-            if raw_showing {
-                hidden_since = None;
-                visible_stable = true;
-            } else {
-                let since = *hidden_since.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed() >= Duration::from_millis(60) {
-                    visible_stable = false;
+            // `GetCursorInfo` chỉ cần gọi khi con trỏ vừa di chuyển, và khi đứng
+            // yên thì dò thưa mỗi 16 ms (đủ để bắt đổi hình/ẩn hiện) — bớt một
+            // lời gọi hệ thống nặng mỗi 2 ms, nhường CPU cho chụp/nén khi máy
+            // chính đang bận (mở trình duyệt...). Vị trí vẫn lấy mẫu 2 ms/lần.
+            let moved = last_pt != Some((pt.x, pt.y));
+            if moved || last_info_at.elapsed() >= Duration::from_millis(16) {
+                last_pt = Some((pt.x, pt.y));
+                last_info_at = std::time::Instant::now();
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                    ..Default::default()
+                };
+                let raw_showing = unsafe { GetCursorInfo(&mut ci) }.is_ok()
+                    && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+                    && !ci.hCursor.0.is_null();
+                if raw_showing {
+                    hidden_since = None;
+                    visible_stable = true;
+                } else {
+                    let since = *hidden_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= Duration::from_millis(60) {
+                        visible_stable = false;
+                    }
                 }
-            }
-            // Hình con trỏ thật của máy chính: đổi handle thì sao chép ngay (rẻ)
-            // và đẩy sang luồng trích ảnh; gói vị trí TSC1 mang shape_id mới,
-            // máy nhận giữ hình cũ tới khi ảnh mới tới đủ mảnh (không nháy).
-            let hval = if raw_showing {
-                ci.hCursor.0 as usize
-            } else {
-                0
-            };
-            if raw_showing
-                && hval != last_hcursor
-                && let Ok(hicon) = unsafe { CopyIcon(HICON(ci.hCursor.0)) }
-            {
-                shape_id = shape_id.wrapping_add(1).max(1);
-                last_hcursor = hval;
-                let sent = shape_tx
-                    .as_ref()
-                    .is_some_and(|tx| tx.send((shape_id, hicon.0 as usize)).is_ok());
-                if !sent {
-                    let _ = unsafe { DestroyIcon(hicon) };
+                // Hình con trỏ thật của máy chính: đổi handle thì sao chép ngay (rẻ)
+                // và đẩy sang luồng trích ảnh; gói vị trí TSC1 mang shape_id mới,
+                // máy nhận giữ hình cũ tới khi ảnh mới tới đủ mảnh (không nháy).
+                let hval = if raw_showing {
+                    ci.hCursor.0 as usize
+                } else {
+                    0
+                };
+                if raw_showing
+                    && hval != last_hcursor
+                    && let Ok(hicon) = unsafe { CopyIcon(HICON(ci.hCursor.0)) }
+                {
+                    shape_id = shape_id.wrapping_add(1).max(1);
+                    last_hcursor = hval;
+                    let sent = shape_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.send((shape_id, hicon.0 as usize)).is_ok());
+                    if !sent {
+                        let _ = unsafe { DestroyIcon(hicon) };
+                    }
                 }
             }
             let fx = (pt.x - ox) as f32 / ow;
@@ -2303,14 +2303,14 @@ fn spawn_cursor_sender(
             let keepalive = last_send_at.elapsed() >= Duration::from_millis(40);
             if changed || keepalive {
                 seq = seq.wrapping_add(1);
-                let mut cp = Vec::with_capacity(25);
-                cp.extend_from_slice(b"TSC1");
-                cp.extend_from_slice(&sfx.to_bits().to_le_bytes());
-                cp.extend_from_slice(&sfy.to_bits().to_le_bytes());
-                cp.push(if vis { 1 } else { 0 });
-                cp.extend_from_slice(&shape_id.to_le_bytes());
-                cp.extend_from_slice(&cursor_scale.to_le_bytes());
-                cp.extend_from_slice(&seq.to_le_bytes());
+                let mut cp = [0u8; 25];
+                cp[..4].copy_from_slice(b"TSC1");
+                cp[4..8].copy_from_slice(&sfx.to_bits().to_le_bytes());
+                cp[8..12].copy_from_slice(&sfy.to_bits().to_le_bytes());
+                cp[12] = if vis { 1 } else { 0 };
+                cp[13..17].copy_from_slice(&shape_id.to_le_bytes());
+                cp[17..21].copy_from_slice(&cursor_scale.to_le_bytes());
+                cp[21..25].copy_from_slice(&seq.to_le_bytes());
                 if let Some(d) = &dedicated {
                     let _ = d.send_to(&cp, &cursor_target);
                 }
@@ -3706,7 +3706,7 @@ mod link_tests {
 
 #[cfg(test)]
 mod cursor_color_tests {
-    use super::{apply_cursor_color, derive_cursor_bgra, scale_hotspot};
+    use super::{derive_cursor_bgra, scale_hotspot};
 
     /// Hai nền đen/trắng phải suy lại đúng màu thẳng + alpha của con trỏ:
     /// trắng đục trên nền đen ra trắng/đen, trắng mờ alpha 128 ra xám 128,
@@ -3723,19 +3723,25 @@ mod cursor_color_tests {
         assert_eq!(&out[8..12], &[0, 0, 0, 0]);
     }
 
-    /// Màu tùy chỉnh theo COLORREF `0x00BBGGRR`: phần trắng thành đúng màu,
-    /// phần đen vẫn đen, alpha không đổi.
+    /// Con trỏ chuẩn phải ra ruột TRẮNG, viền ĐEN, ngoài viền trong suốt — đúng
+    /// yêu cầu "trắng viền đen", không bị tô màu tùy chỉnh của Windows.
     #[test]
-    fn apply_cursor_color_uses_colorref_and_keeps_alpha() {
-        let mut px = vec![
-            255, 255, 255, 255, // trắng đục -> thành màu
-            0, 0, 0, 255, // đen -> vẫn đen
-            255, 255, 255, 0, // trong suốt -> giữ nguyên
+    fn derive_cursor_bgra_keeps_white_fill_and_black_outline() {
+        // Ba điểm ảnh: ngoài viền (trong suốt), viền đen, ruột trắng.
+        let black = [
+            0u8, 0, 0, 0, // nền đen đục
+            0, 0, 0, 0, // viền đen
+            255, 255, 255, 0, // ruột trắng
         ];
-        apply_cursor_color(&mut px, 0x0000_BFFF); // R=255, G=191, B=0
-        assert_eq!(&px[0..4], &[0, 191, 255, 255]);
-        assert_eq!(&px[4..8], &[0, 0, 0, 255]);
-        assert_eq!(&px[8..12], &[255, 255, 255, 0]);
+        let white = [
+            255u8, 255, 255, 0, // nền trắng
+            0, 0, 0, 0, // viền vẫn đen
+            255, 255, 255, 0, // ruột vẫn trắng
+        ];
+        let out = derive_cursor_bgra(&black, &white);
+        assert_eq!(&out[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&out[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&out[8..12], &[255, 255, 255, 255]);
     }
 
     #[test]
