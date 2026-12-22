@@ -177,7 +177,12 @@ const LOCAL_LEASE: Duration = Duration::from_millis(400);
 /// Chờ tối đa máy chính bám tới vị trí cuối người dùng máy nhận đã gửi. Quá
 /// hạn (máy chính bị kẹp mép màn hình, người dùng máy chính tự rê đi…) thì trả
 /// quyền lại bình thường để chuột không bị treo vĩnh viễn.
-const LOCAL_AWAIT_MAX: Duration = Duration::from_millis(600);
+const LOCAL_AWAIT_MAX: Duration = Duration::from_millis(250);
+
+/// Đích máy chính đứng yên khác anchor trong thời gian này thì coi là máy
+/// chính đang điều khiển thật (không phải chuỗi echo đang bám theo) và nhả
+/// quyền sớm, tránh cảm giác "kẹt" nửa giây.
+const REMOTE_STABLE_TAKEOVER: Duration = Duration::from_millis(80);
 
 /// Lệch tối đa (Manhattan, điểm ảnh) giữa vị trí ta đặt và vị trí đọc lại mà
 /// KHÔNG coi là người dùng máy nhận tự rê chuột. `SetCursorPos`/DPI làm tròn
@@ -209,6 +214,10 @@ struct CursorMode {
     /// nơi này, không kéo con trỏ lùi theo chuỗi gói đang bay.
     /// timeout trả quyền lại nếu máy chính không bám tới (xem `LOCAL_AWAIT_MAX`).
     awaiting: Option<((i32, i32), Instant)>,
+    /// Khi đang `awaiting`: đích máy chính gần nhất và thời điểm thấy đích đó
+    /// lần đầu. Nếu đích đứng yên đủ lâu (không phải chuỗi echo đang đi dần về
+    /// anchor) thì nhả quyền sớm cho máy chính.
+    await_seen: Option<((i32, i32), Instant)>,
     /// Có nút chuột đang được gửi ở trạng thái nhấn (kéo thả phải giữ quyền).
     buttons_down: bool,
     /// Số mẫu liên tiếp con trỏ thật lệch khỏi vị trí ta đã đặt quá ngưỡng. Chỉ
@@ -229,6 +238,7 @@ impl CursorMode {
             pending: None,
             stale: None,
             awaiting: None,
+            await_seen: None,
             buttons_down: false,
             deviating: 0,
         }
@@ -244,6 +254,7 @@ impl CursorMode {
         self.pending = None;
         self.stale = None;
         self.awaiting = None;
+        self.await_seen = None;
         self.local_until = None;
         self.deviating = 0;
     }
@@ -279,6 +290,7 @@ impl CursorMode {
                 self.local_until = None;
                 self.pending = None;
                 self.awaiting = None;
+                self.await_seen = None;
                 self.stale = Some(target);
                 self.applied = Some(pt);
             }
@@ -294,9 +306,11 @@ impl CursorMode {
                 if manhattan(pt.0, pt.1, target.0, target.1) <= CURSOR_JITTER_PX {
                     self.applied = Some(pt);
                     self.stale = Some(target);
+                    self.await_seen = None;
                     return None;
                 }
                 self.awaiting = Some((anchor, now + LOCAL_AWAIT_MAX));
+                self.await_seen = None;
                 self.applied = Some(pt);
                 return None;
             }
@@ -305,16 +319,31 @@ impl CursorMode {
         if let Some((anchor, deadline)) = self.awaiting {
             if manhattan(target.0, target.1, anchor.0, anchor.1) <= CURSOR_JITTER_PX {
                 self.awaiting = None;
+                self.await_seen = None;
                 self.applied = Some(pt);
                 self.stale = Some(target);
                 return None;
             }
-            if now < deadline {
+            let stable = match self.await_seen {
+                Some((last, since)) if last == target => since,
+                _ => {
+                    self.await_seen = Some((target, now));
+                    now
+                }
+            };
+            let stable_long_enough =
+                now.saturating_duration_since(stable) >= REMOTE_STABLE_TAKEOVER;
+            if now < deadline && !stable_long_enough {
                 return None;
             }
-            // Hết thời gian chờ mà đích vẫn khác nơi đã gửi: trả quyền cho máy
-            // chính để chuột không bị kẹt.
+            // Máy chính đứng yên ở đích khác anchor (người dùng máy chính đang
+            // điều khiển thật) hoặc đã hết hạn chờ: trả quyền cho máy chính và
+            // áp đích mới nhất, không kéo lùi về anchor cũ.
             self.awaiting = None;
+            self.await_seen = None;
+            self.applied = Some(target);
+            self.stale = Some(target);
+            return Some(target);
         }
         if let Some(old) = self.stale {
             if target == old {
@@ -362,6 +391,7 @@ impl CursorMode {
                     self.pending = Some(pt);
                     self.stale = None;
                     self.awaiting = None;
+                    self.await_seen = None;
                     return Some(pt);
                 }
             } else {
@@ -375,6 +405,7 @@ impl CursorMode {
             self.local_until = Some(now + LOCAL_LEASE);
             self.stale = None;
             self.awaiting = None;
+            self.await_seen = None;
             if self.pending != Some(pt) {
                 self.pending = Some(pt);
                 return Some(pt);
@@ -696,7 +727,9 @@ fn spawn_cursor_thread(
             let same_target = mode.applied == Some((tx, ty))
                 && mode.pending.is_none()
                 && mode.stale.is_none()
+                && mode.awaiting.is_none()
                 && !mode.local_active(now);
+            let mut moved = false;
             if !same_target {
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt) }.is_ok() {
@@ -704,11 +737,15 @@ fn spawn_cursor_thread(
                     if let Some((x, y)) = mode.remote_target((tx, ty), (pt.x, pt.y), now, vis, over)
                     {
                         let _ = unsafe { SetCursorPos(x, y) };
+                        moved = true;
                     }
                 }
             }
+            let waiting = mode.awaiting.is_some() || mode.local_active(now);
             drop(mode);
-            wait_cursor(&wake_rx, IDLE_WAIT_MS);
+            // Khi vừa áp đích/đang chờ nhường quyền thì dò lại nhanh để phản hồi
+            // mượt; khi đã đứng yên thì chờ lâu hơn để đỡ CPU.
+            wait_cursor(&wake_rx, if moved || waiting { 4 } else { IDLE_WAIT_MS });
         }
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
             *g = None;
@@ -1675,6 +1712,52 @@ mod tests {
         assert_eq!(
             m.remote_target((120, 100), (104, 100), late, true, true),
             Some((120, 100))
+        );
+    }
+
+    /// Máy chính đứng yên ở vị trí khác hẳn anchor (người dùng máy chính đang
+    /// điều khiển thật): nhả quyền sớm khi đích đã ổn định, không đợi hết hạn.
+    #[test]
+    fn cursor_mode_releases_early_when_remote_target_is_stable() {
+        let mut m = CursorMode::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            m.remote_target((100, 100), (100, 100), t0, true, true),
+            Some((100, 100))
+        );
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(m.local_sample((104, 100), t1, true, false), None);
+        let t1 = t1 + Duration::from_millis(2);
+        assert_eq!(
+            m.local_sample((104, 100), t1, true, false),
+            Some((104, 100))
+        );
+        let expired = t1 + Duration::from_millis(450);
+        // Đích mới ổn định (khác anchor) nhưng chưa đủ lâu: chưa nhả.
+        assert_eq!(
+            m.remote_target((300, 300), (104, 100), expired, true, true),
+            None
+        );
+        assert_eq!(
+            m.remote_target(
+                (300, 300),
+                (104, 100),
+                expired + Duration::from_millis(40),
+                true,
+                true
+            ),
+            None
+        );
+        // Đủ lâu đứng yên: nhả quyền và áp đích máy chính.
+        assert_eq!(
+            m.remote_target(
+                (300, 300),
+                (104, 100),
+                expired + Duration::from_millis(130),
+                true,
+                true
+            ),
+            Some((300, 300))
         );
     }
 
