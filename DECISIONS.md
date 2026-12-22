@@ -2259,3 +2259,59 @@ duyệt và khi kéo chuột bị delay nhẹ; con trỏ ở máy phụ phải l
 4. So sánh CPU máy chính/máy phụ khi để yên (Task Manager) và xem log
    `%TEMP%\TwinScreen-encoder.log`, `TwinScreen-display.log` nếu có bất thường; gửi kèm
    version hai máy.
+
+## D070 — v0.2.65: chặn trần nhịp gửi theo `target_fps` (hết gửi 120 fps làm nghẽn WiFi) và không kéo lùi con trỏ khi lease nhường chuột hết hạn
+
+**Bối cảnh / phản hồi người dùng thật (v0.2.64, hai máy):** chuột máy phụ nhảy lung tung,
+không bám vào màn hình; phản hồi/độ mượt kém.
+
+**Bằng chứng từ log thật** (`%TEMP%\TwinScreen-encoder.log` máy chính, `TwinScreen-display.log`
+máy nhận):
+- Máy chính gửi tới ~120,9 fps dù màn hình chọn 60 Hz, `bo=14`; máy nhận chỉ ghép được 3–45
+  khung mỗi 0,5 s (có lúc 0–8 khung).
+- `PacketLossWindow` báo `mat_goi=0%`, `hang_doi=0` vì mất cả khung chứ không mất mảnh, chỉ
+  `whole_frame_loss` (so `sent_fps` với `frames_ok`) bắt được → controller hạ/nâng bitrate–fps
+  liên tục (24000→19200→…→24000, fps 60→54→57→60), nhiều `TKRQ` (37 lần trong phiên ngắn).
+
+**Nguyên nhân trong mã:**
+1. `run_net_send_capture` chỉ áp pacing `if target_fps < fps`; khi controller ở đúng `fps` gốc (60)
+   thì không giới hạn nhịp, `AcquireNextFrame` trả khung nhanh hơn 60 Hz (màn hình ảo/cập nhật con
+   trỏ) → gửi ~120 fps. Encoder đặt rate control theo bitrate/fps mục tiêu nhưng bị nạp gấp đôi số
+   khung → bitrate thực/phát gói vượt xa mục tiêu, nghẽn WiFi, rớt cả khung.
+2. Khi `target_fps < fps`, kiểu ngủ-trước-rồi-`AcquireNextFrame(16 ms)` gây chờ kép: ngủ tới hạn
+   rồi lỡ nhịp khung kế tiếp → thực tế chỉ ~30–40 fps, controller càng tưởng mất khung.
+3. `CursorMode::remote_target` (máy nhận): hết `LOCAL_LEASE = 150 ms` mà RTT/congestion > 150 ms
+   thì nhánh cũ áp đích cũ của máy chính (`stale`/`applied`) hoặc so nhầm `pending` cũ, kéo con trỏ
+   lùi về chuỗi vị trí đang bay → nhảy lung tung. Ngoài ra, đếm khung bị chặn nhịp vào
+   `win_captured` sẽ làm `load_cap_decision` tưởng máy chính quá tải và hạ fps oan.
+
+**Sửa:**
+- Thêm `twinscreen_netcore::pacer::FramePacer` (thuần, có test): sau mỗi khung chụp, chỉ cho gửi
+  nếu tới hạn `next_due`; khung tới quá sớm bị bỏ NGAY trước khi đọc NV12/nén/gửi; `next_due +=
+  1/target_fps` (kẹp lại khi tụt hậu lâu để không dồn loạt). Dung sai 12% để nguồn 60 Hz không bị
+  bỏ oan khi mục tiêu 54–60 fps. Bỏ hẳn đoạn ngủ trước `AcquireNextFrame`.
+- `run_net_send_capture`: dùng `FramePacer` với `target_fps` cho MỌI trường hợp (kể cả khi bằng
+  `fps` gốc); `win_captured` chỉ đếm khung thật sự được xử lý.
+- `display.rs` (`CursorMode`): `LOCAL_LEASE` 150 → 400 ms; khi lease hết hạn mà máy chính chưa bám
+  tới vị trí cuối người dùng máy nhận đã gửi thì chờ (`awaiting`) và bỏ qua mọi đích cũ đang bay,
+  chỉ nhận điều khiển lại khi đích tới đúng nơi đã gửi (dung sai 3 px); chờ tối đa
+  `LOCAL_AWAIT_MAX = 600 ms` rồi trả quyền để chuột không bị kẹt (máy chính kẹp mép/người dùng máy
+  chính tự rê). Khi đang nhường quyền, so đích máy chính với vị trí thật `pt` thay vì `pending` cũ.
+- Không đổi giao thức (`TSC1`/`TSC2`/`TSIN`/`TSFB`), không thêm dependency.
+
+**Kiểm chứng:** gate `tools\build.ps1 -Release` xanh (`TẤT CẢ XANH`, v0.2.65; app 29 passed/8
+ignored, netcore 32, platform 11 passed/17 ignored, proto 14, secure 9). Test đơn vị mới: pacer
+120 Hz → ~600/10 s không hở quá ~17,5 ms; nguồn 60 Hz ở 60 fps không đổi; mục tiêu 54 fps không
+rơi hẳn xuống 30; không dồn khung sau nghỉ dài; chống snap-back khi lease hết hạn; `awaiting` có
+timeout. Chưa đo được trên hai máy/WiFi thật; mọi cải thiện cảm giác chuột và độ ổn định fps là
+**[CẦN NGƯỜI TEST]**.
+
+**[CẦN NGƯỜI TEST]** — cập nhật **cả hai máy** lên v0.2.65 rồi kiểm:
+1. Rê chuột trên máy phụ chậm/nhanh, dừng lại: con trỏ bám đúng chỗ, không nhảy lùi/lung tung;
+   bấm/kéo/thả/gõ phím/lăn chuột đúng chỗ.
+2. Sau khi máy phụ rê chuột rồi đứng yên, tiếp tục điều khiển từ máy chính: con trỏ vẫn nhận điều
+   khiển bình thường (không bị kẹt), kể cả khi WiFi trễ.
+3. Xem `%TEMP%\TwinScreen-encoder.log` trên máy chính: sau vài giây ổn định, các dòng `dieu tiet`
+   không còn `gui=120fps`/`fps` nhảy liên tục, `bo` thấp, ít `TKRQ`; hình máy phụ mượt, không
+   đứng/giật cục.
+4. Gửi kèm log hai máy + version nếu còn bất thường.

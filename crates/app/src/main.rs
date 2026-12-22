@@ -2798,7 +2798,12 @@ pub(crate) fn run_net_send_capture(
     // Giới hạn nhịp do máy chính quá tải (bên dưới); nhịp thật là min với điều
     // tiết theo phản hồi máy nhận.
     let mut load_fps_cap = fps.max(1);
-    let mut last_submit_at: Option<std::time::Instant> = None;
+    // Chặn trần khung chụp theo nhịp mục tiêu: desktop ảo có thể đổi liên tục
+    // khi con trỏ di chuyển (TSIN tới 500 lần/giây) nên DDA trả khung nhanh hơn
+    // 60 Hz; không chặn thì máy chính gửi 90–120 fps, nghẽn WiFi và làm gói
+    // chuột về muộn (con trỏ nhảy).
+    let mut frame_pacer = twinscreen_netcore::FramePacer::new();
+    let pacer_started_at = std::time::Instant::now();
     let mut win_start = std::time::Instant::now();
     let mut win_sent_base: u32 = 0;
     let sent_count = || sent_frames.load(std::sync::atomic::Ordering::Relaxed);
@@ -2861,16 +2866,9 @@ pub(crate) fn run_net_send_capture(
             }
         }
         let target_fps = controller.fps().min(load_fps_cap);
-        // Chỉ giãn nhịp khi đã hạ fps: ở nhịp đầy đủ thì luôn gửi ngay khi có
-        // khung, không thêm độ trễ.
-        if target_fps < fps {
-            let interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(1)));
-            if let Some(t) = last_submit_at
-                && let Some(left) = interval.checked_sub(t.elapsed())
-            {
-                std::thread::sleep(left);
-            }
-        }
+        // Nhịp gửi được chặn bằng `frame_pacer` sau khi chụp khung (bỏ khung
+        // thừa trước khi đọc NV12/nén), KHÔNG ngủ trước AcquireNextFrame để
+        // tránh cộng dồn ngủ + chờ vblank làm tụt oan xuống ~30 fps.
         // Không chờ nhịp cố định: AcquireNextFrame đã chờ tới khung kế tiếp của
         // màn hình (tối đa 16 ms), nên gửi ngay khi có khung.
         let mut frame_opt: Option<VideoFrame> = None;
@@ -2971,9 +2969,17 @@ pub(crate) fn run_net_send_capture(
         let nv12 = match frame_opt {
             Some(frame) => {
                 idle_since = std::time::Instant::now();
-                win_captured += 1;
                 org_x = frame.meta.output_origin_x;
                 org_y = frame.meta.output_origin_y;
+                // Nguồn chụp nhanh hơn nhịp mục tiêu (vd 120 Hz khi con trỏ di
+                // chuyển): bỏ khung thừa NGAY tại đây, trước khi đọc NV12/nén/gửi.
+                if !frame_pacer.allow(pacer_started_at.elapsed().as_micros() as u64, target_fps) {
+                    continue;
+                }
+                // Chỉ đếm khung thật sự được xử lý: khung bị chặn nhịp không phải
+                // dấu hiệu máy chính quá tải, đếm vào sẽ khiến `load_cap_decision`
+                // hạ fps oan (nguồn 120 Hz bị bỏ một nửa).
+                win_captured += 1;
                 let read: Result<Vec<u8>, String> = match (capture.as_mut(), &frame.payload) {
                     (Some(cap), FramePayload::GpuTexture(tex)) => {
                         if w == cap_w && h == cap_h {
@@ -3113,7 +3119,6 @@ pub(crate) fn run_net_send_capture(
         if let Ok(mut st) = origin_state.lock() {
             *st = (org_x, org_y, cap_w as f32, cap_h as f32);
         }
-        last_submit_at = Some(std::time::Instant::now());
         // Thống kê 2 giây/lần. Nếu màn hình VẪN đang đổi (win_captured cao) mà
         // gửi không nổi ~85% nhịp mục tiêu thì máy chính đang quá tải: hạ nhịp để
         // không dồn việc, giữ độ trễ phẳng. Khi theo kịp trở lại thì nâng dần.

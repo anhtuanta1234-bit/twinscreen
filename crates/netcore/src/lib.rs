@@ -6,6 +6,7 @@
 
 pub mod feedback;
 pub mod jitter;
+pub mod pacer;
 pub mod rate;
 pub mod sim;
 pub mod state;
@@ -17,6 +18,7 @@ pub use feedback::{
     RecvFeedback, decode_feedback, encode_feedback,
 };
 pub use jitter::{FrameSlot, JitterBuffer};
+pub use pacer::FramePacer;
 pub use rate::{BitrateConfig, NetSample, RateController};
 pub use sim::{SimConfig, SimLink, SimPacket};
 pub use state::{ConnEvent, ConnState, ErrorCode, StateAction, Transition};

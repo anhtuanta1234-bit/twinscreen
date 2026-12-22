@@ -168,9 +168,16 @@ static CURSOR_VIEW: std::sync::Mutex<Option<(i32, i32, u32, u32)>> = std::sync::
 static INPUT_TARGET: std::sync::Mutex<Option<std::net::SocketAddr>> = std::sync::Mutex::new(None);
 
 /// Thời gian giữ quyền chuột cho người dùng máy nhận sau mỗi lần con trỏ thật
-/// nhích. Đủ dài để vòng TSIN → máy chính → TSC1 về kịp; hết hạn thì máy chính
-/// được điều khiển lại.
-const LOCAL_LEASE: Duration = Duration::from_millis(150);
+/// nhích. Đủ dài để vòng TSIN → máy chính → TSC1 về kịp (WiFi LAN thường
+/// 30–120 ms, đôi lúc vọt >150 ms); hết hạn sớm khi máy chính còn đang bám theo
+/// làm con trỏ bị kéo lùi về vị trí cũ. Hết hạn thì máy chính chỉ được điều
+/// khiển lại sau khi đã bám tới nơi (xem `awaiting`).
+const LOCAL_LEASE: Duration = Duration::from_millis(400);
+
+/// Chờ tối đa máy chính bám tới vị trí cuối người dùng máy nhận đã gửi. Quá
+/// hạn (máy chính bị kẹp mép màn hình, người dùng máy chính tự rê đi…) thì trả
+/// quyền lại bình thường để chuột không bị treo vĩnh viễn.
+const LOCAL_AWAIT_MAX: Duration = Duration::from_millis(600);
 
 /// Lệch tối đa (Manhattan, điểm ảnh) giữa vị trí ta đặt và vị trí đọc lại mà
 /// KHÔNG coi là người dùng máy nhận tự rê chuột. `SetCursorPos`/DPI làm tròn
@@ -197,6 +204,11 @@ struct CursorMode {
     pending: Option<(i32, i32)>,
     /// Đích cũ của máy chính cần bỏ qua sau khi hết hạn nhường quyền (chống snap-back).
     stale: Option<(i32, i32)>,
+    /// Vị trí cuối người dùng máy nhận đã gửi (`TSIN`) lúc hết hạn nhường quyền:
+    /// bỏ qua mọi `TSC1` cũ (máy chính còn bám theo) tới khi đích tới được đúng
+    /// nơi này, không kéo con trỏ lùi theo chuỗi gói đang bay.
+    /// timeout trả quyền lại nếu máy chính không bám tới (xem `LOCAL_AWAIT_MAX`).
+    awaiting: Option<((i32, i32), Instant)>,
     /// Có nút chuột đang được gửi ở trạng thái nhấn (kéo thả phải giữ quyền).
     buttons_down: bool,
     /// Số mẫu liên tiếp con trỏ thật lệch khỏi vị trí ta đã đặt quá ngưỡng. Chỉ
@@ -216,6 +228,7 @@ impl CursorMode {
             local_until: None,
             pending: None,
             stale: None,
+            awaiting: None,
             buttons_down: false,
             deviating: 0,
         }
@@ -230,6 +243,7 @@ impl CursorMode {
         self.applied = None;
         self.pending = None;
         self.stale = None;
+        self.awaiting = None;
         self.local_until = None;
         self.deviating = 0;
     }
@@ -254,32 +268,53 @@ impl CursorMode {
             return None;
         }
         if self.local_active(now) {
-            if !self.buttons_down
-                && self
-                    .pending
-                    .is_some_and(|p| manhattan(p.0, p.1, target.0, target.1) <= CURSOR_JITTER_PX)
-                && self.applied != Some(target)
-            {
+            // So với vị trí THẬT hiện tại (`pt`), không so với `pending` (vị trí
+            // lần gửi gần nhất): `pending` có thể cũ hơn `pt` vài mili giây, so
+            // nhầm sẽ nhả quyền sớm khi máy chính còn cách con trỏ thật vài chục
+            // điểm ảnh rồi gói kế tiếp kéo con trỏ lùi lại.
+            if !self.buttons_down && manhattan(pt.0, pt.1, target.0, target.1) <= CURSOR_JITTER_PX {
                 // Máy chính đã bám tới đúng vị trí người dùng máy nhận đang giữ:
                 // trả quyền, không có cú nhảy nào. Bỏ qua chính gói đích vừa
                 // khớp để gói trùng kế tiếp không kéo con trỏ lùi 1 điểm ảnh.
                 self.local_until = None;
                 self.pending = None;
+                self.awaiting = None;
                 self.stale = Some(target);
                 self.applied = Some(pt);
             }
             return None;
         }
-        // Hết thời gian nhường quyền (hoặc vừa được trả quyền) mà còn đích chưa
-        // khớp: bỏ qua đích cũ của máy chính thay vì kéo con trỏ giật lùi.
+        // Hết thời gian nhường quyền mà còn đích chưa bám tới: giữ nguyên con trỏ
+        // người dùng và chờ máy chính bám tới vị trí cuối cùng đã gửi. Mọi gói
+        // đích cũ còn đang bay (đổi dần theo chuỗi TSIN) đều bị bỏ qua thay vì
+        // kéo con trỏ lùi về vị trí cũ (nguồn gốc lỗi "chuột nhảy lung tung"
+        // khi WiFi trễ hơn thời gian nhường).
         if self.local_until.take().is_some() || self.pending.is_some() {
-            self.pending = None;
-            if manhattan(pt.0, pt.1, target.0, target.1) > CURSOR_JITTER_PX {
-                self.stale = Some(target);
+            if let Some(anchor) = self.pending.take() {
+                if manhattan(pt.0, pt.1, target.0, target.1) <= CURSOR_JITTER_PX {
+                    self.applied = Some(pt);
+                    self.stale = Some(target);
+                    return None;
+                }
+                self.awaiting = Some((anchor, now + LOCAL_AWAIT_MAX));
                 self.applied = Some(pt);
                 return None;
             }
             self.applied = Some(pt);
+        }
+        if let Some((anchor, deadline)) = self.awaiting {
+            if manhattan(target.0, target.1, anchor.0, anchor.1) <= CURSOR_JITTER_PX {
+                self.awaiting = None;
+                self.applied = Some(pt);
+                self.stale = Some(target);
+                return None;
+            }
+            if now < deadline {
+                return None;
+            }
+            // Hết thời gian chờ mà đích vẫn khác nơi đã gửi: trả quyền cho máy
+            // chính để chuột không bị kẹt.
+            self.awaiting = None;
         }
         if let Some(old) = self.stale {
             if target == old {
@@ -326,6 +361,7 @@ impl CursorMode {
                     self.local_until = Some(now + LOCAL_LEASE);
                     self.pending = Some(pt);
                     self.stale = None;
+                    self.awaiting = None;
                     return Some(pt);
                 }
             } else {
@@ -338,6 +374,7 @@ impl CursorMode {
             // Đang giữ nút (kéo thả): luôn giữ quyền và bám vị trí mới nhất.
             self.local_until = Some(now + LOCAL_LEASE);
             self.stale = None;
+            self.awaiting = None;
             if self.pending != Some(pt) {
                 self.pending = Some(pt);
                 return Some(pt);
@@ -1599,6 +1636,80 @@ mod tests {
             None
         );
         assert!(!m.local_active(t2 + Duration::from_millis(51)));
+    }
+
+    /// WiFi trễ > thời gian nhường: lease hết hạn khi máy chính còn đang bám
+    /// theo chuỗi gói cũ. Không được kéo con trỏ lùi về đích cũ; chỉ điều khiển
+    /// lại khi máy chính tới đúng vị trí cuối người dùng máy nhận đã gửi.
+    #[test]
+    fn cursor_mode_does_not_snap_back_after_lease_expiry() {
+        let mut m = CursorMode::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            m.remote_target((100, 100), (100, 100), t0, true, true),
+            Some((100, 100))
+        );
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(m.local_sample((104, 100), t1, true, false), None);
+        let t1 = t1 + Duration::from_millis(2);
+        assert_eq!(
+            m.local_sample((104, 100), t1, true, false),
+            Some((104, 100))
+        );
+        // Lease đã hết hạn, máy chính vẫn gửi đích cũ đang bám dần.
+        let late = t1 + Duration::from_millis(450);
+        assert_eq!(
+            m.remote_target((90, 100), (104, 100), late, true, true),
+            None
+        );
+        assert_eq!(
+            m.remote_target((95, 100), (104, 100), late, true, true),
+            None
+        );
+        // Máy chính bám tới nơi: bỏ gói trùng, không kéo lùi.
+        assert_eq!(
+            m.remote_target((104, 100), (104, 100), late, true, true),
+            None
+        );
+        // Sau đó điều khiển bình thường trở lại.
+        assert_eq!(
+            m.remote_target((120, 100), (104, 100), late, true, true),
+            Some((120, 100))
+        );
+    }
+
+    /// Máy chính không bao giờ bám tới vị trí chờ (kẹp mép màn hình, người
+    /// dùng máy chính tự rê): hết hạn chờ thì trả quyền, chuột không bị kẹt.
+    #[test]
+    fn cursor_mode_await_has_timeout() {
+        let mut m = CursorMode::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            m.remote_target((100, 100), (100, 100), t0, true, true),
+            Some((100, 100))
+        );
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(m.local_sample((104, 100), t1, true, false), None);
+        let t1 = t1 + Duration::from_millis(2);
+        assert_eq!(
+            m.local_sample((104, 100), t1, true, false),
+            Some((104, 100))
+        );
+        let expired = t1 + Duration::from_millis(450);
+        assert_eq!(
+            m.remote_target((300, 300), (104, 100), expired, true, true),
+            None
+        );
+        assert_eq!(
+            m.remote_target(
+                (300, 300),
+                (104, 100),
+                expired + Duration::from_millis(650),
+                true,
+                true
+            ),
+            Some((300, 300))
+        );
     }
 
     /// Không cần màn hình ảo/DDA nên kiểm tra được đường dựng cửa sổ + renderer +
