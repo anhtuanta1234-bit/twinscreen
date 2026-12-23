@@ -2528,3 +2528,62 @@ tuyên bố 0 ms hay 100% trên mọi WiFi — vẫn phụ thuộc mạng; cần
 **[CẦN NGƯỜI TEST]** hai máy: cập nhật v0.2.72, rê vào ô nhập chữ (Notepad/trình duyệt) xem chữ I
 có viền đen và đủ thanh ngang dưới; rê chuột nhanh/chậm, bấm nút qua WiFi; nếu còn giật gửi log
 `%TEMP%\\TwinScreen-encoder.log` và mô tả mạng (WiFi 2.4/5 GHz, khoảng cách).
+
+## D078 — v0.2.73: trích con trỏ gốc từ bitmap, sửa đổi vai trò, lưu IP ưa thích bền vững, giảm trễ/giật
+
+**Bối cảnh:** sau v0.2.72 người dùng báo con trỏ chữ I vẫn mất thanh ngang dưới, mọi con trỏ kém nét;
+xem video bị trễ, hình chưa nét/hay nhiễu; RAM/CPU dồn một bên gây đơ; tắt/mở app hoặc cập nhật thì
+mất IP ưa thích; nút gạt cạnh mã PIN của máy này là thừa; đổi vai trò máy chính ↔ máy phụ có lúc
+không kết nối ngược lại được.
+
+**Quyết định:**
+1. **Con trỏ gốc (`extract_cursor_direct`, `compose_mono_cursor_bgra`, `read_bitmap_bgra`):**
+   đọc thẳng bitmap từ `GetIconInfo` thay vì chỉ suy màu qua ảnh vẽ lại.
+   - Con trỏ màu 32bpp có alpha thật (mũi tên, bàn tay...): chép nguyên BGRA `GetDIBits` top-down
+     (32bpp, `biHeight` âm) để giữ độ sắc nét/khử răng cưa gốc.
+   - Con trỏ đơn sắc (`hbmColor` rỗng, `hbmMask` cỡ w×2h): nửa trên là AND (1 = trong suốt), nửa
+     dưới XOR. Mọi điểm thuộc hình (`AND=0` hoặc `XOR=1`) tô **trắng đục**; điểm trong suốt kề hình
+     (8 hướng) tô **đen đục** làm viền 1 điểm ảnh; còn lại trong suốt. Test hồi quy
+     `compose_mono_cursor_from_and_xor_mask_keeps_white_core_and_black_rim`,
+     `system_ibeam_theme_cursor_has_both_white_crossbars` (tải `C:\Windows\Cursors\beam_r.cur`
+     ở 80 px, đủ thanh ngang trên + dưới + viền đen).
+   - Con trỏ "đảo" kiểu `IDC_IBEAM` tải bằng `LoadCursorW` có alpha toàn 0, mặt nạ AND toàn 1:
+     nhánh màu/alpha và nhánh mặt nạ đều không tin cậy nên trả `None` để dùng lại
+     `derive_cursor_bgra` (vẽ trên nền đen/trắng như D077); test `ibeam_cursor_has_visible_glyph`
+     vẫn kiểm ruột trắng + viền đen + thanh dưới.
+2. **Đổi vai trò máy chính/máy phụ (`stop_both_sessions`, `/api/send`, `/api/listen`, UI `stopSend`):**
+   trước khi mở phiên mới, dừng **cả hai** loại phiên (đang gửi và đang nghe) chứ không chỉ phiên
+   cùng loại; nút Dừng kết nối gọi cả `/api/stop-listen` lẫn `/api/send-stop` và chờ cả hai trạng
+   thái về `idle/stopped`. Nhờ vậy phiên cũ không giữ cổng UDP/cửa sổ hình/`SEND_CONNECTED`/
+   `DISPLAY_CONNECTED` làm chiều ngược lại không kết nối được. Test
+   `stop_both_sessions_cancels_the_other_role_too`.
+3. **Lưu tuỳ chọn bền vững ngoài `localStorage` (`prefs_file_path`, `pref_get_in`, `pref_set_in`,
+   `/api/prefs`):** trang nội bộ chạy ở cổng `127.0.0.1:0` ngẫu nhiên mỗi lần mở nên origin đổi và
+   `localStorage` mất sạch. Lưu `%LOCALAPPDATA%\TwinScreen\prefs.json` (ghi file tạm rồi đổi tên;
+   khoá chỉ `[A-Za-z0-9_-]{1,64}`, giá trị ≤ 8000 ký tự; rỗng = xoá). UI dùng
+   `loadPrefsFromServer/getPref/setPref` cho `ts-favs`, `ts-settings`, `ts-source-ip`, vẫn giữ
+   `localStorage` làm dự phòng; ô IP máy còn lại được khôi phục lại sau khi mở app. Test
+   `prefs_persist_and_reject_bad_keys`. Bỏ nút gạt `.switch#pinSwitch` trong ô “Mã PIN của máy
+   này” (vẫn còn nút sao chép, hiện/ẩn bằng con mắt, đổi PIN).
+4. **Giảm trễ/giật, ổn định giải mã, giảm cấp phát RAM:**
+   - Giảm đệm socket UDP từ 4 MB xuống 1 MB (`SO_SNDBUF`/`SO_RCVBUF`) để gói không xếp hàng hàng
+     trăm ms trong driver khi WiFi nghẽn.
+   - Giảm khoảng cách keyframe định kỳ từ 2 s xuống 1 s (60 khung @60 fps) để mất gói/hình rác
+     được thay bằng IDR sớm hơn.
+   - Lỗi giải mã liên tiếp ≥ 3 khung: xin IDR gấp (`TKRQ`, tối đa 1 lần/giây); ≥ 5 khung: tạm
+     ngừng giải mã P-frame (`skipping`) tới IDR kế tiếp để không hiển thị hình rác/nhiễu; ≥ 20 lỗi
+     liên tiếp với DXVA vẫn lùi về phần mềm như trước.
+   - Tái sử dụng bộ đệm NV12 giữa khung (`FrameSlot.spare`/`FramePublisher::take_spare`,
+     `H264Decoder::recycle_buffer`, `MfDxvaDecoder.spare`): vòng hiển thị trả đệm ~3,1 MB cho bộ
+     giải mã ghi khung sau, bớt cấp phát/ghi đè mỗi khung 60 fps.
+   - Bump phiên bản 0.2.73.
+
+**Hệ quả / giới hạn trung thực:** các thay đổi trên đều là cải thiện cơ chế và đã qua test đơn vị/gate
+trên một máy; **không** tuyên bố 0 ms, 100% mượt hay giống HDMI tuyệt đối trên WiFi. **[CẦN NGƯỜI
+TEST]** hai máy thật: (a) rê vào ô nhập chữ xem con trỏ chữ I trắng viền đen, đủ 2 thanh ngang, mũi
+tên/bàn tay sắc nét; (b) xem video, kéo cửa sổ, phát video 1080p60 trên WiFi 5 GHz rồi 2,4 GHz — đo
+trễ/giật/nhiễu; (c) tắt/mở app và cập nhật xem IP ưa thích/cài đặt còn không; (d) đổi vai trò máy
+gửi ↔ nhận liên tiếp (cả bấm Dừng kết nối lẫn đóng cửa sổ hình) xem kết nối ngược lại được ngay;
+(e) mở Task Manager hai máy xem RAM/CPU có còn dồn một bên gây đơ không. Nếu còn lỗi, gửi
+`%TEMP%\TwinScreen-encoder.log`, `TwinScreen-decode.log`, `TwinScreen-display.log` của hai máy kèm
+mô tả mạng.

@@ -514,9 +514,22 @@ impl H264Decoder {
     }
 
     pub fn recycle(&mut self, frame: VideoFrame) {
+        if let FramePayload::Cpu(buf) = frame.payload {
+            self.recycle_buffer(buf);
+        }
+    }
+
+    /// Nhận lại bộ đệm NV12 (không cần bọc trong `VideoFrame`) để tái sử dụng
+    /// ở bộ giải mã phần cứng/phần mềm độ trễ thấp.
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
         match self {
-            Self::Hardware(_) | Self::Mf(_) => {}
-            Self::LowLatency(d) => d.recycle(frame),
+            Self::Hardware(d) => d.recycle_buffer(buf),
+            Self::Mf(_) => {}
+            Self::LowLatency(d) => {
+                if d.nv12.capacity() == 0 {
+                    d.nv12 = buf;
+                }
+            }
         }
     }
 
@@ -585,6 +598,9 @@ pub struct MfDxvaDecoder {
     frame_index: u32,
     provides_samples: bool,
     out_capacity: u32,
+    /// Bộ đệm NV12 tái sử dụng (khung đã vẽ xong trả về) — tránh cấp phát
+    /// ~3,1 MB mỗi khung 1080p ở 60 fps.
+    spare: Option<Vec<u8>>,
     /// Khai báo CUỐI CÙNG để `MFShutdown` chạy sau khi đã nhả MFT và thiết bị.
     _mf: MfGuard,
 }
@@ -688,8 +704,20 @@ impl MfDxvaDecoder {
             frame_index: 0,
             provides_samples,
             out_capacity,
+            spare: None,
             _mf: mf,
         })
+    }
+
+    /// Nhận lại bộ đệm của khung đã hiển thị xong để khung sau ghi đè lên.
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        if self
+            .spare
+            .as_ref()
+            .is_none_or(|old| old.capacity() < buf.capacity())
+        {
+            self.spare = Some(buf);
+        }
     }
 
     pub fn output_size(&self) -> (u32, u32) {
@@ -792,7 +820,13 @@ impl MfDxvaDecoder {
         let src = mapped.pData as *const u8;
         // Cấp phát đúng dung lượng rồi chép từng hàng vào, KHÔNG tô 0 cả 3,1 MB
         // rồi mới ghi đè (tiết kiệm một lượt ghi toàn khung mỗi nhịp 60 fps).
-        let mut out = Vec::with_capacity((vw as usize) * (vh as usize) * 3 / 2);
+        // Ưu tiên bộ đệm đã dùng ở khung trước (được vòng hiển thị trả lại).
+        let need = (vw as usize) * (vh as usize) * 3 / 2;
+        let mut out = self.spare.take().unwrap_or_default();
+        out.clear();
+        if out.capacity() < need {
+            out.reserve(need);
+        }
         if !src.is_null() && row_pitch >= vw as usize {
             for row in 0..vh as usize {
                 out.extend_from_slice(unsafe {

@@ -62,6 +62,9 @@ struct FrameSlot {
     state: std::sync::Mutex<SlotState>,
     cv: std::sync::Condvar,
     owners: AtomicUsize,
+    /// Bộ đệm NV12 đã vẽ xong (hoặc bị khung mới đè) để luồng giải mã dùng lại,
+    /// tránh cấp phát ~3,1 MB mỗi khung ở 60 fps (bớt ~180 MB/s bộ nhớ tạm).
+    spare: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 struct SlotState {
@@ -91,9 +94,19 @@ impl FramePublisher {
         if g.closed {
             return false;
         }
-        g.frame = Some((nv12, w, h));
+        // Khung cũ chưa vẽ bị khung mới đè: giữ lại bộ đệm để giải mã tái sử dụng.
+        let old = g.frame.replace((nv12, w, h));
+        drop(g);
+        if let Some((old_buf, _, _)) = old {
+            self.slot.put_spare(old_buf);
+        }
         self.slot.cv.notify_one();
         true
+    }
+
+    /// Lấy một bộ đệm cũ để bộ giải mã ghi khung mới vào (không cần cấp phát mới).
+    pub fn take_spare(&self) -> Option<Vec<u8>> {
+        self.slot.take_spare()
     }
 }
 
@@ -106,6 +119,18 @@ enum FrameWait {
 impl FrameSlot {
     fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn put_spare(&self, buf: Vec<u8>) {
+        if let Ok(mut g) = self.spare.lock()
+            && g.len() < 2
+        {
+            g.push(buf);
+        }
+    }
+
+    fn take_spare(&self) -> Option<Vec<u8>> {
+        self.spare.lock().ok().and_then(|mut g| g.pop())
     }
 
     /// Chờ tối đa `timeout` để lấy khung MỚI NHẤT (khung cũ chưa vẽ bị khung mới
@@ -977,6 +1002,7 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
         }),
         cv: std::sync::Condvar::new(),
         owners: AtomicUsize::new(1),
+        spare: std::sync::Mutex::new(Vec::new()),
     });
     let tx = FramePublisher {
         slot: Arc::clone(&slot),
@@ -1570,6 +1596,7 @@ fn run_display_loop(
             Some((nv12, w, h)) => FrameWait::Frame(nv12, w, h),
             None => slot.wait_frame(Duration::from_millis(2)),
         };
+        let mut rendered_buf: Option<Vec<u8>> = None;
         match waited {
             FrameWait::Frame(nv12, w, h) => {
                 if client_w > 0 {
@@ -1629,6 +1656,7 @@ fn run_display_loop(
                             dlog(&format!("alive rendered={n} client={client_w}x{client_h}"));
                         }
                     }
+                    rendered_buf = Some(nv12);
                 }
             }
             FrameWait::Timeout => {}
@@ -1637,6 +1665,11 @@ fn run_display_loop(
                 closed.store(true, Ordering::Relaxed);
                 break;
             }
+        }
+        // Trả bộ đệm NV12 vừa vẽ cho luồng giải mã dùng lại (nếu khung mới tới
+        // trong lúc vẽ thì bộ đệm đó đã được `FramePublisher::send` giữ lại).
+        if let Some(buf) = rendered_buf.take() {
+            slot.put_spare(buf);
         }
     }
     let _ = unsafe { timeEndPeriod(1) };

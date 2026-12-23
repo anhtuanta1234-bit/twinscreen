@@ -87,6 +87,85 @@ fn shutdown_sessions() {
     let _ = stop_and_wait(&LISTEN_RUNNING, &LISTEN_CANCEL, Duration::from_millis(1500));
 }
 
+/// Dừng CẢ HAI loại phiên (đang gửi và đang nghe) trước khi bắt đầu phiên mới.
+/// Trước đây `/api/send` chỉ dừng phiên gửi và `/api/listen` chỉ dừng phiên nghe:
+/// khi máy đổi vai trò (gửi ↔ nhận) thì phiên cũ vẫn giữ cổng UDP/cửa sổ hình
+/// nên chiều ngược lại không kết nối được. Trả `true` khi cả hai đã thoát hẳn.
+fn stop_both_sessions(
+    own_running: &AtomicBool,
+    own_cancel: &Mutex<Option<Arc<AtomicBool>>>,
+    other_running: &AtomicBool,
+    other_cancel: &Mutex<Option<Arc<AtomicBool>>>,
+    timeout: Duration,
+) -> bool {
+    let own = stop_and_wait(own_running, own_cancel, timeout);
+    let other = stop_and_wait(other_running, other_cancel, timeout);
+    own && other
+}
+
+/// Kho tùy chọn bền vững nằm NGOÀI trang web (file JSON cố định), vì trang nội
+/// bộ chạy ở cổng ngẫu nhiên mỗi lần mở nên `localStorage` đổi origin và mất
+/// sạch IP ưa thích/cài đặt. Chỉ nhận khóa chữ-số-gạch ngắn, giá trị giới hạn.
+fn prefs_file_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("TwinScreen").join("prefs.json")
+}
+
+fn valid_pref_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn read_prefs_map(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn pref_get_in(path: &std::path::Path, key: &str) -> Option<String> {
+    if !valid_pref_key(key) {
+        return None;
+    }
+    read_prefs_map(path)
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Ghi/đọc tuỳ chọn (hàm thuần theo đường dẫn để test được). Giá trị rỗng thì xoá.
+fn pref_set_in(path: &std::path::Path, key: &str, value: &str) -> Result<(), String> {
+    if !valid_pref_key(key) {
+        return Err("Khóa không hợp lệ".to_string());
+    }
+    if value.len() > 8000 {
+        return Err("Giá trị quá dài".to_string());
+    }
+    let mut map = read_prefs_map(path);
+    if value.is_empty() {
+        map.remove(key);
+    } else {
+        map.insert(
+            key.to_string(),
+            serde_json::Value::String(value.to_string()),
+        );
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Ghi file tạm rồi đổi tên: không để lại file hỏng dở dang nếu bị tắt giữa chừng.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::Value::Object(map).to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 const FAVICON: &[u8] = include_bytes!("../app.ico");
 
 /// WebView2Loader.dll phát kèm cạnh exe (toolchain GNU liên kết động tới file này).
@@ -747,7 +826,8 @@ fn serve_http_loop(listener: TcpListener) {
         // API khác (kể cả `/api/local-ip`) bị treo -> giao diện kẹt "Đang lấy IP...".
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let mut buf = [0u8; 4096];
+        // 16 KB: đủ chứa dòng yêu cầu `/api/prefs` với giá trị tuỳ chọn đã mã hoá.
+        let mut buf = [0u8; 16384];
         let n = match stream.read(&mut buf) {
             Ok(0) | Err(_) => continue,
             Ok(n) => n,
@@ -794,6 +874,26 @@ fn serve_http_loop(listener: TcpListener) {
             }
             "/api/local-ip" => {
                 let body = json_ok(&local_lan_ip());
+                ("200 OK", "application/json; charset=utf-8", body)
+            }
+            // Kho tuỳ chọn bền vững của giao diện (IP ưa thích, cài đặt, IP nguồn):
+            // GET `/api/prefs?key=K` đọc; GET kèm `&value=V` ghi (V rỗng = xoá).
+            "/api/prefs" => {
+                let key = query_param(&raw_path, "key").unwrap_or_default();
+                let path = prefs_file_path();
+                let body = match query_param(&raw_path, "value") {
+                    Some(value) => match pref_set_in(&path, &key, &value) {
+                        Ok(()) => json_ok(&value),
+                        Err(e) => json_err(&format!("Không lưu được tùy chọn: {e}")),
+                    },
+                    None => {
+                        if valid_pref_key(&key) {
+                            json_ok(&pref_get_in(&path, &key).unwrap_or_default())
+                        } else {
+                            json_err("Khóa tùy chọn không hợp lệ")
+                        }
+                    }
+                };
                 ("200 OK", "application/json; charset=utf-8", body)
             }
             "/api/update-peer" => {
@@ -879,15 +979,18 @@ fn serve_http_loop(listener: TcpListener) {
                                     Some("ultra") => (2560u32, 28_000_000u32, 60u32),
                                     _ => (1920u32, 8_000_000u32, 60u32),
                                 };
-                            // Phiên cũ phải thoát HẲN trước khi mở phiên mới, nếu không
-                            // hai luồng cùng chụp/ghi trạng thái và cổng sẽ chồng nhau.
-                            if !stop_and_wait(
+                            // Phiên cũ (CẢ phiên gửi lẫn phiên nghe — đổi vai trò máy
+                            // chính/máy phụ) phải thoát HẲN trước khi mở phiên mới, nếu
+                            // không hai luồng cùng chụp/ghi trạng thái và cổng sẽ chồng nhau.
+                            if !stop_both_sessions(
                                 &SEND_RUNNING,
                                 &SEND_CANCEL,
+                                &LISTEN_RUNNING,
+                                &LISTEN_CANCEL,
                                 Duration::from_millis(5000),
                             ) {
                                 json_err(
-                                    "Phiên gửi trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
+                                    "Phiên trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
                                 )
                             } else {
                                 // Đặt lại cờ "đã kết nối" TRƯỚC khi chạy: nếu để cờ cũ,
@@ -981,13 +1084,18 @@ fn serve_http_loop(listener: TcpListener) {
                 let body = match ui_pin(query_param(&raw_path, "pin")) {
                     Err(e) => json_err(&e),
                     Ok(pin) => {
-                        if !stop_and_wait(
+                        // Dừng cả phiên nghe cũ lẫn phiên gửi (nếu máy vừa đổi từ vai
+                        // trò máy chính sang máy phụ): phiên gửi cũ còn sống sẽ giữ kết
+                        // nối/cửa sổ của nó và chiều ngược lại không kết nối được.
+                        if !stop_both_sessions(
                             &LISTEN_RUNNING,
                             &LISTEN_CANCEL,
+                            &SEND_RUNNING,
+                            &SEND_CANCEL,
                             Duration::from_millis(5000),
                         ) {
                             json_err(
-                                "Phiên nghe trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
+                                "Phiên trước chưa dừng xong. Hãy bấm Dừng kết nối rồi thử lại.",
                             )
                         } else {
                             // Mở cổng NGAY trong yêu cầu này: nếu cổng còn bị phiên cũ giữ,
@@ -1472,5 +1580,76 @@ mod reconnect_tests {
             ui_pin(Some("123456".to_string())).unwrap_or_default(),
             "123456"
         );
+    }
+
+    static OTHER_FLAG: AtomicBool = AtomicBool::new(false);
+    static OTHER_SLOT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+    /// Đổi vai trò máy chính ↔ máy phụ: mở phiên mới phải dừng cả phiên LOẠI
+    /// KIA đang chạy (không chỉ phiên cùng loại), nếu không phiên cũ giữ cổng/cửa
+    /// sổ và chiều ngược lại không kết nối được.
+    #[test]
+    fn stop_both_sessions_cancels_the_other_role_too() {
+        static OWN_FLAG: AtomicBool = AtomicBool::new(false);
+        static OWN_SLOT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = OTHER_SLOT.lock() {
+            *slot = Some(Arc::clone(&cancel));
+        }
+        OTHER_FLAG.store(true, Ordering::Relaxed);
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            while !worker_cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            OTHER_FLAG.store(false, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        assert!(stop_both_sessions(
+            &OWN_FLAG,
+            &OWN_SLOT,
+            &OTHER_FLAG,
+            &OTHER_SLOT,
+            Duration::from_secs(2)
+        ));
+        assert!(worker.join().is_ok());
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "phiên khác loại phải bị huỷ"
+        );
+        assert!(!OTHER_FLAG.load(Ordering::Relaxed));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Tuỳ chọn giao diện (IP ưa thích, cài đặt, IP nguồn) phải sống ngoài
+    /// `localStorage` — đọc lại được sau khi tiến trình mới chạy (cổng đổi).
+    #[test]
+    fn prefs_persist_and_reject_bad_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "twinscreen-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("prefs.json");
+        assert_eq!(pref_get_in(&path, "ts-favs"), None);
+        let favs = r#"["192.168.1.170","192.168.2.57"]"#;
+        assert!(pref_set_in(&path, "ts-favs", favs).is_ok());
+        assert!(pref_set_in(&path, "ts-source-ip", "192.168.1.170").is_ok());
+        // Đọc lại từ file (mô phỏng lần mở app sau, origin cổng khác).
+        assert_eq!(pref_get_in(&path, "ts-favs").as_deref(), Some(favs));
+        assert_eq!(
+            pref_get_in(&path, "ts-source-ip").as_deref(),
+            Some("192.168.1.170")
+        );
+        // Giá trị rỗng = xoá; khóa lạ bị từ chối.
+        assert!(pref_set_in(&path, "ts-source-ip", "").is_ok());
+        assert_eq!(pref_get_in(&path, "ts-source-ip"), None);
+        assert_eq!(pref_get_in(&path, "ts-favs").as_deref(), Some(favs));
+        assert!(pref_set_in(&path, "../evil", "x").is_err());
+        assert_eq!(pref_get_in(&path, "khóa có dấu cách"), None::<String>);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

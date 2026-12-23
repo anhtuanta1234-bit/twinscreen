@@ -65,8 +65,6 @@
     .box .val.mono{font-family:Consolas,ui-monospace,monospace;font-size:23px;letter-spacing:1.5px}
     .icon-btn{border:0;background:transparent;cursor:pointer;color:#8aa0b5;padding:6px;border-radius:9px;display:inline-grid;place-items:center;transition:.15s}
     .icon-btn:hover{color:var(--pri-dark);background:#eef6ff}
-    .switch{margin-left:auto;width:40px;height:22px;border-radius:999px;background:var(--pri);position:relative;cursor:pointer;flex:0 0 40px}
-    .switch::after{content:"";position:absolute;top:3px;right:3px;width:16px;height:16px;border-radius:50%;background:#fff}
     .check{display:flex;gap:10px;align-items:flex-start;margin-top:12px;font-size:14px;color:#5b748b;line-height:1.55;cursor:pointer}
     .check input{margin-top:3px;width:16px;height:16px;accent-color:var(--pri);flex:0 0 16px}
     .pin-input{width:100%;height:48px;margin-top:8px;padding:0 16px;border:1.5px solid var(--line);border-radius:12px;background:#fff;font-family:Consolas,ui-monospace,monospace;font-size:22px;letter-spacing:4px;color:var(--text);outline:none;transition:.15s}
@@ -154,7 +152,7 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.72</div>
+      <div class="ver">v0.2.73</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
@@ -202,7 +200,7 @@
             </div>
           </div>
           <div class="box">
-            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z" fill="#ffb940"/><path d="M12 10v5" stroke="#7a5200" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="#7a5200"/></svg> Mã PIN của máy này <span class="switch" id="pinSwitch" onclick="togglePinVisible()" title="Hiện/ẩn PIN"></span></div>
+            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z" fill="#ffb940"/><path d="M12 10v5" stroke="#7a5200" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="#7a5200"/></svg> Mã PIN của máy này</div>
             <div class="val mono"><span id="pinText">••••••</span><span style="display:inline-flex;gap:2px"><button class="icon-btn" title="Sao chép mã PIN" onclick="copyPin()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 5.5v7A2.5 2.5 0 0 0 6 15h2.5"/></svg></button><button class="icon-btn" title="Hiện/ẩn PIN" onclick="togglePinVisible()"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 12S6 4.8 12 4.8 21.5 12 21.5 12 18 19.2 12 19.2 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3.2"/></svg></button><button class="icon-btn" title="Đổi PIN mới" onclick="newPin()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M16.5 3.5h4v4M19.8 4.2A8.5 8.5 0 1 0 20.5 12"/><path d="M20.5 3.5 14 10"/></svg></button></span></div>
           </div>
           <div class="box">
@@ -324,14 +322,41 @@
       log('Đã sao chép mã PIN của máy này.');
       setStatus('Đã sao chép mã PIN của máy này.', true);
     }
-    // ---------- IP ưa thích (lưu trên máy này) ----------
+    // ---------- Kho tuỳ chọn bền vững ----------
+    // Trước đây IP ưa thích/cài đặt chỉ nằm trong localStorage; trang nội bộ
+    // chạy ở cổng ngẫu nhiên mới mỗi lần mở app nên origin đổi và mất sạch.
+    // Giờ lưu phía server ra file cố định (%LOCALAPPDATA%\TwinScreen\prefs.json),
+    // vẫn giữ localStorage làm bản dự phòng khi API lỗi.
+    const prefKeys = ['ts-favs', 'ts-settings', 'ts-source-ip'];
+    const prefCache = {};
+    function prefLocalGet(k){ try { return localStorage.getItem(k); } catch (e) { return null; } }
+    function prefLocalSet(k, v){ try { if (v === null || v === '') localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
+    function getPref(k){
+      const v = prefCache[k];
+      return (v === undefined || v === null || v === '') ? prefLocalGet(k) : v;
+    }
+    function setPref(k, v){
+      prefCache[k] = v;
+      prefLocalSet(k, v);
+      try { fetch('/api/prefs?key=' + encodeURIComponent(k) + '&value=' + encodeURIComponent(v || '')).catch(() => {}); } catch (e) {}
+    }
+    async function loadPrefsFromServer(){
+      for (const k of prefKeys) {
+        try {
+          const r = await fetch('/api/prefs?key=' + encodeURIComponent(k));
+          const j = await r.json();
+          if (j.ok && j.text) { prefCache[k] = j.text; prefLocalSet(k, j.text); }
+        } catch (e) { /* dùng bản localStorage */ }
+      }
+    }
+    // ---------- IP ưa thích (lưu trên máy này, bền qua các lần mở app) ----------
     function loadFavs(){
       try {
-        const a = JSON.parse(localStorage.getItem('ts-favs') || '[]');
+        const a = JSON.parse(getPref('ts-favs') || '[]');
         return Array.isArray(a) ? a.filter(x => typeof x === 'string' && x).slice(0, 12) : [];
       } catch (e) { return []; }
     }
-    function saveFavs(a){ try { localStorage.setItem('ts-favs', JSON.stringify(a.slice(0, 12))); } catch (e) {} }
+    function saveFavs(a){ setPref('ts-favs', JSON.stringify(a.slice(0, 12))); }
     function favHost(ip){ return (ip || '').trim().split(':')[0]; }
     function syncStar(){
       const ip = favHost(document.getElementById('target').value);
@@ -452,11 +477,11 @@
       };
     }
     function saveSettingsQuiet(){
-      try { localStorage.setItem('ts-settings', JSON.stringify(collectSettings())); } catch(e) {}
+      setPref('ts-settings', JSON.stringify(collectSettings()));
     }
     function saveSettings(){
       const s = collectSettings();
-      try { localStorage.setItem('ts-settings', JSON.stringify(s)); } catch(e) {}
+      setPref('ts-settings', JSON.stringify(s));
       applyZoom();
       applyPresentMode();
       log('Đã lưu cài đặt: chất lượng="' + s.q + '", cổng=' + s.port + ', hiển thị="' + s.present + '".');
@@ -465,7 +490,7 @@
     // Khôi phục cài đặt đã lưu (trước đây chỉ ghi mà không bao giờ đọc lại).
     function loadSettings(){
       let s = {};
-      try { s = JSON.parse(localStorage.getItem('ts-settings') || '{}') || {}; } catch(e) { s = {}; }
+      try { s = JSON.parse(getPref('ts-settings') || '{}') || {}; } catch(e) { s = {}; }
       if (s.q) document.getElementById('quality').value = s.q;
       if (s.port) document.getElementById('port').value = s.port;
       if (s.decoder) document.getElementById('decoder').value = s.decoder;
@@ -628,8 +653,6 @@
       }
     }
     async function stopSend(){
-      const roleEl = document.querySelector('input[name=role]:checked');
-      const isRecv = roleEl && roleEl.value === 'recv';
       const stop = document.getElementById('btnStop');
       stop.disabled = true;
       stop.textContent = 'Đang dừng…';
@@ -639,19 +662,28 @@
       // chồng lên trong lúc phiên cũ đang thoát.
       pollToken++;
       sessionBusy = true;
-      try { await fetch(isRecv ? '/api/stop-listen' : '/api/send-stop'); } catch(e) {}
+      // Dừng CẢ hai loại phiên: nếu người dùng đổi vai trò sau khi kết nối thì
+      // phiên đang chạy có thể khác radio hiện tại; dừng cả hai để không sót phiên cũ.
+      sessionActive = false;
+      try { await fetch('/api/stop-listen'); } catch(e) {}
+      try { await fetch('/api/send-stop'); } catch(e) {}
       const deadline = Date.now() + 8000;
       let ended = false;
       let lastText = '';
       while (Date.now() < deadline) {
         await sleepMs(150);
-        try {
-          const r = await fetch(isRecv ? '/api/listen-status' : '/api/send-status');
-          const j = await r.json();
-          lastText = j.text || lastText;
-          const st = j.state || 'idle';
-          if (st === 'idle' || st === 'stopped' || st === 'error') { ended = true; break; }
-        } catch (e) {}
+        let both = true;
+        for (const url of ['/api/listen-status', '/api/send-status']) {
+          try {
+            const r = await fetch(url);
+            const j = await r.json();
+            const st = j.state || 'idle';
+            if (st === 'connecting' || st === 'connected') both = false;
+            else if (st === 'stopped' || st === 'error') lastText = j.text || lastText;
+          } catch (e) {}
+        }
+        // Chỉ báo dừng xong khi KHÔNG còn phiên nào ở trạng thái đang chạy.
+        if (both) { ended = true; break; }
       }
       sessionActive = false;
       sessionBusy = false;
@@ -704,8 +736,8 @@
         if (peer.version && verCmp(peer.version, localVersion) > 0) showUpdateBanner(peer.host, peer.version);
       } catch (e) { /* chưa có máy nào phát sóng - bỏ qua */ }
     }
-    function saveSourceIp(ip){ try { localStorage.setItem('ts-source-ip', ip); } catch (e) {} }
-    function loadSourceIp(){ try { return localStorage.getItem('ts-source-ip'); } catch (e) { return null; } }
+    function saveSourceIp(ip){ setPref('ts-source-ip', ip || ''); }
+    function loadSourceIp(){ return getPref('ts-source-ip'); }
     async function checkVersionButton(){
       setStatus('Đang kiểm tra phiên bản mới nhất trên GitHub...', false);
       try {
@@ -803,7 +835,16 @@
       .catch(() => {});
     currentPin = genPin();
     renderPin();
-    loadSettings();
+    // Nạp tuỳ chọn đã lưu từ file phía server TRƯỚC khi khôi phục giao diện:
+    // IP ưa thích, cài đặt, địa chỉ máy còn lại gần nhất không còn mất khi mở lại app.
+    loadPrefsFromServer().then(() => {
+      loadSettings();
+      const savedIp = loadSourceIp();
+      const targetEl = document.getElementById('target');
+      if (savedIp && targetEl && !targetEl.value.trim()) targetEl.value = savedIp;
+      syncStar();
+      updateConnectBtn();
+    });
     syncStar();
     document.getElementById('target').addEventListener('input', e => {
       updateConnectBtn();

@@ -687,7 +687,9 @@ fn run_loopback_mode() -> Result<(), String> {
 fn set_recv_buffer(sock: &UdpSocket) {
     use std::os::windows::io::AsRawSocket;
     use windows::Win32::Networking::WinSock::{SO_RCVBUF, SOCKET, SOL_SOCKET, setsockopt};
-    let size: i32 = 4 * 1024 * 1024;
+    // 1 MB (Windows nhân đôi ~2 MB): đủ hấp thụ cụm gói của một keyframe nhưng
+    // không để hàng đợi hàng chục MB gây trễ tích lũy khi WiFi nghẽn.
+    let size: i32 = 1024 * 1024;
     unsafe {
         let bytes = std::slice::from_raw_parts(
             (&size as *const i32).cast::<u8>(),
@@ -702,12 +704,13 @@ fn set_recv_buffer(sock: &UdpSocket) {
     }
 }
 
-/// Đệm gửi lớn để lúc bitrate cao (keyframe) không bị nghẽn: bỏ được nhịp
-/// `sleep(1 ms)` cũ vốn cộng jitter cho từng cụm gói.
+/// Đệm gửi vừa đủ một keyframe: trước đây 4 MB khiến gói xếp hàng trong driver
+/// khi WiFi chậm, hình trễ dần. 1 MB (Windows ~2 MB) đủ thông, và nếu vẫn đầy thì
+/// khung mới bị bỏ thay vì trễ tích lũy.
 fn set_send_buffer(sock: &UdpSocket) {
     use std::os::windows::io::AsRawSocket;
     use windows::Win32::Networking::WinSock::{SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt};
-    let size: i32 = 4 * 1024 * 1024;
+    let size: i32 = 1024 * 1024;
     unsafe {
         let bytes = std::slice::from_raw_parts(
             (&size as *const i32).cast::<u8>(),
@@ -1174,6 +1177,12 @@ pub(crate) fn run_net_recv_on_socket(
                     let Some((bytes, keyframe, arrived)) = au else {
                         break;
                     };
+                    // Trả các bộ đệm NV12 đã vẽ xong cho bộ giải mã dùng lại.
+                    if let Some(dec) = decoder.as_mut() {
+                        while let Some(buf) = tx.take_spare() {
+                            dec.recycle_buffer(buf);
+                        }
+                    }
                     // Chỉ chờ IDR khi vừa đổi sang bộ giải mã phần mềm (cần bắt
                     // đầu chuỗi tham chiếu mới). Tràn hàng đợi KHÔNG bỏ cả chuỗi
                     // nữa: vẫn giải mã tiếp để hình chạy, IDR sẽ tới theo yêu cầu
@@ -1267,6 +1276,21 @@ pub(crate) fn run_net_recv_on_socket(
                                     log_decode(&format!("loi giai ma #{n}: {e}"));
                                 }
                                 consecutive_errors += 1;
+                                // Lỗi liên tiếp dù chỉ vài khung (mất mảnh làm chuỗi
+                                // tham chiếu hỏng): xin máy chính phát IDR ngay thay vì
+                                // để hình rác kéo dài tới keyframe định kỳ.
+                                if consecutive_errors >= 3 {
+                                    need_keyframe.store(true, Ordering::Relaxed);
+                                }
+                                // Lỗi kéo dài (chuỗi tham chiếu đã hỏng): tạm ngừng
+                                // giải mã P-frame để khỏi hiện hình rác/nhiễu, chỉ
+                                // giải mã lại từ IDR kế tiếp (đã xin gấp ở trên).
+                                if consecutive_errors >= 5 && !skipping {
+                                    skipping = true;
+                                    log_decode(
+                                        "loi giai ma lien tiep, cho IDR de hinh sach tro lai",
+                                    );
+                                }
                                 if consecutive_errors >= 20 && is_hw {
                                     // DXVA lỗi liên tục (driver/GPU trục trặc): lùi về
                                     // bộ giải mã phần mềm và xin IDR thay vì để hình
@@ -2073,6 +2097,199 @@ fn scale_hotspot(v: u32, from: u32, to: u32) -> u16 {
     (((v as u64 * to + from / 2) / from).min(to - 1)) as u16
 }
 
+/// Đọc một bitmap GDI thành điểm ảnh BGRA top-down 32bpp (giữ nguyên kênh alpha
+/// nếu bitmap có). Dùng `GetDIBits` với chiều cao âm để không lật hàng.
+fn read_bitmap_bgra(
+    hbm: windows::Win32::Graphics::Gdi::HBITMAP,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, GetDIBits, ReleaseDC,
+    };
+    if hbm.is_invalid() || w == 0 || h == 0 || w > 1024 || h > 2048 {
+        return None;
+    }
+    let hdc = unsafe { GetDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            Some(out.as_mut_ptr().cast::<core::ffi::c_void>()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    unsafe {
+        let _ = ReleaseDC(None, hdc);
+    }
+    (lines == h as i32).then_some(out)
+}
+
+/// Ghép ảnh con trỏ ĐƠN SẮC từ bitmap mặt nạ Windows (32bpp top-down, cỡ w×2h):
+/// nửa trên là mặt nạ AND (1 = trong suốt), nửa dưới là XOR (1 = trắng/đảo).
+/// Phần hình (AND=0 hoặc XOR=1) tô TRẮNG đục, các điểm trong suốt sát hình (8
+/// hướng) tô ĐEN đục làm viền, còn lại trong suốt — đúng kiểu "ruột trắng, viền
+/// đen" để con trỏ đọc rõ trên cả nền sáng lẫn nền tối.
+/// (Trước đây suy màu từ ảnh DrawIconEx nên con trỏ đơn sắc như chữ I bị toàn
+/// đen hoặc chỉ còn 1 điểm trắng ở thanh dưới → mất thanh ngang dưới.)
+fn compose_mono_cursor_bgra(mask: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut out = vec![0u8; wu * hu * 4];
+    let half = wu * hu * 4;
+    if wu == 0 || hu == 0 || mask.len() < half * 2 {
+        return out;
+    }
+    let glyph = |x: usize, y: usize| -> bool {
+        if x >= wu || y >= hu {
+            return false;
+        }
+        let i = (y * wu + x) * 4;
+        let and_bit = mask[i] > 127;
+        let xor_bit = mask[half + i] > 127;
+        !and_bit || xor_bit
+    };
+    for y in 0..hu {
+        for x in 0..wu {
+            let p = (y * wu + x) * 4;
+            if glyph(x, y) {
+                out[p] = 255;
+                out[p + 1] = 255;
+                out[p + 2] = 255;
+                out[p + 3] = 255;
+            } else {
+                let mut edge = false;
+                'nb: for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx >= 0 && ny >= 0 && glyph(nx as usize, ny as usize) {
+                            edge = true;
+                            break 'nb;
+                        }
+                    }
+                }
+                if edge {
+                    out[p + 3] = 255;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Kích thước bitmap GDI `(rộng, cao)` qua `GetObjectW`.
+fn bitmap_size(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> (u32, u32) {
+    use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
+    if hbm.is_invalid() {
+        return (0, 0);
+    }
+    let mut bm = BITMAP::default();
+    let n = unsafe {
+        GetObjectW(
+            hbm,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        )
+    };
+    if n == 0 {
+        (0, 0)
+    } else {
+        (bm.bmWidth.unsigned_abs(), bm.bmHeight.unsigned_abs())
+    }
+}
+
+/// Trích ảnh con trỏ TRỰC TIẾP từ bitmap gốc của Windows (`GetIconInfo`), không
+/// suy màu qua ảnh vẽ GDI:
+/// - Con trỏ màu 32bpp có alpha thật (mũi tên/bàn tay Aero): chép nguyên BGRA,
+///   giữ độ sắc nét và viền khử răng cưa gốc.
+/// - Con trỏ đơn sắc (chữ I, đổi kích thước...): ghép từ hai nửa mặt nạ AND/XOR
+///   nên luôn có lõi trắng + viền đen đủ cả thanh ngang trên/dưới ở mọi cỡ.
+/// - Trường hợp lạ: quay về đường vẽ GDI cũ.
+fn extract_cursor_direct(
+    info: &windows::Win32::UI::WindowsAndMessaging::ICONINFO,
+    raw_w: u32,
+    raw_h: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if raw_w == 0 || raw_h == 0 || raw_w > 256 || raw_h > 256 {
+        return None;
+    }
+    if !info.hbmColor.is_invalid() {
+        let (cw, ch) = bitmap_size(info.hbmColor);
+        if cw == raw_w
+            && ch == raw_h
+            && let Some(px) = read_bitmap_bgra(info.hbmColor, cw, ch)
+        {
+            let has_clear = px.as_chunks::<4>().0.iter().any(|p| p[3] == 0);
+            let has_solid = px.as_chunks::<4>().0.iter().any(|p| p[3] > 0);
+            if has_clear && has_solid {
+                return Some((px, cw, ch));
+            }
+        }
+    }
+    let (mw, mh) = bitmap_size(info.hbmMask);
+    if mw == raw_w && mh == raw_h * 2 {
+        // Mặt nạ đơn sắc: nửa trên AND, nửa dưới XOR.
+        let mask = read_bitmap_bgra(info.hbmMask, mw, mh)?;
+        let px = compose_mono_cursor_bgra(&mask, raw_w, raw_h);
+        return Some((px, raw_w, raw_h));
+    }
+    if !info.hbmColor.is_invalid() && mw == raw_w && mh == raw_h {
+        // Con trỏ màu cũ không có kênh alpha: mặt nạ AND 1 bit = trong suốt.
+        // CHỈ dùng khi mặt nạ thật sự có cả bit 0 (hình) lẫn bit 1 (trong suốt);
+        // con trỏ đảo kiểu IDC_IBEAM có mặt nạ toàn 1 và alpha toàn 0 — trả None
+        // để đường `derive_cursor_bgra` (vẽ trên nền đen/trắng) xử lý.
+        let (cw, ch) = bitmap_size(info.hbmColor);
+        if cw == raw_w && ch == raw_h {
+            let mut px = read_bitmap_bgra(info.hbmColor, cw, ch)?;
+            let mask = read_bitmap_bgra(info.hbmMask, mw, mh)?;
+            let ones = mask
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|m| m[0] > 127)
+                .count();
+            let total = (mw as usize) * (mh as usize);
+            if ones == 0 || ones == total {
+                return None;
+            }
+            for i in 0..(cw as usize) * (ch as usize) {
+                let p = &mut px[i * 4..i * 4 + 4];
+                let m = mask[i * 4];
+                if m > 127 {
+                    p[3] = 0;
+                } else if p[3] == 0 {
+                    p[3] = 255;
+                }
+            }
+            return Some((px, cw, ch));
+        }
+    }
+    None
+}
+
 /// Trích hình con trỏ hiện tại từ một `HCURSOR` ở ĐÚNG cỡ đang hiển thị trên
 /// máy chính (kể cả phóng to theo thiết lập Windows / DPI), giữ nguyên màu gốc
 /// (trắng + viền đen, kể cả khử răng cưa). Nhờ vậy máy phụ hiện con trỏ cùng
@@ -2124,11 +2341,23 @@ fn extract_cursor_image(
     }
     let hx = info.xHotspot;
     let hy = info.yHotspot;
+    let direct =
+        extract_cursor_direct(&info, raw_w, raw_h).filter(|(_, dw, dh)| *dw > 0 && *dh > 0);
     if !info.hbmMask.is_invalid() {
         let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(info.hbmMask) };
     }
     if !info.hbmColor.is_invalid() {
         let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(info.hbmColor) };
+    }
+    if let Some((bgra, dw, dh)) = direct {
+        let _ = unsafe { DestroyIcon(icon) };
+        return Some(CursorImage {
+            w: dw as u16,
+            h: dh as u16,
+            hx: hx.min(dw - 1) as u16,
+            hy: hy.min(dh - 1) as u16,
+            bgra,
+        });
     }
     if raw_w == 0 || raw_h == 0 {
         raw_w = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(1) as u32;
@@ -3150,11 +3379,10 @@ pub(crate) fn run_net_send_capture(
             width: w,
             height: h,
             timestamp_100ns: 0,
-            // Keyframe mỗi 2 giây (120 khung @60fps): đủ ngắn để mất gói chỉ hỏng
-            // hình trong ~2 giây, không phải 5 giây như GOP 300 trước đây. Máy nhận
-            // xin IDR gấp (TKRQ) thì phát ngay khung này.
+            // Keyframe mỗi 1 giây (60 khung @60fps): mất gói hay hình rác chỉ kéo dài
+            // tối đa ~1 giây thay vì 2 giây; máy nhận xin IDR gấp (TKRQ) thì phát ngay.
             keyframe: force_keyframe.swap(false, std::sync::atomic::Ordering::Relaxed)
-                || sent_count().is_multiple_of(120),
+                || sent_count().is_multiple_of(60),
         };
         if hw_encoder.as_ref().is_some_and(|worker| !worker.alive()) {
             // Luồng nén phần cứng đã thoát (panic): khởi tạo lại cả hai bộ
@@ -3898,6 +4126,127 @@ mod cursor_color_tests {
         // Góc chéo kề đầu thanh cũng được tô đen cho viền liền mạch.
         assert_eq!(px(0, 0), [0, 0, 0, 255]);
         assert_eq!(px(0, 2), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn compose_mono_cursor_from_and_xor_mask_keeps_white_core_and_black_rim() {
+        use super::compose_mono_cursor_bgra;
+        // Mặt nạ 7×7 (lưu w×2h): nửa trên AND = 1 (trong suốt) trừ hình chữ thập;
+        // nửa dưới XOR = 1 tại ruột hai thanh ngang.
+        let (w, h) = (7usize, 7usize);
+        let half = w * h * 4;
+        let mut mask = vec![0u8; half * 2];
+        // AND=255 mặc định (trong suốt)
+        for p in mask[..half].as_chunks_mut::<4>().0.iter_mut() {
+            p[0] = 255;
+            p[1] = 255;
+            p[2] = 255;
+        }
+        let mut clear = |x: usize, y: usize| {
+            let p = (y * w + x) * 4;
+            mask[p] = 0;
+            mask[p + 1] = 0;
+            mask[p + 2] = 0;
+        };
+        for x in 2..5 {
+            clear(x, 2);
+            clear(x, 4);
+        }
+        clear(3, 3);
+        for y in [2usize, 4] {
+            let p = half + (y * w + 3) * 4;
+            mask[p] = 255;
+            mask[p + 1] = 255;
+            mask[p + 2] = 255;
+        }
+        let out = compose_mono_cursor_bgra(&mask, w as u32, h as u32);
+        let px = |x: usize, y: usize| {
+            let p = (y * w + x) * 4;
+            [out[p], out[p + 1], out[p + 2], out[p + 3]]
+        };
+        // Ngoài viền 1 điểm ảnh: trong suốt.
+        assert_eq!(px(0, 0), [0, 0, 0, 0]);
+        assert_eq!(px(6, 6), [0, 0, 0, 0]);
+        // Mọi điểm thuộc hình (AND=0 hoặc XOR=1): ruột trắng đục — đủ cả thanh
+        // ngang trên, thanh ngang dưới và thân giữa.
+        assert_eq!(px(3, 2), [255, 255, 255, 255]);
+        assert_eq!(px(3, 4), [255, 255, 255, 255]);
+        assert_eq!(px(2, 2), [255, 255, 255, 255]);
+        assert_eq!(px(3, 3), [255, 255, 255, 255]);
+        // Viền đen 1 điểm ảnh quanh hình (8 hướng) trên các ô trong suốt.
+        assert_eq!(px(1, 2), [0, 0, 0, 255]);
+        assert_eq!(px(2, 1), [0, 0, 0, 255]);
+        assert_eq!(px(5, 4), [0, 0, 0, 255]);
+        assert_eq!(px(4, 5), [0, 0, 0, 255]);
+        assert_eq!(px(2, 3), [0, 0, 0, 255]);
+    }
+
+    /// Con trỏ chữ I thật của Windows (file theme đơn sắc 1bpp, tải đúng cỡ
+    /// hiển thị như Windows vẽ) phải ra đủ lõi trắng ở CẢ thanh ngang trên lẫn
+    /// thanh ngang dưới + viền đen — trước đây thanh dưới chỉ còn 1 điểm trắng.
+    #[test]
+    fn system_ibeam_theme_cursor_has_both_white_crossbars() {
+        use super::extract_cursor_image;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyIcon, HCURSOR, HICON, IMAGE_CURSOR, LR_LOADFROMFILE, LoadImageW,
+        };
+        let path = r"C:\Windows\Cursors\beam_r.cur";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let Ok(h) = (unsafe {
+            LoadImageW(
+                None,
+                windows::core::PCWSTR(wide.as_ptr()),
+                IMAGE_CURSOR,
+                80,
+                80,
+                LR_LOADFROMFILE,
+            )
+        }) else {
+            return;
+        };
+        let img = extract_cursor_image(HCURSOR(h.0)).expect("trich con tro chu I that bai");
+        let w = img.w as usize;
+        let hgt = img.h as usize;
+        let mut top = 0usize;
+        let mut bottom = 0usize;
+        let mut black = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        for (i, p) in img.bgra.as_chunks::<4>().0.iter().enumerate() {
+            if p[3] != 0 {
+                let y = i / w;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        for (i, p) in img.bgra.as_chunks::<4>().0.iter().enumerate() {
+            if p[3] == 0 {
+                continue;
+            }
+            let y = i / w;
+            if p[0] > 215 && p[1] > 215 && p[2] > 215 {
+                if y * 3 < min_y * 3 + (max_y - min_y) {
+                    top += 1;
+                }
+                if y * 3 > min_y * 3 + 2 * (max_y - min_y) {
+                    bottom += 1;
+                }
+            } else if p[0] < 40 && p[1] < 40 && p[2] < 40 {
+                black += 1;
+            }
+        }
+        eprintln!(
+            "IBEAM_THEME {}x{} white_top={top} white_bottom={bottom} black={black} y={min_y}..{max_y}",
+            img.w, img.h
+        );
+        assert!(top >= 2, "thanh ngang TREN thieu ruot trang ({top})");
+        assert!(bottom >= 2, "thanh ngang DUOI thieu ruot trang ({bottom})");
+        assert!(black >= 8, "thieu vien den ({black})");
+        assert!(max_y < hgt && w > 0);
+        let _ = unsafe { DestroyIcon(HICON(h.0)) };
     }
 
     #[test]
