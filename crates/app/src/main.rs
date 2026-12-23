@@ -937,17 +937,14 @@ pub(crate) fn run_net_recv_capture(
 
 /// Đưa khung đã giải mã sang cửa sổ hiển thị. Không chờ: khung mới luôn ghi đè
 /// khung cũ chưa vẽ (không bao giờ bỏ khung MỚI vì hàng đợi đầy).
-fn push_decoded_frame(
-    tx: &display::FramePublisher,
-    frame: VideoFrame,
-    displayed: &std::sync::atomic::AtomicU32,
-) {
+fn push_decoded_frame(tx: &display::FramePublisher, frame: VideoFrame) {
     let (fw, fh) = (frame.meta.width, frame.meta.height);
     if let FramePayload::Cpu(nv12) = frame.payload
         && fw > 0
-        && tx.send(nv12, fw, fh)
     {
-        displayed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Chỉ đưa vào khe chờ; số khung thực sự vẽ do chính vòng hiển thị đếm
+        // (`DisplayHandle::displayed`), vì khe chờ có thể bị khung mới đè.
+        let _ = tx.send(nv12, fw, fh);
     }
 }
 
@@ -1087,7 +1084,8 @@ pub(crate) fn run_net_recv_on_socket(
     let mut last_kf_request = std::time::Instant::now() - Duration::from_secs(5);
     let stop_decode = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decoded_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let displayed_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // Số khung THỰC SỰ đã vẽ ra cửa sổ (Present xong), do vòng hiển thị đếm.
+    let displayed_counter = std::sync::Arc::clone(&display.displayed);
     let decode_error_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let decoder_name = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let decode_thread = {
@@ -1096,7 +1094,6 @@ pub(crate) fn run_net_recv_on_socket(
         let stop = std::sync::Arc::clone(&stop_decode);
         let tx = display.tx.clone();
         let decoded_counter = std::sync::Arc::clone(&decoded_counter);
-        let displayed_counter = std::sync::Arc::clone(&displayed_counter);
         let decode_error_count = std::sync::Arc::clone(&decode_error_count);
         let decoder_name = std::sync::Arc::clone(&decoder_name);
         std::thread::spawn(move || {
@@ -1210,7 +1207,7 @@ pub(crate) fn run_net_recv_on_socket(
                                 if decoded_counter.fetch_add(1, Ordering::Relaxed) == 0 {
                                     log_decode(&format!("da giai ma khung dau tien ({dw}x{dh})"));
                                 }
-                                push_decoded_frame(&tx, frame, &displayed_counter);
+                                push_decoded_frame(&tx, frame);
                                 let wait_us = arrived.elapsed().as_micros() as u64;
                                 lat_sum_us += wait_us;
                                 lat_n += 1;
@@ -1273,7 +1270,7 @@ pub(crate) fn run_net_recv_on_socket(
                                 match dec.drain_latest() {
                                     Ok(Some(extra)) => {
                                         decoded_counter.fetch_add(1, Ordering::Relaxed);
-                                        push_decoded_frame(&tx, extra, &displayed_counter);
+                                        push_decoded_frame(&tx, extra);
                                     }
                                     _ => break,
                                 }

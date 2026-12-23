@@ -81,6 +81,12 @@ impl Reassembler {
             payload,
         };
         self.pending.remove(&h.frame_id);
+        // Khung dở dang cũ hơn khung mới nhất quá 8 nhịp thì không thể hoàn
+        // tất đúng thứ tự giải mã nữa (fragment tới muộn chỉ làm bẩn chuỗi
+        // tham chiếu). Bỏ luôn để mạng mất gói kéo dài không giữ hàng chục MB
+        // fragment chết mãi trong bộ nhớ — trước đây `pending` chỉ tăng.
+        self.pending
+            .retain(|&id, _| id == h.frame_id || h.frame_id.wrapping_sub(id) <= 8);
         self.completed.push_back(frame.clone());
         self.enforce_buffer();
         Some(frame)
@@ -156,6 +162,30 @@ mod tests {
         let _ = r.push_packet(&packet(2, 0, 2, b"A"));
         r.advance_clock(100_000);
         assert!(r.next_frame().is_none());
+    }
+
+    /// Khung dở dang quá cũ so với khung mới nhất bị bỏ để bộ nhớ không phình
+    /// mãi trên mạng mất gói; fragment tới muộn của khung đó không được ghép.
+    #[test]
+    fn stale_pending_frame_is_pruned_when_newer_frames_pass() {
+        let mut r = Reassembler::new(60);
+        // Khung 1 chỉ tới mảnh 0 (mất mảnh 1).
+        assert!(r.push_packet(&packet(1, 0, 2, b"A")).is_none());
+        // Các khung 10..20 đi qua hoàn chỉnh (một mảnh).
+        for id in 10..=20 {
+            assert!(r.push_packet(&packet(id, 0, 1, b"P")).is_some());
+        }
+        // Mảnh 1 của khung 1 tới muộn rất lâu: không được ghép thành khung.
+        assert!(!r.pending.contains_key(&1), "khung 1 phải bị dọn");
+        assert!(r.push_packet(&packet(1, 1, 2, b"B")).is_none());
+        // Khung dở dang vẫn còn trong tầm (cách khung mới nhất ≤ 8) được giữ.
+        assert!(r.push_packet(&packet(30, 0, 2, b"X")).is_none());
+        assert!(r.push_packet(&packet(32, 0, 1, b"Y")).is_some());
+        let done = r
+            .push_packet(&packet(30, 1, 2, b"Z"))
+            .expect("khung 30 còn hạn");
+        assert_eq!(done.frame_id, 30);
+        assert_eq!(done.payload, b"XZ");
     }
 
     /// Cờ keyframe phải theo khung ra để máy nhận biết chỗ bắt đầu lại sau khi mất gói.

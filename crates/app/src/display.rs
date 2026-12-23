@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -149,6 +149,9 @@ pub struct DisplayHandle {
     /// "Kết nối thành công" khi cờ này bật, nên không còn cảnh báo thành công mà
     /// màn hình trống.
     pub rendered: Arc<AtomicBool>,
+    /// Số khung THỰC SỰ đã vẽ ra cửa sổ (Present xong), không phải số khung
+    /// giải mã xong đẩy vào khe chờ. Phản hồi gửi máy chính dựa vào số này.
+    pub displayed: Arc<AtomicU32>,
     pub addr_tx: std::sync::mpsc::Sender<std::net::SocketAddr>,
 }
 
@@ -900,8 +903,10 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
     };
     let closed = Arc::new(AtomicBool::new(false));
     let rendered = Arc::new(AtomicBool::new(false));
+    let displayed = Arc::new(AtomicU32::new(0));
     let closed_thread = Arc::clone(&closed);
     let rendered_thread = Arc::clone(&rendered);
+    let displayed_thread = Arc::clone(&displayed);
     WINDOW_CLOSED.store(false, Ordering::Relaxed);
     *INPUT_TARGET.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
@@ -927,6 +932,7 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
             cursor_shapes,
             closed_thread,
             rendered_thread,
+            displayed_thread,
         );
     });
 
@@ -934,6 +940,7 @@ pub fn spawn_display(cursor_state: CursorState, cursor_shapes: CursorShapes) -> 
         tx,
         closed,
         rendered,
+        displayed,
         addr_tx,
     }
 }
@@ -1171,6 +1178,7 @@ fn run_display_loop(
     cursor_shapes: CursorShapes,
     closed: Arc<AtomicBool>,
     rendered: Arc<AtomicBool>,
+    displayed: Arc<AtomicU32>,
 ) {
     std::panic::set_hook(Box::new(|info| {
         dlog(&format!("PANIC in display thread: {info}"));
@@ -1526,6 +1534,11 @@ fn run_display_loop(
                     }
                     if shown {
                         rendered.store(true, Ordering::Relaxed);
+                        // Chỉ đếm khung đã Present xong: khung bị khung mới đè
+                        // trong khe chờ (máy nhận vẽ không kịp) không được tính
+                        // là "đã vẽ", nếu không phản hồi TSFB báo fps vẽ ảo cao
+                        // hơn thực tế và máy chính tưởng mạng/máy nhận ổn.
+                        displayed.fetch_add(1, Ordering::Relaxed);
                         static BEAT: std::sync::atomic::AtomicU32 =
                             std::sync::atomic::AtomicU32::new(0);
                         let n = BEAT.fetch_add(1, Ordering::Relaxed);

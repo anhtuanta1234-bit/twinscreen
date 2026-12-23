@@ -166,10 +166,13 @@ impl AdaptiveConfig {
         let min_fps = 30.min(base_fps).max(1);
         Self {
             base_bps: base_bps.max(1),
-            // Sàn bitrate = 50% mức người dùng chọn (ít nhất 4 Mbps): hạ sâu
-            // xuống 25% (6–9 Mbps) làm chữ/hình toàn màn hình bị nhòe; khi mạng
-            // yếu thì hạ fps trước để giảm tải mà vẫn giữ nét.
-            min_bps: (base_bps / 2).max(4_000_000).min(base_bps.max(1)),
+            // Sàn bitrate = 25% mức người dùng chọn (ít nhất 1,5 Mbps): log hai
+            // máy thật v0.2.68 cho thấy sàn cũ 12 Mbps vẫn làm WiFi mất 40–70%
+            // cả khung (dù mất mảnh trong khung đo được 0‰), máy nhận chỉ vẽ
+            // 10–30 fps và gói chuột/phím phải xếp hàng sau video. Thà nhòe lúc
+            // mạng yếu còn hơn giật/trễ chuột; mạng êm lại thì tự nâng về mức
+            // người dùng chọn (tối đa 2 giây/lần, +8%).
+            min_bps: (base_bps / 4).max(1_500_000).min(base_bps.max(1)),
             base_fps,
             min_fps,
             high_loss_permille: 20,
@@ -255,9 +258,13 @@ impl AdaptiveController {
         } else {
             self.high_streak = 0;
         }
-        // Hạ ngay khi mất gói rất nặng (≥80‰) hoặc mất ≥3 khung trong một cửa
-        // sổ; các dấu hiệu nhẹ phải lặp lại ≥2 phản hồi liên tiếp mới hạ.
-        let heavy = fb.loss_permille >= 80 || fb.queue_drops >= 3;
+        // Hạ ngay khi mất gói rất nặng (≥80‰), mất ≥3 khung trong một cửa
+        // sổ, hoặc mất cả khung nặng (nhận dưới 40% số khung đã gửi: WiFi
+        // không theo nổi, chờ thêm một cửa sổ chỉ làm trễ chuột kéo dài); các
+        // dấu hiệu nhẹ phải lặp lại ≥2 phản hồi liên tiếp mới hạ.
+        let heavy = fb.loss_permille >= 80
+            || fb.queue_drops >= 3
+            || (whole_frame_loss && sent_fps.is_some_and(|sent| recv_fps < sent * 0.40));
         if heavy || self.high_streak >= 2 {
             self.bps = ((u64::from(self.bps) * 80 / 100) as u32).max(self.cfg.min_bps);
             let reduced = ((u64::from(self.fps) * 90 / 100) as u32).max(self.cfg.min_fps);
@@ -457,12 +464,49 @@ mod tests {
         assert!(d.bitrate_changed && d.fps_changed);
         assert_eq!(d.bitrate_bps, 19_200_000);
         assert_eq!(d.fps, 54);
-        // Sàn bitrate là 50% mức gốc (12 Mbps), không tụt xuống 25% gây nhòe.
+        // Sàn bitrate là 25% mức gốc (24 Mbps → 6 Mbps), không tụt sâu hơn.
         for _ in 0..50 {
             c.on_feedback(&heavy, 500);
         }
-        assert_eq!(c.bitrate_bps(), 12_000_000);
+        assert_eq!(c.bitrate_bps(), 6_000_000);
         assert_eq!(c.fps(), 30);
+    }
+
+    /// Mất cả khung nặng (nhận dưới 40% số khung đã gửi) phải hạ ngay trong
+    /// một cửa sổ phản hồi, không chờ cửa sổ thứ hai: WiFi yếu kéo dài thêm
+    /// 0,5 giây video ở mức cũ sẽ tiếp tục làm gói chuột/phím xếp hàng.
+    #[test]
+    fn severe_whole_frame_loss_lowers_immediately() {
+        let cfg = AdaptiveConfig::for_quality(8_000_000, 60);
+        let mut c = AdaptiveController::new(cfg);
+        let fb = RecvFeedback {
+            frames_ok: 7, // 14 fps nhận được
+            ..Default::default()
+        };
+        let d = c.on_feedback_rate(&fb, 500, Some(50.0));
+        assert!(d.bitrate_changed && d.fps_changed, "phải hạ ngay");
+        assert_eq!(d.bitrate_bps, 6_400_000);
+        assert_eq!(d.fps, 54);
+        // Mất khung nhẹ hơn (nhận 65% số gửi) vẫn chờ 2 cửa sổ như trước.
+        let mut c = AdaptiveController::new(cfg);
+        let mild = RecvFeedback {
+            frames_ok: 16, // 32 fps nhận được / 50 fps gửi
+            ..Default::default()
+        };
+        assert!(!c.on_feedback_rate(&mild, 500, Some(50.0)).bitrate_changed);
+        assert!(c.on_feedback_rate(&mild, 500, Some(50.0)).bitrate_changed);
+    }
+
+    /// Mức bitrate mới: hồ sơ "cân bằng" 8 Mbps có sàn 2 Mbps để WiFi yếu
+    /// vẫn còn đường thoát thay vì kẹt ở 12 Mbps như log v0.2.68.
+    #[test]
+    fn lower_profiles_have_low_floor() {
+        let smooth = AdaptiveConfig::for_quality(4_000_000, 60);
+        assert_eq!(smooth.min_bps, 1_500_000);
+        let balanced = AdaptiveConfig::for_quality(8_000_000, 60);
+        assert_eq!(balanced.min_bps, 2_000_000);
+        let sharp = AdaptiveConfig::for_quality(14_000_000, 60);
+        assert_eq!(sharp.min_bps, 3_500_000);
     }
 
     #[test]

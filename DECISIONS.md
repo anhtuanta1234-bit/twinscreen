@@ -2381,3 +2381,40 @@ người dùng nhìn chữ vỡ thành ký tự lạ và tưởng là lỗi font
 
 **Kiểm chứng:** gate `build.ps1 -Release` xanh trước khi phát hành. **[CẦN NGƯỜI TEST]** — cập nhật
 lên v0.2.68, mở lại app và kiểm tra toàn bộ chữ tiếng Việt có dấu hiển thị đúng (không còn ký tự lạ).
+
+## D074 — v0.2.69: giảm băng thông video để hết nghẽn WiFi/giật chuột, đếm đúng khung đã vẽ
+
+**Bối cảnh (log máy gửi v0.2.68, phiên tới 192.168.1.170):** máy gửi 1925 khung / 82037 gói
+(~49 KB/khung ≈ 12–19 Mbps). Dù bộ điều tiết đã hạ xuống sàn cũ 12 Mbps, máy nhận chỉ ghép/giải
+mã được 9–32 khung mỗi 0,5 s (10–30 fps) trong khi máy gửi vẫn 30–49 fps; phản hồi ghi
+`mat_goi=0‰` (không mất mảnh trong khung) nhưng mất cả khung → phần lớn khung bị rơi trọn gói
+trên WiFi. Có 11 lần máy nhận xin IDR (TKRQ), 3 lần tràn hàng đợi (`bo=14/4/1`), 3 lần capture
+mất quyền (`keyed mutex abandoned`), và máy gửi tự hạ nhịp vì "quá tải". Băng thông video quá
+cao so với đường WiFi làm video trễ/giật, đồng thời gói chuột/phím nhỏ (TSIN/TSC1) phải xếp hàng
+sau video → "chuột nhảy lung tung, không bấm được".
+
+**Quyết định:**
+1. Hạ hồ sơ bitrate người dùng chọn: `smooth` 4 Mbps, `balanced` (mặc định) 8 Mbps, `sharp`
+   14 Mbps (trước là 16/24/36 Mbps); vẫn 60 fps mục tiêu.
+2. Hạ sàn bộ điều tiết từ 50% (tối thiểu 4 Mbps, thực tế kẹt 12 Mbps khi base 24) xuống 25% mức
+   chọn (tối thiểu 1,5 Mbps): smooth 1,5 / balanced 2 / sharp 3,5 Mbps. Mạng êm lại thì vẫn
+   nâng +8% mỗi 2 giây về mức người dùng chọn. Mất cả khung nặng (nhận dưới 40% số khung đã gửi)
+   hạ ngay trong một cửa sổ phản hồi thay vì chờ 2 cửa sổ.
+3. Đếm "đã vẽ" (`displayed`, dùng cho TSFB `fps` và `da_ve`) tại lúc vòng hiển thị `Present`
+   thành công, không đếm lúc giải mã xong đẩy vào khe chờ (khe có thể bị khung mới đè nên trước
+   đây báo fps vẽ ảo cao hơn thực tế). `push_decoded_frame` không còn cộng bộ đếm này.
+4. `Reassembler` dọn khung dở dang cũ hơn khung mới nhất quá 8 nhịp và không ghép fragment tới
+   muộn của chúng; trước đây `pending` tăng vô hạn trên mạng mất mảnh (giữ hàng chục MB fragment
+   chết trong phiên dài).
+5. Bump phiên bản 0.2.69.
+
+**Hệ quả:** ưu tiên độ trễ/mượt và chuột hơn độ nét khi đường truyền yếu; chữ/chi tiết có thể
+mềm hơn trong lúc chuyển động nhanh nếu WiFi yếu, nhưng không còn chiếm 12–19 Mbps liên tục.
+
+**Kiểm chứng:** test đơn vị cho sàn bitrate, hạ ngay khi mất khung nặng, dọn khung dở dang; gate
+`build.ps1 -Release` xanh. **[CẦN NGƯỜI TEST]** — cài v0.2.69 trên CẢ HAI máy rồi thử trên WiFi
+thật: (a) mở video/kéo cửa sổ xem có còn giật không; (b) rê chuột qua lại và bấm/kéo/thả xem con
+trỏ có bám tay, bấm trúng không; (c) xem `%TEMP%\TwinScreen-encoder.log` trên máy gửi: phải thấy
+`bitrate` hạ xuống 2000–8000 kbps thay vì kẹt 12000, `gui` và `nhan` gần nhau, ít TKRQ; gửi thêm
+`TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-input.log` của máy nhận nếu còn lỗi.
+Lưu ý: máy phát triển chỉ có một màn hình và không ở cùng mạng với máy nhận nên chưa tự tái hiện được.
