@@ -497,33 +497,39 @@ mod tests {
         assert!(c.on_feedback_rate(&mild, 500, Some(50.0)).bitrate_changed);
     }
 
-    /// Mức bitrate mới: hồ sơ "cân bằng" 8 Mbps có sàn 2 Mbps để WiFi yếu
-    /// vẫn còn đường thoát thay vì kẹt ở 12 Mbps như log v0.2.68.
+    /// Các hồ sơ v0.2.71: Mượt 4 / Cân bằng 8 / Nét 16 / Nét tối đa 28 Mbps;
+    /// sàn 25% (tối thiểu 1,5 Mbps) để WiFi yếu vẫn còn đường thoát.
     #[test]
     fn lower_profiles_have_low_floor() {
         let smooth = AdaptiveConfig::for_quality(4_000_000, 60);
         assert_eq!(smooth.min_bps, 1_500_000);
         let balanced = AdaptiveConfig::for_quality(8_000_000, 60);
         assert_eq!(balanced.min_bps, 2_000_000);
-        let sharp = AdaptiveConfig::for_quality(14_000_000, 60);
-        assert_eq!(sharp.min_bps, 3_500_000);
+        let sharp = AdaptiveConfig::for_quality(16_000_000, 60);
+        assert_eq!(sharp.min_bps, 4_000_000);
+        let ultra = AdaptiveConfig::for_quality(28_000_000, 60);
+        assert_eq!(ultra.min_bps, 7_000_000);
     }
 
-    /// Hồ sơ mặc định v0.2.70 (Mượt 3 / Cân bằng 6 / Nét 12 Mbps): sàn vẫn
-    /// 1,5 Mbps cho hai mức đầu và 3 Mbps cho mức Nét.
+    /// Hồ sơ mặc định v0.2.71 (4/8/16/28 Mbps): sàn đúng 25%, tối thiểu
+    /// 1,5 Mbps cho mức thấp nhất.
     #[test]
-    fn default_profiles_v0270_floors() {
+    fn default_profiles_v0271_floors() {
         assert_eq!(
-            AdaptiveConfig::for_quality(3_000_000, 60).min_bps,
+            AdaptiveConfig::for_quality(4_000_000, 60).min_bps,
             1_500_000
         );
         assert_eq!(
-            AdaptiveConfig::for_quality(6_000_000, 60).min_bps,
-            1_500_000
+            AdaptiveConfig::for_quality(8_000_000, 60).min_bps,
+            2_000_000
         );
         assert_eq!(
-            AdaptiveConfig::for_quality(12_000_000, 60).min_bps,
-            3_000_000
+            AdaptiveConfig::for_quality(16_000_000, 60).min_bps,
+            4_000_000
+        );
+        assert_eq!(
+            AdaptiveConfig::for_quality(28_000_000, 60).min_bps,
+            7_000_000
         );
     }
 

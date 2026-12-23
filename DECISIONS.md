@@ -2454,3 +2454,39 @@ chút ở mức mặc định và khi mạng yếu. Không tuyên bố 0 ms/100%
 (c) trên máy gửi xem `%TEMP%\TwinScreen-encoder.log`: dòng `dieu tiet` phải thấy bitrate hạ
 nhanh (250 ms) và ổn định 1500–6000 kbps, ít `TKRQ`, `gui` và `nhan` gần nhau; nếu còn giật gửi
 thêm log máy nhận (`TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-input.log`).
+
+## D076 — v0.2.71: tăng độ rõ nét (High profile, ưu tiên chất lượng, trần QP theo bitrate, hồ sơ 4/8/16/28 Mbps)
+
+**Bối cảnh:** người dùng yêu cầu cải thiện chất lượng hình ảnh cho rõ nét. Ở v0.2.70 bộ nén
+phần cứng dùng H.264 Main profile, không đặt thuộc tính chất lượng, QP tối đa để mặc định 51 và
+hồ sơ mặc định chỉ 6 Mbps nên chữ/chi tiết mịn dễ bị mờ, khối vuông.
+
+**Đo trên QuickSync (Iris Xe, Win11):** gọi thẳng `ICodecAPI` của MFT phần cứng cho thấy
+`AVEncCommonQualityVsSpeed` mặc định 50, đặt 70 đọc lại đúng 70; `AVEncVideoMaxQP` mặc định 51,
+đặt 30 đọc lại đúng 30; `SetOutputType` với `eAVEncH264VProfile_High` trả `Ok`; `AVEncCommonQuality`
+và `AVEncVideoEncodeQP` không đọc lại được (GetValue lỗi) nên không dựa vào chúng.
+
+**Quyết định:**
+1. `encode.rs::HwH264Encoder::new`: thử output type **High profile** trước (8x8 transform, nén
+   tốt hơn ở cùng bitrate), driver không nhận thì lùi lại Main như cũ.
+2. Thêm `apply_hw_quality`: đặt `QualityVsSpeed=70` và `AVEncVideoMaxQP` theo bitrate mục tiêu
+   (`max_qp_for_bitrate`: ≥12 Mbps → 30; ≥6 Mbps → 34; ≥3 Mbps → 38; thấp hơn → 42). Khi bộ điều
+   tiết đổi bitrate, `set_bitrate` cập nhật luôn trần QP để lúc WiFi yếu encoder được phép nới
+   QP, không kẹt chất lượng cao gây vượt băng thông. Thuộc tính driver không hỗ trợ bị bỏ qua;
+   đặt trần QP lỗi thì trả `MaxQP` về mặc định 51. Đường phần mềm dự phòng hạ QP từ 30 xuống 24.
+3. Hồ sơ chất lượng (`server.rs`, `index.html`): Mượt 4 Mbps, Cân bằng (mặc định) 8 Mbps,
+   Nét hơn 16 Mbps, thêm **Nét tối đa 28 Mbps** chụp tới cạnh dài 2560 (màn 2K/4K nét hơn). Sàn
+   điều tiết vẫn 25% (tối thiểu 1,5 Mbps); hồ sơ Nét tối đa có sàn 7 Mbps nên chỉ nên chọn khi
+   WiFi khỏe/LAN.
+4. Bump phiên bản 0.2.71.
+
+**Hệ quả:** hình rõ nét hơn rõ rệt ở cùng mức băng thông nhờ High profile + ưu tiên chất lượng
++ không để QP chạm 51; hồ sơ tuỳ chọn cho phép nét tối đa. Đổi lại CPU/GPU nén có thể tốn hơn
+chút và hồ sơ cao tốn băng thông hơn; không tuyên bố nét y hệt HDMI.
+
+**Kiểm chứng:** test `max_qp_tightens_with_bitrate`, sàn hồ sơ mới, test `hw_encode_worker_encodes_synthetic_frames`
+(bộ nén QuickSync High profile -> bộ giải mã DXVA/OpenH264 giải mã được). Gate
+`build.ps1 -Release` xanh. **[CẦN NGƯỜI TEST]** — cập nhật cả hai máy lên v0.2.71, thử lần lượt
+Cân bằng / Nét hơn / Nét tối đa trên WiFi thật: xem chữ nhỏ trong Explorer/trình duyệt có sắc nét
+hơn không; nếu chọn Nét/Nét tối đa mà hình giật hoặc truyền hình chậm, hạ về Cân bằng/Mượt và gửi
+`%TEMP%\TwinScreen-encoder.log` (dòng `dieu tiet`) cùng log máy nhận.

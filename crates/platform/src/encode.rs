@@ -6,8 +6,9 @@
 
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncVideoEncodeQP,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame, ICodecAPI, IMFActivate,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVEncVideoMaxQP, ICodecAPI, IMFActivate,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
@@ -19,7 +20,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    eAVEncCommonRateControlMode_GlobalLowDelayVBR, eAVEncH264VProfile_Main,
+    eAVEncCommonRateControlMode_GlobalLowDelayVBR, eAVEncH264VProfile_High,
+    eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
@@ -30,6 +32,38 @@ use crate::traits::{
 };
 
 const HNS_PER_SEC: i64 = 10_000_000;
+
+/// Giới hạn QP tối đa theo bitrate mục tiêu cho bộ nén phần cứng (H.264
+/// 0–51, càng nhỏ càng nét). Mặc định driver để 51 nên vùng chuyển động/chi
+/// tiết mịn dễ bị khối vuông nhòe. Hồ sơ càng nhiều bitrate thì siết QP càng
+/// thấp; khi bộ điều tiết hạ bitrate vì WiFi yếu, nới QP theo mức mới để không
+/// vượt trần băng thông gây mất gói. Hàm thuần để test được.
+fn max_qp_for_bitrate(bitrate_bps: u32) -> u32 {
+    if bitrate_bps >= 12_000_000 {
+        30
+    } else if bitrate_bps >= 6_000_000 {
+        34
+    } else if bitrate_bps >= 3_000_000 {
+        38
+    } else {
+        42
+    }
+}
+
+/// Áp cấu hình chất lượng cho MFT phần cứng: ưu tiên chất lượng hơn tốc độ
+/// (`QualityVsSpeed=70`, đo trên QuickSync: mặc định 50, đọc lại đúng 70) và
+/// trần QP theo bitrate (`AVEncVideoMaxQP`, đo được driver nhận và đọc lại).
+/// Thuộc tính nào driver không hỗ trợ thì bỏ qua, không làm hỏng phiên nén;
+/// nếu đặt trần QP mới lỗi thì trả về mức mặc định 51 để không kẹt trần cũ.
+fn apply_hw_quality(codec: &ICodecAPI, bitrate_bps: u32) {
+    let q = VARIANT::from(70u32);
+    let _ = unsafe { codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &q) };
+    let max_qp = VARIANT::from(max_qp_for_bitrate(bitrate_bps));
+    if unsafe { codec.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp) }.is_err() {
+        let default_qp = VARIANT::from(51u32);
+        let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoMaxQP, &default_qp) };
+    }
+}
 
 /// Đổi bitrate mục tiêu của MFT H.264 đang chạy (dùng cho điều tiết theo
 /// phản hồi máy nhận). Không dựng lại bộ nén nên không gây nháy/IDR thừa.
@@ -98,9 +132,10 @@ impl MfH264Encoder {
         let provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
         let out_capacity = info.cbSize.max(1 << 20);
 
-        // Siết QP để chữ trên màn hình rõ nét thay vì mờ nhòe.
+        // Siết QP để chữ trên màn hình rõ nét thay vì mờ nhòe (đường phần mềm
+        // dự phòng; đường phần cứng chỉnh trong `apply_hw_quality`).
         if let Ok(codec) = transform.cast::<ICodecAPI>() {
-            let var_qp = VARIANT::from(30i32);
+            let var_qp = VARIANT::from(24i32);
             let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoEncodeQP, &var_qp) };
         }
         // Giảm độ trễ đệm của bộ nén: chỉ 1 khung tham chiếu.
@@ -379,6 +414,16 @@ fn make_output_type(
     fps: u32,
     bitrate_bps: u32,
 ) -> BackendResult<IMFMediaType> {
+    make_output_type_profile(width, height, fps, bitrate_bps, eAVEncH264VProfile_Main)
+}
+
+fn make_output_type_profile(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    profile: windows::Win32::Media::MediaFoundation::eAVEncH264VProfile,
+) -> BackendResult<IMFMediaType> {
     let t = unsafe { MFCreateMediaType() }
         .map_err(|e| BackendError::Message(format!("TS-ENC-006 media type: {e}")))?;
     unsafe {
@@ -392,7 +437,7 @@ fn make_output_type(
             .map_err(|e| BackendError::Message(format!("TS-ENC-006 lowlatency: {e}")))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|e| BackendError::Message(format!("TS-ENC-006 interlace: {e}")))?;
-        t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
+        t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)
             .map_err(|e| BackendError::Message(format!("TS-ENC-006 profile: {e}")))?;
         t.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32(width, height))
             .map_err(|e| BackendError::Message(format!("TS-ENC-006 size: {e}")))?;
@@ -478,9 +523,16 @@ impl HwH264Encoder {
 
         let transform = find_hardware_encoder()?;
 
-        let out_type = make_output_type(width, height, fps, bitrate_bps)?;
-        unsafe { transform.SetOutputType(0, &out_type, 0) }
-            .map_err(|e| BackendError::Message(format!("TS-ENC-110 SetOutputType: {e}")))?;
+        // Hồ sơ High (8x8 transform + lượng tử hoá tốt hơn Main) giữ chữ và chi
+        // tiết mịn nét hơn ở cùng bitrate; đã đo QuickSync trên máy phát triển
+        // nhận High. Driver không nhận thì lùi về Main như cũ, không mất hình.
+        let high_type =
+            make_output_type_profile(width, height, fps, bitrate_bps, eAVEncH264VProfile_High)?;
+        if unsafe { transform.SetOutputType(0, &high_type, 0) }.is_err() {
+            let out_type = make_output_type(width, height, fps, bitrate_bps)?;
+            unsafe { transform.SetOutputType(0, &out_type, 0) }
+                .map_err(|e| BackendError::Message(format!("TS-ENC-110 SetOutputType: {e}")))?;
+        }
         let in_type = make_input_type(width, height, fps)?;
         unsafe { transform.SetInputType(0, &in_type, 0) }
             .map_err(|e| BackendError::Message(format!("TS-ENC-111 SetInputType: {e}")))?;
@@ -503,6 +555,8 @@ impl HwH264Encoder {
             let _ = unsafe { codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &bp) };
             let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &rf) };
             let _ = unsafe { codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc) };
+            // Chất lượng nét hơn ở cùng bitrate (xem `apply_hw_quality`).
+            apply_hw_quality(&codec, bitrate_bps);
         }
         unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
             .map_err(|e| BackendError::Message(format!("TS-ENC-113 BEGIN_STREAMING: {e}")))?;
@@ -526,9 +580,14 @@ impl HwH264Encoder {
         })
     }
 
-    /// Đổi bitrate mục tiêu của bộ nén phần cứng đang chạy.
+    /// Đổi bitrate mục tiêu của bộ nén phần cứng đang chạy (kèm trần QP mới
+    /// theo bitrate để lúc WiFi yếu không bị ép nét quá mức gây tràn gói).
     pub fn set_bitrate(&self, bitrate_bps: u32) -> BackendResult<()> {
-        set_mft_bitrate(&self.transform, bitrate_bps)
+        set_mft_bitrate(&self.transform, bitrate_bps)?;
+        if let Ok(codec) = self.transform.cast::<ICodecAPI>() {
+            apply_hw_quality(&codec, bitrate_bps);
+        }
+        Ok(())
     }
 
     /// Đọc các sự kiện đang có. Chờ tối đa `wait_ms` nếu chưa có sự kiện nào.
@@ -1038,6 +1097,19 @@ mod diag_encoders {
         MFT_ENUM_FLAG_HARDWARE, MFT_FRIENDLY_NAME_Attribute,
     };
 
+    /// Trần QP phần cứng: bitrate càng cao càng siết nét; khi bộ điều tiết hạ
+    /// bitrate xuống mức thấp thì nới QP để không vượt trần băng thông.
+    #[test]
+    fn max_qp_tightens_with_bitrate() {
+        assert_eq!(max_qp_for_bitrate(28_000_000), 30);
+        assert_eq!(max_qp_for_bitrate(12_000_000), 30);
+        assert_eq!(max_qp_for_bitrate(8_000_000), 34);
+        assert_eq!(max_qp_for_bitrate(6_000_000), 34);
+        assert_eq!(max_qp_for_bitrate(4_000_000), 38);
+        assert_eq!(max_qp_for_bitrate(2_000_000), 42);
+        assert_eq!(max_qp_for_bitrate(1_500_000), 42);
+    }
+
     /// Bộ nén phần cứng phải trả gói thật cho khung tổng hợp. Máy không có
     /// QuickSync/NVENC thì bỏ qua (đường phần mềm vẫn là mặc định dự phòng).
     #[test]
@@ -1490,6 +1562,75 @@ mod diag_encoders {
 
     fn sample_to_vec_pub(sample: &IMFSample) -> BackendResult<Vec<u8>> {
         sample_to_vec(sample)
+    }
+
+    /// Chẩn đoán: MFT phần cứng trên máy này có nhận các thuộc tính chất
+    /// lượng (Quality / QualityVsSpeed / QP) và hồ sơ High không. Chạy tay:
+    /// `cargo test -p twinscreen-platform diag_hw_quality_caps -- --ignored --nocapture`
+    #[test]
+    #[ignore = "diagnostic: thuoc tinh chat luong MFT phan cung"]
+    fn diag_hw_quality_caps() {
+        use windows::Win32::Media::MediaFoundation::{
+            CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
+            CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP,
+            eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+        };
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) };
+        let transform = match find_hardware_encoder() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("khong co MFT phan cung: {e}");
+                return;
+            }
+        };
+        let codec = match transform.cast::<windows::Win32::Media::MediaFoundation::ICodecAPI>() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("khong cast duoc ICodecAPI: {e}");
+                return;
+            }
+        };
+        let attrs = [
+            ("Quality", CODECAPI_AVEncCommonQuality, 80u32),
+            ("QualityVsSpeed", CODECAPI_AVEncCommonQualityVsSpeed, 70u32),
+            ("EncodeQP", CODECAPI_AVEncVideoEncodeQP, 22u32),
+            ("MaxQP", CODECAPI_AVEncVideoMaxQP, 30u32),
+            ("MinQP", CODECAPI_AVEncVideoMinQP, 10u32),
+        ];
+        for (name, guid, val) in attrs {
+            let supported = unsafe { codec.IsSupported(&guid) };
+            let show = |r: windows::core::Result<windows::Win32::System::Variant::VARIANT>| match r
+            {
+                Ok(v) => match i32::try_from(&v) {
+                    Ok(n) => format!("Ok({n})"),
+                    Err(_) => format!("Ok(u={:?})", u32::try_from(&v).ok()),
+                },
+                Err(e) => format!("Err({:?})", e.code()),
+            };
+            let current = show(unsafe { codec.GetValue(&guid) });
+            let v = VARIANT::from(val);
+            let set = unsafe { codec.SetValue(&guid, &v) };
+            let after = show(unsafe { codec.GetValue(&guid) });
+            eprintln!(
+                "{name}: is_supported={supported:?} current={current} set={set:?} after={after}"
+            );
+        }
+        for (name, profile) in [
+            ("Main", eAVEncH264VProfile_Main),
+            ("High", eAVEncH264VProfile_High),
+        ] {
+            let t = match make_output_type(1920, 1080, 60, 6_000_000) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("make_output_type: {e}");
+                    continue;
+                }
+            };
+            let _ = unsafe { t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32) };
+            let r = unsafe { transform.SetOutputType(0, &t, 0) };
+            eprintln!("SetOutputType profile={name}: {r:?}");
+        }
     }
 
     #[test]
