@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
@@ -44,7 +44,7 @@
     .side-btn:hover{border-color:var(--pri-soft);color:var(--pri-dark)}
     .grid-btn{width:42px;flex:0 0 42px;border:1px solid var(--line);border-radius:11px;background:#fff;cursor:pointer;display:grid;place-items:center}
     .grid-btn:hover{border-color:var(--pri-soft)}
-    /* ===== Ná»™i dung ===== */
+    /* ===== Nội dung ===== */
     .main{flex:1;padding:16px 36px 22px;overflow-y:auto;background:radial-gradient(1200px 500px at 85% -10%,#eaf4ff 0%,rgba(234,244,255,0) 70%),var(--bg)}
     .ctx-item{display:flex;width:100%;padding:10px 14px;border:0;background:transparent;border-radius:9px;font-size:14px;color:#27435f;cursor:pointer;text-align:left}
     .ctx-item:hover{background:#eef5fc}
@@ -71,7 +71,7 @@
     .check input{margin-top:3px;width:16px;height:16px;accent-color:var(--pri);flex:0 0 16px}
     .pin-input{width:100%;height:48px;margin-top:8px;padding:0 16px;border:1.5px solid var(--line);border-radius:12px;background:#fff;font-family:Consolas,ui-monospace,monospace;font-size:22px;letter-spacing:4px;color:var(--text);outline:none;transition:.15s}
     .pin-input:focus{border-color:var(--pri);box-shadow:var(--ring)}
-    .pin-input::placeholder{font-family:"Inter","Segoe UI",sans-serif;font-size:14px;letter-spacing:0;color:var(--muted2)}
+    .pin-input::placeholder{font-family:inherit;font-size:14px;letter-spacing:0;color:var(--muted2)}
     .confirm-box{background:linear-gradient(180deg,#fbfdff 0%,#f4f9ff 100%);border:1px solid var(--line);box-shadow:none}
     .connect-row{display:flex;gap:14px;margin-top:2px}
     .input-wrap{flex:1;position:relative}
@@ -154,149 +154,149 @@
   <div class="app">
     <!-- Sidebar -->
     <aside class="side">
-      <div class="ver">v0.2.67</div>
+      <div class="ver">v0.2.68</div>
       <div class="logo-row">
         <svg width="42" height="34" viewBox="0 0 42 34" fill="none"><rect x="2.5" y="3" width="30" height="21" rx="4" stroke="#2f9bff" stroke-width="3"/><rect x="8" y="8" width="19" height="11" rx="2" fill="#2f9bff"/><path d="M14 29h13" stroke="#2f9bff" stroke-width="3" stroke-linecap="round"/></svg>
         <div class="logo-name">TwinScreen</div>
       </div>
       <nav class="nav">
-        <button class="active" data-panel="home" onclick="showPanel('home',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg> Má»Ÿ rá»™ng mÃ n hÃ¬nh</button>
+        <button class="active" data-panel="home" onclick="showPanel('home',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg> Mở rộng màn hình</button>
         
-        <button data-panel="test" onclick="showPanel('test',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5L13 2.5Z"/></svg> CÃ´ng cá»¥</button>
-        <button data-panel="settings" onclick="showPanel('settings',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg> CÃ i Ä‘áº·t</button>
+        <button data-panel="test" onclick="showPanel('test',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5L13 2.5Z"/></svg> Công cụ</button>
+        <button data-panel="settings" onclick="showPanel('settings',this)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg> Cài đặt</button>
       </nav>
       <div class="side-foot">
         <div class="me">
           <div class="avatar"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.6 3.6-5.5 8-5.5s8 1.9 8 5.5v1H4v-1Z"/></svg></div>
           <div>
-            <div class="nm">MÃ¡y nÃ y</div>
-            <span class="tag">Miá»…n phÃ­</span>
+            <div class="nm">Máy này</div>
+            <span class="tag">Miễn phí</span>
           </div>
         </div>
         
       </div>
     </aside>
 
-    <!-- Ná»™i dung -->
+    <!-- Nội dung -->
     <main class="main">
       <div class="toolbar">
-        <button class="btn-checkver" onclick="checkVersionButton()" title="Kiá»ƒm tra xem mÃ¡y cáº§m mÃ£ nguá»“n cÃ³ phiÃªn báº£n má»›i hÆ¡n khÃ´ng"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16.5 3.5h4v4M19.8 4.2A8.5 8.5 0 1 0 20.5 12"/><path d="M20.5 3.5 14 10"/></svg> Kiá»ƒm tra phiÃªn báº£n</button>
+        <button class="btn-checkver" onclick="checkVersionButton()" title="Kiểm tra xem máy cầm mã nguồn có phiên bản mới hơn không"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16.5 3.5h4v4M19.8 4.2A8.5 8.5 0 1 0 20.5 12"/><path d="M20.5 3.5 14 10"/></svg> Kiểm tra phiên bản</button>
         
       </div>
 
-      <!-- Panel: Má»Ÿ rá»™ng mÃ n hÃ¬nh -->
+      <!-- Panel: Mở rộng màn hình -->
       <section class="panel active" id="panel-home">
-        <h2>Thiáº¿t bá»‹ nÃ y</h2>
+        <h2>Thiết bị này</h2>
         <div class="two">
           <div class="box">
-            <div class="lb">Äá»‹a chá»‰ IP cá»§a mÃ¡y nÃ y</div>
-            <div class="val"><span id="devCode">Äang láº¥y IP...</span><button class="icon-btn" title="Sao chÃ©p Ä‘á»‹a chá»‰ IP" onclick="copyText(document.getElementById('devCode').textContent.replaceAll(' ',''))"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 5.5v7A2.5 2.5 0 0 0 6 15h2.5"/></svg></button></div>
+            <div class="lb">Địa chỉ IP của máy này</div>
+            <div class="val"><span id="devCode">Đang lấy IP...</span><button class="icon-btn" title="Sao chép địa chỉ IP" onclick="copyText(document.getElementById('devCode').textContent.replaceAll(' ',''))"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 5.5v7A2.5 2.5 0 0 0 6 15h2.5"/></svg></button></div>
           </div>
           <div class="box">
-            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Äá»‹a chá»‰ IP cá»§a mÃ¡y cÃ²n láº¡i</div>
+            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Địa chỉ IP của máy còn lại</div>
             <div class="input-wrap" style="margin-top:8px">
-              <input id="target" style="height:48px" placeholder="Nháº­p IP mÃ¡y cÃ²n láº¡i" spellcheck="false" autocomplete="off" />
-              <button class="in-btn" id="starBtn" title="LÆ°u/bá» mÃ¡y nÃ y trong danh sÃ¡ch Æ°a thÃ­ch" onclick="toggleStar(this)"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3.2 2.8 5.7 6.3.9-4.6 4.4 1.1 6.2L12 17.5l-5.6 2.9L7.5 14.2 2.9 9.8l6.3-.9L12 3.2Z"/></svg></button>
-              <button class="in-btn chev" id="favChev" title="Chá»n tá»« IP Æ°a thÃ­ch" onclick="toggleFavPop(event)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+              <input id="target" style="height:48px" placeholder="Nhập IP máy còn lại" spellcheck="false" autocomplete="off" />
+              <button class="in-btn" id="starBtn" title="Lưu/bỏ máy này trong danh sách ưa thích" onclick="toggleStar(this)"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3.2 2.8 5.7 6.3.9-4.6 4.4 1.1 6.2L12 17.5l-5.6 2.9L7.5 14.2 2.9 9.8l6.3-.9L12 3.2Z"/></svg></button>
+              <button class="in-btn chev" id="favChev" title="Chọn từ IP ưa thích" onclick="toggleFavPop(event)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
               <div class="fav-pop" id="favPop"></div>
             </div>
           </div>
           <div class="box">
-            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z" fill="#ffb940"/><path d="M12 10v5" stroke="#7a5200" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="#7a5200"/></svg> MÃ£ PIN cá»§a mÃ¡y nÃ y <span class="switch" id="pinSwitch" onclick="togglePinVisible()" title="Hiá»‡n/áº©n PIN"></span></div>
-            <div class="val mono"><span id="pinText">â€¢â€¢â€¢â€¢â€¢â€¢</span><span style="display:inline-flex;gap:2px"><button class="icon-btn" title="Sao chÃ©p mÃ£ PIN" onclick="copyPin()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 5.5v7A2.5 2.5 0 0 0 6 15h2.5"/></svg></button><button class="icon-btn" title="Hiá»‡n/áº©n PIN" onclick="togglePinVisible()"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 12S6 4.8 12 4.8 21.5 12 21.5 12 18 19.2 12 19.2 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3.2"/></svg></button><button class="icon-btn" title="Äá»•i PIN má»›i" onclick="newPin()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M16.5 3.5h4v4M19.8 4.2A8.5 8.5 0 1 0 20.5 12"/><path d="M20.5 3.5 14 10"/></svg></button></span></div>
+            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z" fill="#ffb940"/><path d="M12 10v5" stroke="#7a5200" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="#7a5200"/></svg> Mã PIN của máy này <span class="switch" id="pinSwitch" onclick="togglePinVisible()" title="Hiện/ẩn PIN"></span></div>
+            <div class="val mono"><span id="pinText">••••••</span><span style="display:inline-flex;gap:2px"><button class="icon-btn" title="Sao chép mã PIN" onclick="copyPin()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 5.5v7A2.5 2.5 0 0 0 6 15h2.5"/></svg></button><button class="icon-btn" title="Hiện/ẩn PIN" onclick="togglePinVisible()"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 12S6 4.8 12 4.8 21.5 12 21.5 12 18 19.2 12 19.2 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3.2"/></svg></button><button class="icon-btn" title="Đổi PIN mới" onclick="newPin()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M16.5 3.5h4v4M19.8 4.2A8.5 8.5 0 1 0 20.5 12"/><path d="M20.5 3.5 14 10"/></svg></button></span></div>
           </div>
           <div class="box">
-            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> MÃ£ PIN cá»§a mÃ¡y cÃ²n láº¡i</div>
-            <input id="pinOther" class="pin-input" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="12" placeholder="Nháº­p PIN cá»§a mÃ¡y cÃ²n láº¡i" oninput="this.value=this.value.replace(/[^0-9]/g,'')" />
+            <div class="lb"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 5.5l3 3M13.8 8.2l2.4 2.4"/></svg> Mã PIN của máy còn lại</div>
+            <input id="pinOther" class="pin-input" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="12" placeholder="Nhập PIN của máy còn lại" oninput="this.value=this.value.replace(/[^0-9]/g,'')" />
           </div>
         </div>
         <div class="box confirm-box" style="margin-top:14px">
-          <div class="hint">Báº¯t buá»™c nháº­p Ä‘Ãºng mÃ£ PIN Ä‘ang hiá»‡n á»Ÿ Ã´ â€œMÃ£ PIN cá»§a mÃ¡y nÃ yâ€ trÃªn mÃ¡y cÃ²n láº¡i (báº¥m biá»ƒu tÆ°á»£ng con máº¯t Ä‘á»ƒ xem). MÃ£ PIN Ä‘á»•i má»—i láº§n má»Ÿ app; nháº­p sai PIN thÃ¬ mÃ¡y nháº­n khÃ´ng giáº£i mÃ£ Ä‘Æ°á»£c hÃ¬nh. MÃ¡y nháº­n pháº£i báº¥m Káº¿t ná»‘i (nghe) trÆ°á»›c, mÃ¡y gá»­i báº¥m Káº¿t ná»‘i sau.</div>
+          <div class="hint">Bắt buộc nhập đúng mã PIN đang hiện ở ô “Mã PIN của máy này” trên máy còn lại (bấm biểu tượng con mắt để xem). Mã PIN đổi mỗi lần mở app; nhập sai PIN thì máy nhận không giải mã được hình. Máy nhận phải bấm Kết nối (nghe) trước, máy gửi bấm Kết nối sau.</div>
         </div>
         <div id="updateBanner" style="display:none;margin-top:14px;padding:14px 18px;border-radius:13px;background:#fff6da;border:1px solid #f2dd9a">
           <span id="updateText" style="display:block;font-size:14px;color:#5b4a12;line-height:1.55"></span>
           <span style="display:inline-flex;gap:8px;margin-top:10px">
-            <button class="btn btn-pri" onclick="doUpdate()">Cáº­p nháº­t ngay</button>
-            <button class="btn" onclick="document.getElementById('updateBanner').style.display='none'">Äá»ƒ sau</button>
+            <button class="btn btn-pri" onclick="doUpdate()">Cập nhật ngay</button>
+            <button class="btn" onclick="document.getElementById('updateBanner').style.display='none'">Để sau</button>
           </span>
         </div>
         <div class="connect-row" style="margin-top:16px">
-          <button class="btn-conn" id="btnConnect" onclick="fakeConnect()">Káº¿t ná»‘i</button>
-          <button class="btn" id="btnStop" style="display:none;height:52px" onclick="stopSend()">Dá»«ng káº¿t ná»‘i</button>
+          <button class="btn-conn" id="btnConnect" onclick="fakeConnect()">Kết nối</button>
+          <button class="btn" id="btnStop" style="display:none;height:52px" onclick="stopSend()">Dừng kết nối</button>
         </div>
         <div class="radios">
-          <label><input type="radio" name="role" value="send" checked /> MÃ¡y gá»­i (mÃ n hÃ¬nh chÃ­nh)</label>
-          <label><input type="radio" name="role" value="recv" /> MÃ¡y nháº­n (mÃ n hÃ¬nh má»Ÿ rá»™ng)</label>
+          <label><input type="radio" name="role" value="send" checked /> Máy gửi (màn hình chính)</label>
+          <label><input type="radio" name="role" value="recv" /> Máy nhận (màn hình mở rộng)</label>
         </div>
         
-        <div class="status-line"><span class="dot" id="dot"></span><span id="statusText">ChÆ°a káº¿t ná»‘i. HÃ£y chá»n vai trÃ² vÃ  báº¥m Káº¿t ná»‘i.</span></div>
+        <div class="status-line"><span class="dot" id="dot"></span><span id="statusText">Chưa kết nối. Hãy chọn vai trò và bấm Kết nối.</span></div>
         
       </section>
 
-      <!-- Panel: Thiáº¿t bá»‹ cá»§a tÃ´i -->
+      <!-- Panel: Thiết bị của tôi -->
       
 
-      <!-- Panel: CÃ´ng cá»¥ -->
+      <!-- Panel: Công cụ -->
       <section class="panel" id="panel-test">
-        <h2>CÃ´ng cá»¥ há»‡ thá»‘ng</h2>
-        <p style="margin:0;font-size:13.5px;color:#8498ab;line-height:1.6">Kiá»ƒm tra Ä‘Æ°á»ng truyá»n hÃ¬nh ngay trÃªn mÃ¡y nÃ y mÃ  khÃ´ng cáº§n mÃ¡y cÃ²n láº¡i.</p>
+        <h2>Công cụ hệ thống</h2>
+        <p style="margin:0;font-size:13.5px;color:#8498ab;line-height:1.6">Kiểm tra đường truyền hình ngay trên máy này mà không cần máy còn lại.</p>
         <div class="row-btns">
-          <button class="btn btn-pri" onclick="runLocal()">Kiá»ƒm tra luá»“ng ná»™i bá»™</button>
-          <button class="btn" onclick="runLoopback()">Kiá»ƒm tra truyá»n mÃ£ hÃ³a</button>
-          <button class="btn" onclick="copyLog()">Sao chÃ©p nháº­t kÃ½</button>
-          <button class="btn" onclick="clearLog()">XÃ³a nháº­t kÃ½</button>
+          <button class="btn btn-pri" onclick="runLocal()">Kiểm tra luồng nội bộ</button>
+          <button class="btn" onclick="runLoopback()">Kiểm tra truyền mã hóa</button>
+          <button class="btn" onclick="copyLog()">Sao chép nhật ký</button>
+          <button class="btn" onclick="clearLog()">Xóa nhật ký</button>
         </div>
-        <div class="logbox" id="log">[Sáºµn sÃ ng] TwinScreen Ä‘Ã£ sáºµn sÃ ng.
-[ThÃ´ng tin] DÃ¹ng má»¥c CÃ´ng cá»¥ há»‡ thá»‘ng Ä‘á»ƒ kiá»ƒm tra Ä‘Æ°á»ng truyá»n ngay trÃªn mÃ¡y nÃ y.</div>
+        <div class="logbox" id="log">[Sẵn sàng] TwinScreen đã sẵn sàng.
+[Thông tin] Dùng mục Công cụ hệ thống để kiểm tra đường truyền ngay trên máy này.</div>
       </section>
 
-      <!-- Panel: CÃ i Ä‘áº·t -->
+      <!-- Panel: Cài đặt -->
       <section class="panel" id="panel-settings">
-        <h2>CÃ i Ä‘áº·t</h2>
+        <h2>Cài đặt</h2>
         <div class="field">
-          <label for="quality">Cháº¥t lÆ°á»£ng hÃ¬nh áº£nh</label>
+          <label for="quality">Chất lượng hình ảnh</label>
           <select id="quality">
-            <option value="balanced" selected>CÃ¢n báº±ng (khuyÃªn dÃ¹ng)</option>
-            <option value="sharp">NÃ©t hÆ¡n (tá»‘n bÄƒng thÃ´ng hÆ¡n)</option>
-            <option value="smooth">MÆ°á»£t hÆ¡n (Æ°u tiÃªn Ä‘á»™ trá»… tháº¥p)</option>
+            <option value="balanced" selected>Cân bằng (khuyên dùng)</option>
+            <option value="sharp">Nét hơn (tốn băng thông hơn)</option>
+            <option value="smooth">Mượt hơn (ưu tiên độ trễ thấp)</option>
           </select>
         </div>
         <div class="field">
-          <label for="decoder">Bá»™ giáº£i mÃ£ á»Ÿ mÃ¡y nháº­n</label>
+          <label for="decoder">Bộ giải mã ở máy nhận</label>
           <select id="decoder">
-            <option value="lowlatency" selected>Äá»™ trá»… tháº¥p (khuyÃªn dÃ¹ng, hÃ¬nh ra ngay)</option>
-            <option value="windows">Bá»™ giáº£i mÃ£ cá»§a Windows (pháº§n má»m, khÃ´ng dÃ¹ng GPU)</option>
+            <option value="lowlatency" selected>Độ trễ thấp (khuyên dùng, hình ra ngay)</option>
+            <option value="windows">Bộ giải mã của Windows (phần mềm, không dùng GPU)</option>
           </select>
         </div>
         <div class="field">
-          <label for="presentMode">Cháº¿ Ä‘á»™ hiá»ƒn thá»‹ á»Ÿ mÃ¡y nháº­n (Ä‘á»™ trá»… / chá»‘ng rÃ¡ch)</label>
+          <label for="presentMode">Chế độ hiển thị ở máy nhận (độ trễ / chống rách)</label>
           <select id="presentMode">
-            <option value="immediate" selected>Äá»™ trá»… tháº¥p nháº¥t (hiá»‡n ngay khi cÃ³ khung, máº·c Ä‘á»‹nh)</option>
-            <option value="vsync">Chá»‘ng rÃ¡ch hÃ¬nh (khÃ³a nhá»‹p mÃ n hÃ¬nh, cÃ³ thá»ƒ cháº­m hÆ¡n ~1 nhá»‹p)</option>
+            <option value="immediate" selected>Độ trễ thấp nhất (hiện ngay khi có khung, mặc định)</option>
+            <option value="vsync">Chống rách hình (khóa nhịp màn hình, có thể chậm hơn ~1 nhịp)</option>
           </select>
         </div>
         <div class="field">
-          <label>Con trá» chuá»™t á»Ÿ mÃ n hÃ¬nh phá»¥</label>
-          <div class="mini" style="margin:0 0 4px"><p>MÃ¡y phá»¥ hiá»ƒn thá»‹ Ä‘Ãºng hÃ¬nh con trá» Ä‘ang á»Ÿ mÃ¡y chÃ­nh (mÅ©i tÃªn, bÃ n tay, chá»¯ I...), Ä‘Ãºng kÃ­ch thÆ°á»›c lá»›n/nhá» Ä‘ang báº­t trÃªn mÃ¡y chÃ­nh vÃ  Ä‘Ãºng mÃ u con trá» tÃ¹y chá»‰nh cá»§a Windows, chá»‰ má»™t con trá» duy nháº¥t â€” khÃ´ng tÃ´ viá»n, khÃ´ng tá»± phÃ³ng thÃªm.</p></div>
+          <label>Con trỏ chuột ở màn hình phụ</label>
+          <div class="mini" style="margin:0 0 4px"><p>Máy phụ hiển thị đúng hình con trỏ đang ở máy chính (mũi tên, bàn tay, chữ I...), đúng kích thước lớn/nhỏ đang bật trên máy chính và đúng màu con trỏ tùy chỉnh của Windows, chỉ một con trỏ duy nhất — không tô viền, không tự phóng thêm.</p></div>
         </div>
         <div class="field">
-          <label for="port">Cá»•ng káº¿t ná»‘i</label>
+          <label for="port">Cổng kết nối</label>
           <input id="port" value="9999" />
         </div>
-        <div class="tgl-row"><div><div class="tt">Tá»± Ä‘á»™ng tÃ¬m mÃ¡y trong máº¡ng</div><div class="ts">QuÃ©t tÃ¬m TwinScreen Ä‘ang má»Ÿ trÃªn cÃ¹ng máº¡ng WiFi/LAN.</div></div><div class="tgl on" onclick="this.classList.toggle('on');log('ÄÃ£ Ä‘á»•i tÃ¹y chá»n: Tá»± Ä‘á»™ng tÃ¬m mÃ¡y.')"></div></div>
-        <div class="tgl-row"><div><div class="tt">MÃ£ hÃ³a Ä‘áº§u cuá»‘i</div><div class="ts">MÃ£ hÃ³a AES-256-GCM toÃ n bá»™ hÃ¬nh áº£nh truyá»n Ä‘i. KhuyÃªn nÃªn báº­t.</div></div><div class="tgl on" onclick="this.classList.toggle('on');log('ÄÃ£ Ä‘á»•i tÃ¹y chá»n: MÃ£ hÃ³a Ä‘áº§u cuá»‘i.')"></div></div>
-        <div class="tgl-row"><div><div class="tt">Tá»± má»Ÿ driver mÃ n hÃ¬nh áº£o (mÃ¡y nháº­n)</div><div class="ts">Tá»± báº­t mÃ n hÃ¬nh áº£o khi báº¯t Ä‘áº§u gá»­i hÃ¬nh.</div></div><div class="tgl" onclick="this.classList.toggle('on');log('ÄÃ£ Ä‘á»•i tÃ¹y chá»n: Tá»± má»Ÿ driver mÃ n hÃ¬nh áº£o.')"></div></div>
-        <div class="row-btns"><button class="btn btn-pri" onclick="saveSettings()">LÆ°u cÃ i Ä‘áº·t</button></div>
-        <div class="mini" style="margin-top:14px"><h3>Báº£o máº­t</h3><p>GhÃ©p cáº·p báº±ng PIN 6 sá»‘, mÃ£ hÃ³a AES-256-GCM khi truyá»n hÃ¬nh. ÄÆ°á»£c kÃ­ch hoáº¡t khi káº¿t ná»‘i tháº­t.</p></div>
-        <div class="mini"><h3>Driver mÃ n hÃ¬nh áº£o</h3><p>App tá»± báº­t má»™t mÃ n hÃ¬nh áº£o á»Ÿ mÃ¡y gá»­i khi báº¯t Ä‘áº§u gá»­i hÃ¬nh, vÃ  táº¯t Ä‘i khi dá»«ng. MÃ¡y gá»­i cáº§n cÃ i driver mÃ n hÃ¬nh áº£o MttVDD.</div>
+        <div class="tgl-row"><div><div class="tt">Tự động tìm máy trong mạng</div><div class="ts">Quét tìm TwinScreen đang mở trên cùng mạng WiFi/LAN.</div></div><div class="tgl on" onclick="this.classList.toggle('on');log('Đã đổi tùy chọn: Tự động tìm máy.')"></div></div>
+        <div class="tgl-row"><div><div class="tt">Mã hóa đầu cuối</div><div class="ts">Mã hóa AES-256-GCM toàn bộ hình ảnh truyền đi. Khuyên nên bật.</div></div><div class="tgl on" onclick="this.classList.toggle('on');log('Đã đổi tùy chọn: Mã hóa đầu cuối.')"></div></div>
+        <div class="tgl-row"><div><div class="tt">Tự mở driver màn hình ảo (máy nhận)</div><div class="ts">Tự bật màn hình ảo khi bắt đầu gửi hình.</div></div><div class="tgl" onclick="this.classList.toggle('on');log('Đã đổi tùy chọn: Tự mở driver màn hình ảo.')"></div></div>
+        <div class="row-btns"><button class="btn btn-pri" onclick="saveSettings()">Lưu cài đặt</button></div>
+        <div class="mini" style="margin-top:14px"><h3>Bảo mật</h3><p>Ghép cặp bằng PIN 6 số, mã hóa AES-256-GCM khi truyền hình. Được kích hoạt khi kết nối thật.</p></div>
+        <div class="mini"><h3>Driver màn hình ảo</h3><p>App tự bật một màn hình ảo ở máy gửi khi bắt đầu gửi hình, và tắt đi khi dừng. Máy gửi cần cài driver màn hình ảo MttVDD.</div>
       </section>
     </main>
   </div>
 
   <div id="ctxMenu" style="display:none;position:fixed;z-index:9999;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgba(35,85,140,.18);padding:6px;min-width:230px">
-    <button class="ctx-item" onclick="ctxReload()">Táº£i láº¡i giao diá»‡n</button>
-    <button class="ctx-item" onclick="ctxHide();checkVersionButton()">Kiá»ƒm tra phiÃªn báº£n</button>
-    <button class="ctx-item danger" onclick="ctxQuit()">ÄÃ³ng á»©ng dá»¥ng</button>
+    <button class="ctx-item" onclick="ctxReload()">Tải lại giao diện</button>
+    <button class="ctx-item" onclick="ctxHide();checkVersionButton()">Kiểm tra phiên bản</button>
+    <button class="ctx-item danger" onclick="ctxQuit()">Đóng ứng dụng</button>
   </div>
   <script>
     const logEl = document.getElementById('log');
@@ -309,21 +309,21 @@
       return d() + ' ' + d() + ' ' + d();
     }
     function renderPin(){
-      document.getElementById('pinText').textContent = pinShown ? currentPin : 'â€¢â€¢â€¢â€¢â€¢â€¢';
+      document.getElementById('pinText').textContent = pinShown ? currentPin : '••••••';
     }
-    function newPin(){ currentPin = genPin(); renderPin(); log('ÄÃ£ táº¡o mÃ£ PIN ghÃ©p cáº·p má»›i.'); setStatus('ÄÃ£ táº¡o mÃ£ PIN ghÃ©p cáº·p má»›i: ' + (pinShown ? currentPin : 'â€¢â€¢â€¢â€¢â€¢â€¢'), true); }
+    function newPin(){ currentPin = genPin(); renderPin(); log('Đã tạo mã PIN ghép cặp mới.'); setStatus('Đã tạo mã PIN ghép cặp mới: ' + (pinShown ? currentPin : '••••••'), true); }
     function togglePinVisible(){ pinShown = !pinShown; renderPin(); }
     function copyText(t){
       if (navigator.clipboard) navigator.clipboard.writeText(t);
-      log('ÄÃ£ sao chÃ©p: ' + t);
-      setStatus('ÄÃ£ sao chÃ©p Ä‘á»‹a chá»‰ IP cá»§a mÃ¡y nÃ y.', true);
+      log('Đã sao chép: ' + t);
+      setStatus('Đã sao chép địa chỉ IP của máy này.', true);
     }
     function copyPin(){
       if (navigator.clipboard) navigator.clipboard.writeText(currentPin);
-      log('ÄÃ£ sao chÃ©p mÃ£ PIN cá»§a mÃ¡y nÃ y.');
-      setStatus('ÄÃ£ sao chÃ©p mÃ£ PIN cá»§a mÃ¡y nÃ y.', true);
+      log('Đã sao chép mã PIN của máy này.');
+      setStatus('Đã sao chép mã PIN của máy này.', true);
     }
-    // ---------- IP Æ°a thÃ­ch (lÆ°u trÃªn mÃ¡y nÃ y) ----------
+    // ---------- IP ưa thích (lưu trên máy này) ----------
     function loadFavs(){
       try {
         const a = JSON.parse(localStorage.getItem('ts-favs') || '[]');
@@ -340,7 +340,7 @@
       b.classList.toggle('faved', on);
       const path = b.querySelector('svg path');
       if (path) path.setAttribute('fill', on ? 'currentColor' : 'none');
-      b.title = on ? 'Bá» mÃ¡y nÃ y khá»i danh sÃ¡ch Æ°a thÃ­ch' : 'LÆ°u mÃ¡y nÃ y vÃ o danh sÃ¡ch Æ°a thÃ­ch';
+      b.title = on ? 'Bỏ máy này khỏi danh sách ưa thích' : 'Lưu máy này vào danh sách ưa thích';
     }
     function renderFavs(){
       const pop = document.getElementById('favPop');
@@ -350,7 +350,7 @@
       if (!list.length) {
         const em = document.createElement('div');
         em.className = 'fav-empty';
-        em.textContent = 'ChÆ°a cÃ³ IP nÃ o. Nháº­p IP cá»§a mÃ¡y cÃ²n láº¡i rá»“i báº¥m ngÃ´i sao Ä‘á»ƒ lÆ°u cho láº§n sau.';
+        em.textContent = 'Chưa có IP nào. Nhập IP của máy còn lại rồi bấm ngôi sao để lưu cho lần sau.';
         pop.appendChild(em);
         return;
       }
@@ -363,8 +363,8 @@
         const del = document.createElement('button');
         del.className = 'fav-del';
         del.type = 'button';
-        del.title = 'XoÃ¡ khá»i danh sÃ¡ch';
-        del.textContent = 'âœ•';
+        del.title = 'Xoá khỏi danh sách';
+        del.textContent = '✕';
         del.addEventListener('click', ev => {
           ev.stopPropagation();
           saveFavs(loadFavs().filter(x => x !== ip));
@@ -399,7 +399,7 @@
     function toggleStar(btn){
       const ip = favHost(document.getElementById('target').value);
       if (!ip) {
-        setStatus('HÃ£y nháº­p Ä‘á»‹a chá»‰ IP cá»§a mÃ¡y cÃ²n láº¡i rá»“i báº¥m ngÃ´i sao Ä‘á»ƒ lÆ°u.', false);
+        setStatus('Hãy nhập địa chỉ IP của máy còn lại rồi bấm ngôi sao để lưu.', false);
         document.getElementById('target').focus();
         return;
       }
@@ -410,14 +410,14 @@
       syncStar();
       renderFavs();
       const added = idx < 0;
-      log(added ? 'ÄÃ£ lÆ°u ' + ip + ' vÃ o danh sÃ¡ch Æ°a thÃ­ch.' : 'ÄÃ£ bá» ' + ip + ' khá»i danh sÃ¡ch Æ°a thÃ­ch.');
-      setStatus(added ? 'ÄÃ£ lÆ°u ' + ip + ' vÃ o danh sÃ¡ch Æ°a thÃ­ch. Báº¥m mÅ©i tÃªn nhá» Ä‘á»ƒ chá»n láº¡i láº§n sau.' : 'ÄÃ£ bá» ' + ip + ' khá»i danh sÃ¡ch Æ°a thÃ­ch.', true);
+      log(added ? 'Đã lưu ' + ip + ' vào danh sách ưa thích.' : 'Đã bỏ ' + ip + ' khỏi danh sách ưa thích.');
+      setStatus(added ? 'Đã lưu ' + ip + ' vào danh sách ưa thích. Bấm mũi tên nhỏ để chọn lại lần sau.' : 'Đã bỏ ' + ip + ' khỏi danh sách ưa thích.', true);
     }
-    // ---------- KÃ­ch thÆ°á»›c con trá» á»Ÿ mÃ n hÃ¬nh phá»¥ ----------
+    // ---------- Kích thước con trỏ ở màn hình phụ ----------
     let cursorZoomPct = 100;
     function renderZoom(){
       const el = document.getElementById('zoomVal');
-      if (el) el.textContent = (cursorZoomPct / 100).toFixed(2).replace('.', ',') + 'Ã—';
+      if (el) el.textContent = (cursorZoomPct / 100).toFixed(2).replace('.', ',') + '×';
     }
     function applyZoom(){
       fetch('/api/cursor-zoom?value=' + (cursorZoomPct / 100).toFixed(2)).catch(() => {});
@@ -458,10 +458,10 @@
       try { localStorage.setItem('ts-settings', JSON.stringify(s)); } catch(e) {}
       applyZoom();
       applyPresentMode();
-      log('ÄÃ£ lÆ°u cÃ i Ä‘áº·t: cháº¥t lÆ°á»£ng="' + s.q + '", cá»•ng=' + s.port + ', hiá»ƒn thá»‹="' + s.present + '".');
-      setStatus('ÄÃ£ lÆ°u cÃ i Ä‘áº·t.', true);
+      log('Đã lưu cài đặt: chất lượng="' + s.q + '", cổng=' + s.port + ', hiển thị="' + s.present + '".');
+      setStatus('Đã lưu cài đặt.', true);
     }
-    // KhÃ´i phá»¥c cÃ i Ä‘áº·t Ä‘Ã£ lÆ°u (trÆ°á»›c Ä‘Ã¢y chá»‰ ghi mÃ  khÃ´ng bao giá» Ä‘á»c láº¡i).
+    // Khôi phục cài đặt đã lưu (trước đây chỉ ghi mà không bao giờ đọc lại).
     function loadSettings(){
       let s = {};
       try { s = JSON.parse(localStorage.getItem('ts-settings') || '{}') || {}; } catch(e) { s = {}; }
@@ -469,7 +469,7 @@
       if (s.port) document.getElementById('port').value = s.port;
       if (s.decoder) document.getElementById('decoder').value = s.decoder;
       if (s.present === 'immediate' || s.present === 'vsync') document.getElementById('presentMode').value = s.present;
-      // Con trá» luÃ´n lÃ  con trá» gá»‘c cá»§a Windows (100%): bá» qua giÃ¡ trá»‹ zoom cÅ© Ä‘Ã£ lÆ°u.
+      // Con trỏ luôn là con trỏ gốc của Windows (100%): bỏ qua giá trị zoom cũ đã lưu.
       cursorZoomPct = 100;
       renderZoom();
       applyZoom();
@@ -477,14 +477,14 @@
     }
     function copyLog(){
       if (navigator.clipboard) navigator.clipboard.writeText(logEl.textContent);
-      log('ÄÃ£ sao chÃ©p nháº­t kÃ½.');
+      log('Đã sao chép nhật ký.');
     }
-    function clearLog(){ logEl.textContent = '[Sáºµn sÃ ng] Nháº­t kÃ½ Ä‘Ã£ Ä‘Æ°á»£c xÃ³a.'; }
+    function clearLog(){ logEl.textContent = '[Sẵn sàng] Nhật ký đã được xóa.'; }
     let sessionActive = false;
     let sessionBusy = false;
-    // Má»—i lÆ°á»£t káº¿t ná»‘i cÃ³ má»™t mÃ£ riÃªng: vÃ²ng theo dÃµi cá»§a lÆ°á»£t cÅ© tá»± thoÃ¡t khi
-    // ngÆ°á»i dÃ¹ng dá»«ng hoáº·c báº¯t Ä‘áº§u lÆ°á»£t má»›i, khÃ´ng cÃ²n hai vÃ²ng cÃ¹ng ghi Ä‘Ã¨
-    // tráº¡ng thÃ¡i nÃºt (lá»—i "cÃ¡c lÆ°á»£t káº¿t ná»‘i Ä‘Ã¨ lÃªn nhau").
+    // Mỗi lượt kết nối có một mã riêng: vòng theo dõi của lượt cũ tự thoát khi
+    // người dùng dừng hoặc bắt đầu lượt mới, không còn hai vòng cùng ghi đè
+    // trạng thái nút (lỗi "các lượt kết nối đè lên nhau").
     let pollToken = 0;
     function updateConnectBtnNow(){
       const roleNow = document.querySelector('input[name=role]:checked');
@@ -492,7 +492,7 @@
       document.getElementById('btnConnect').classList.toggle('lit', has);
     }
     function updateConnectBtn(){
-      // Trong lÃºc Ä‘ang káº¿t ná»‘i/Ä‘Ã£ káº¿t ná»‘i thÃ¬ khÃ´ng Ä‘á»¥ng vÃ o mÃ u nÃºt ná»¯a.
+      // Trong lúc đang kết nối/đã kết nối thì không đụng vào màu nút nữa.
       if (sessionActive || sessionBusy) return;
       updateConnectBtnNow();
     }
@@ -502,20 +502,20 @@
       btn.classList.remove('busy', 'connected', 'lit');
       if (state === 'connecting') {
         btn.classList.add('busy');
-        btn.textContent = 'Äang káº¿t ná»‘iâ€¦';
-        // Váº«n cho dá»«ng khi Ä‘ang chá» (mÃ¡y phá»¥ chÆ°a xÃ¡c nháº­n): trÆ°á»›c Ä‘Ã¢y nÃºt bá»‹ áº©n
-        // nÃªn káº¹t á»Ÿ "Äang káº¿t ná»‘iâ€¦" lÃ  pháº£i táº¯t cáº£ á»©ng dá»¥ng.
-        stop.textContent = 'Dá»«ng káº¿t ná»‘i';
+        btn.textContent = 'Đang kết nối…';
+        // Vẫn cho dừng khi đang chờ (máy phụ chưa xác nhận): trước đây nút bị ẩn
+        // nên kẹt ở "Đang kết nối…" là phải tắt cả ứng dụng.
+        stop.textContent = 'Dừng kết nối';
         stop.disabled = false;
         stop.style.display = '';
       } else if (state === 'connected') {
         btn.classList.add('connected');
-        btn.textContent = 'Káº¿t ná»‘i thÃ nh cÃ´ng';
-        stop.textContent = 'Dá»«ng káº¿t ná»‘i';
+        btn.textContent = 'Kết nối thành công';
+        stop.textContent = 'Dừng kết nối';
         stop.disabled = false;
         stop.style.display = '';
       } else {
-        btn.textContent = 'Káº¿t ná»‘i';
+        btn.textContent = 'Kết nối';
         stop.style.display = 'none';
         stop.disabled = false;
         updateConnectBtnNow();
@@ -527,17 +527,17 @@
       const roleEl = document.querySelector('input[name=role]:checked');
       const isRecv = roleEl && roleEl.value === 'recv';
       const port = (document.getElementById('port').value || '9999').trim();
-      if (!isRecv && !ip){ setStatus('HÃ£y nháº­p Ä‘á»‹a chá»‰ IP cá»§a mÃ¡y nháº­n trÆ°á»›c khi báº¥m \u201cKáº¿t ná»‘i\u201d.', false); document.getElementById('target').focus(); return; }
-      if (!isRecv && ip && !/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(ip)){ setStatus('Äá»‹a chá»‰ IP chÆ°a Ä‘Ãºng Ä‘á»‹nh dáº¡ng. HÃ£y nháº­p Ä‘Ãºng dáº¡ng 192.168.1.170 (chá»‰ sá»‘ vÃ  dáº¥u cháº¥m, khÃ´ng chá»¯, khÃ´ng dáº¥u cÃ¡ch).', false); document.getElementById('target').focus(); return; }
+      if (!isRecv && !ip){ setStatus('Hãy nhập địa chỉ IP của máy nhận trước khi bấm \u201cKết nối\u201d.', false); document.getElementById('target').focus(); return; }
+      if (!isRecv && ip && !/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(ip)){ setStatus('Địa chỉ IP chưa đúng định dạng. Hãy nhập đúng dạng 192.168.1.170 (chỉ số và dấu chấm, không chữ, không dấu cách).', false); document.getElementById('target').focus(); return; }
       const pinOther = document.getElementById('pinOther').value.trim();
-      if (!isRecv && !pinOther){ setStatus('HÃ£y nháº­p mÃ£ PIN Ä‘ang hiá»‡n á»Ÿ Ã´ â€œMÃ£ PIN cá»§a mÃ¡y nÃ yâ€ trÃªn mÃ¡y nháº­n (báº¥m con máº¯t Ä‘á»ƒ xem) rá»“i báº¥m Káº¿t ná»‘i.', false); document.getElementById('pinOther').focus(); return; }
+      if (!isRecv && !pinOther){ setStatus('Hãy nhập mã PIN đang hiện ở ô “Mã PIN của máy này” trên máy nhận (bấm con mắt để xem) rồi bấm Kết nối.', false); document.getElementById('pinOther').focus(); return; }
       const token = ++pollToken;
       sessionBusy = true;
       setConnState('connecting');
       try {
         if (isRecv) {
-          setStatus('Äang káº¿t ná»‘iâ€¦ Ä‘ang má»Ÿ cá»•ng ' + port + ' Ä‘á»ƒ chá» mÃ¡y chÃ­nh.', false);
-          log('Äang káº¿t ná»‘i: nghe trÃªn cá»•ng ' + port + '. HÃ£y báº¥m Káº¿t ná»‘i á»Ÿ mÃ¡y chÃ­nh.');
+          setStatus('Đang kết nối… đang mở cổng ' + port + ' để chờ máy chính.', false);
+          log('Đang kết nối: nghe trên cổng ' + port + '. Hãy bấm Kết nối ở máy chính.');
           const r = await fetch('/api/listen?port=' + encodeURIComponent(port) + '&pin=' + encodeURIComponent(currentPin) + '&decoder=' + encodeURIComponent(document.getElementById('decoder').value));
           const j = await r.json();
           if (token !== pollToken) return;
@@ -545,14 +545,14 @@
           if (!j.ok) {
             sessionBusy = false;
             setConnState('idle');
-            setStatus('KhÃ´ng má»Ÿ Ä‘Æ°á»£c cá»•ng nghe: ' + (j.text || 'lá»—i khÃ´ng rÃµ'), false);
+            setStatus('Không mở được cổng nghe: ' + (j.text || 'lỗi không rõ'), false);
             return;
           }
           pollSession(true, '', token);
         } else {
           const target = ip.includes(':') ? ip : ip + ':' + port;
-          setStatus('Äang káº¿t ná»‘iâ€¦ Ä‘ang gá»­i hÃ¬nh tá»›i ' + target + '.', false);
-          log('Äang káº¿t ná»‘i: gá»­i hÃ¬nh tá»›i ' + target + '.');
+          setStatus('Đang kết nối… đang gửi hình tới ' + target + '.', false);
+          log('Đang kết nối: gửi hình tới ' + target + '.');
           const r = await fetch('/api/send?target=' + encodeURIComponent(target) + '&pin=' + encodeURIComponent(pinOther) + '&quality=' + encodeURIComponent(document.getElementById('quality').value));
           const j = await r.json();
           if (token !== pollToken) return;
@@ -560,7 +560,7 @@
           if (!j.ok) {
             sessionBusy = false;
             setConnState('idle');
-            setStatus('Gá»­i lá»—i: ' + (j.text || 'lá»—i khÃ´ng rÃµ'), false);
+            setStatus('Gửi lỗi: ' + (j.text || 'lỗi không rõ'), false);
             return;
           }
           pollSession(false, target, token);
@@ -569,17 +569,17 @@
         if (token !== pollToken) return;
         sessionBusy = false;
         setConnState('idle');
-        log('KhÃ´ng gá»i Ä‘Æ°á»£c API ná»™i bá»™. HÃ£y cháº¡y báº±ng TwinScreen.exe.');
-        setStatus('KhÃ´ng gá»i Ä‘Æ°á»£c app ná»™i bá»™ â€” hÃ£y cháº¡y báº±ng TwinScreen.exe.', false);
+        log('Không gọi được API nội bộ. Hãy chạy bằng TwinScreen.exe.');
+        setStatus('Không gọi được app nội bộ — hãy chạy bằng TwinScreen.exe.', false);
       }
     }
     function sleepMs(ms){ return new Promise(res => setTimeout(res, ms)); }
-    // Theo dÃµi tráº¡ng thÃ¡i phiÃªn: 350 ms/láº§n Ä‘á»ƒ nÃºt Ä‘á»•i sang "Káº¿t ná»‘i thÃ nh cÃ´ng"
-    // gáº§n nhÆ° ngay khi khung hÃ¬nh Ä‘áº§u tiÃªn tá»›i, thay vÃ¬ chá» 2â€“2,5 giÃ¢y nhÆ° trÆ°á»›c.
+    // Theo dõi trạng thái phiên: 350 ms/lần để nút đổi sang "Kết nối thành công"
+    // gần như ngay khi khung hình đầu tiên tới, thay vì chờ 2–2,5 giây như trước.
     async function pollSession(isRecv, target, token){
       let failures = 0;
       while (token === pollToken) {
-        // 350 ms khi Ä‘ang chá» khung hÃ¬nh Ä‘áº§u; 1,2 giÃ¢y khi Ä‘Ã£ káº¿t ná»‘i Ä‘á»ƒ Ä‘á»¡ tá»‘n CPU.
+        // 350 ms khi đang chờ khung hình đầu; 1,2 giây khi đã kết nối để đỡ tốn CPU.
         await sleepMs(sessionActive ? 1200 : 350);
         if (token !== pollToken) return;
         let j;
@@ -592,7 +592,7 @@
           if (failures > 20) {
             if (token !== pollToken) return;
             sessionBusy = false; sessionActive = false; setConnState('idle');
-            setStatus('Máº¥t liÃªn láº¡c vá»›i app ná»™i bá»™. HÃ£y má»Ÿ láº¡i TwinScreen.', false);
+            setStatus('Mất liên lạc với app nội bộ. Hãy mở lại TwinScreen.', false);
             return;
           }
           continue;
@@ -601,7 +601,7 @@
         const state = j.state || 'idle';
         const text = j.text || '';
         if (state === 'connecting') {
-          setStatus(text || 'Äang káº¿t ná»‘iâ€¦', false);
+          setStatus(text || 'Đang kết nối…', false);
           continue;
         }
         if (state === 'connected') {
@@ -609,11 +609,11 @@
             sessionActive = true;
             sessionBusy = false;
             setConnState('connected');
-            log(isRecv ? 'ÄÃ£ káº¿t ná»‘i thÃ nh cÃ´ng.' : 'ÄÃ£ káº¿t ná»‘i thÃ nh cÃ´ng tá»›i ' + target + '.');
+            log(isRecv ? 'Đã kết nối thành công.' : 'Đã kết nối thành công tới ' + target + '.');
           }
           setStatus(isRecv
-            ? 'Káº¿t ná»‘i thÃ nh cÃ´ng. Äang hiá»‡n mÃ n hÃ¬nh má»Ÿ rá»™ng â€” nháº¥n Esc Ä‘á»ƒ thoÃ¡t.'
-            : 'Káº¿t ná»‘i thÃ nh cÃ´ng. Äang gá»­i hÃ¬nh tá»›i ' + target + '.', true);
+            ? 'Kết nối thành công. Đang hiện màn hình mở rộng — nhấn Esc để thoát.'
+            : 'Kết nối thành công. Đang gửi hình tới ' + target + '.', true);
           continue;
         }
         if (state === 'stopped' || state === 'error') {
@@ -631,11 +631,11 @@
       const isRecv = roleEl && roleEl.value === 'recv';
       const stop = document.getElementById('btnStop');
       stop.disabled = true;
-      stop.textContent = 'Äang dá»«ngâ€¦';
-      setStatus('Äang dá»«ng káº¿t ná»‘iâ€¦', false);
-      log('ÄÃ£ báº¥m Dá»«ng káº¿t ná»‘i.');
-      // VÃ²ng theo dÃµi cÅ© dá»«ng láº¡i ngay; giá»¯ sessionBusy Ä‘á»ƒ khÃ´ng báº¥m Káº¿t ná»‘i
-      // chá»“ng lÃªn trong lÃºc phiÃªn cÅ© Ä‘ang thoÃ¡t.
+      stop.textContent = 'Đang dừng…';
+      setStatus('Đang dừng kết nối…', false);
+      log('Đã bấm Dừng kết nối.');
+      // Vòng theo dõi cũ dừng lại ngay; giữ sessionBusy để không bấm Kết nối
+      // chồng lên trong lúc phiên cũ đang thoát.
       pollToken++;
       sessionBusy = true;
       try { await fetch(isRecv ? '/api/stop-listen' : '/api/send-stop'); } catch(e) {}
@@ -656,10 +656,10 @@
       sessionBusy = false;
       setConnState('idle');
       if (ended) {
-        log(lastText || 'ÄÃ£ dá»«ng káº¿t ná»‘i.');
-        setStatus(lastText || 'ÄÃ£ dá»«ng káº¿t ná»‘i.', true);
+        log(lastText || 'Đã dừng kết nối.');
+        setStatus(lastText || 'Đã dừng kết nối.', true);
       } else {
-        setStatus('ChÆ°a dá»«ng háº³n phiÃªn trÆ°á»›c. HÃ£y thá»­ báº¥m Dá»«ng káº¿t ná»‘i láº§n ná»¯a hoáº·c Ä‘Ã³ng á»©ng dá»¥ng.', false);
+        setStatus('Chưa dừng hẳn phiên trước. Hãy thử bấm Dừng kết nối lần nữa hoặc đóng ứng dụng.', false);
       }
     }
     function ctxHide(){ document.getElementById('ctxMenu').style.display = 'none'; }
@@ -689,10 +689,10 @@
     function showUpdateBanner(host, version, online){
       pendingUpdate = { host, version, online: !!online };
       document.getElementById('updateText').textContent = online
-        ? 'CÃ³ phiÃªn báº£n má»›i ' + version + ' trÃªn GitHub (mÃ¡y nÃ y Ä‘ang dÃ¹ng ' + localVersion + '). Báº¥m Cáº­p nháº­t ngay Ä‘á»ƒ táº£i vá» vÃ  tá»± cÃ i Ä‘áº·t.'
-        : 'CÃ³ phiÃªn báº£n má»›i ' + version + ' á»Ÿ mÃ¡y ' + host + ' (mÃ¡y nÃ y Ä‘ang dÃ¹ng ' + localVersion + '). Báº¥m Cáº­p nháº­t ngay Ä‘á»ƒ táº£i vá» vÃ  tá»± cÃ i Ä‘áº·t.';
+        ? 'Có phiên bản mới ' + version + ' trên GitHub (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.'
+        : 'Có phiên bản mới ' + version + ' ở máy ' + host + ' (máy này đang dùng ' + localVersion + '). Bấm Cập nhật ngay để tải về và tự cài đặt.';
       document.getElementById('updateBanner').style.display = '';
-      log('PhÃ¡t hiá»‡n báº£n má»›i ' + version + (online ? ' trÃªn GitHub.' : ' á»Ÿ mÃ¡y ' + host + '.'));
+      log('Phát hiện bản mới ' + version + (online ? ' trên GitHub.' : ' ở máy ' + host + '.'));
     }
     async function pollPeer(){
       try {
@@ -701,26 +701,26 @@
         if (!j.text) return;
         const peer = JSON.parse(j.text);
         if (peer.version && verCmp(peer.version, localVersion) > 0) showUpdateBanner(peer.host, peer.version);
-      } catch (e) { /* chÆ°a cÃ³ mÃ¡y nÃ o phÃ¡t sÃ³ng - bá» qua */ }
+      } catch (e) { /* chưa có máy nào phát sóng - bỏ qua */ }
     }
     function saveSourceIp(ip){ try { localStorage.setItem('ts-source-ip', ip); } catch (e) {} }
     function loadSourceIp(){ try { return localStorage.getItem('ts-source-ip'); } catch (e) { return null; } }
     async function checkVersionButton(){
-      setStatus('Äang kiá»ƒm tra phiÃªn báº£n má»›i nháº¥t trÃªn GitHub...', false);
+      setStatus('Đang kiểm tra phiên bản mới nhất trên GitHub...', false);
       try {
         const r = await fetch('/api/online-version');
         const j = await r.json();
         if (j.ok) {
           const m = JSON.parse(j.text || '{}');
           if (m.version && verCmp(m.version, localVersion) > 0) { showUpdateBanner('GitHub', m.version, true); return; }
-          setStatus('Báº¡n Ä‘ang dÃ¹ng phiÃªn báº£n má»›i nháº¥t (' + localVersion + ').', true);
-          log('Kiá»ƒm tra GitHub: Ä‘Ã£ má»›i nháº¥t (' + localVersion + ').');
+          setStatus('Bạn đang dùng phiên bản mới nhất (' + localVersion + ').', true);
+          log('Kiểm tra GitHub: đã mới nhất (' + localVersion + ').');
           return;
         }
-      } catch (e) { /* xuá»‘ng kiá»ƒm tra qua LAN */ }
+      } catch (e) { /* xuống kiểm tra qua LAN */ }
       let ip = loadSourceIp() || document.getElementById('target').value.trim();
       if (!ip) {
-        const entered = prompt('Nháº­p Ä‘á»‹a chá»‰ IP cá»§a mÃ¡y cáº§m mÃ£ nguá»“n (mÃ¡y cÃ³ báº£n má»›i nháº¥t). IP sáº½ Ä‘Æ°á»£c lÆ°u láº¡i, láº§n sau chá»‰ cáº§n báº¥m Kiá»ƒm tra phiÃªn báº£n:');
+        const entered = prompt('Nhập địa chỉ IP của máy cầm mã nguồn (máy có bản mới nhất). IP sẽ được lưu lại, lần sau chỉ cần bấm Kiểm tra phiên bản:');
         if (!entered) return;
         ip = entered.trim().split(':')[0];
         if (!ip) return;
@@ -728,7 +728,7 @@
         updateConnectBtn();
       }
       saveSourceIp(ip);
-      setStatus('Äang kiá»ƒm tra phiÃªn báº£n á»Ÿ mÃ¡y ' + ip + '...', false);
+      setStatus('Đang kiểm tra phiên bản ở máy ' + ip + '...', false);
       await checkUpdate(ip, true);
     }
     async function checkUpdate(host, announce){
@@ -738,60 +738,60 @@
       try {
         const r = await fetch('http://' + h + ':17890/api/version');
         if (!r.ok) {
-          if (announce) setStatus('KhÃ´ng kiá»ƒm tra Ä‘Æ°á»£c á»Ÿ mÃ¡y ' + h + '. HÃ£y cháº¯c cháº¯n hai mÃ¡y cÃ¹ng WiFi vÃ  mÃ¡y kia Ä‘ang má»Ÿ TwinScreen.', false);
+          if (announce) setStatus('Không kiểm tra được ở máy ' + h + '. Hãy chắc chắn hai máy cùng WiFi và máy kia đang mở TwinScreen.', false);
           return;
         }
         const j = await r.json();
         if (j.version && verCmp(j.version, localVersion) > 0) {
           showUpdateBanner(h, j.version);
         } else if (j.version && announce) {
-          setStatus('Báº¡n Ä‘ang dÃ¹ng phiÃªn báº£n má»›i nháº¥t (' + localVersion + '). MÃ¡y ' + h + ' cÅ©ng Ä‘ang dÃ¹ng ' + j.version + '.', true);
-          log('Kiá»ƒm tra phiÃªn báº£n: Ä‘Ã£ má»›i nháº¥t (' + localVersion + ').');
+          setStatus('Bạn đang dùng phiên bản mới nhất (' + localVersion + '). Máy ' + h + ' cũng đang dùng ' + j.version + '.', true);
+          log('Kiểm tra phiên bản: đã mới nhất (' + localVersion + ').');
         }
       } catch (e) {
-        if (announce) setStatus('KhÃ´ng kiá»ƒm tra Ä‘Æ°á»£c á»Ÿ mÃ¡y ' + h + '. HÃ£y cháº¯c cháº¯n hai mÃ¡y cÃ¹ng WiFi vÃ  mÃ¡y kia Ä‘ang má»Ÿ TwinScreen.', false);
+        if (announce) setStatus('Không kiểm tra được ở máy ' + h + '. Hãy chắc chắn hai máy cùng WiFi và máy kia đang mở TwinScreen.', false);
       }
     }
     async function doUpdate(){
       if (!pendingUpdate) return;
-      setStatus('Äang táº£i báº£n má»›i ' + pendingUpdate.version + ' tá»« mÃ¡y ' + pendingUpdate.host + '...', false);
+      setStatus('Đang tải bản mới ' + pendingUpdate.version + ' từ máy ' + pendingUpdate.host + '...', false);
       try {
         const ep = pendingUpdate.online
           ? '/api/update-online'
           : '/api/update-from?host=' + encodeURIComponent(pendingUpdate.host);
         const r = await fetch(ep);
         const j = await r.json();
-        log((j.ok ? '' : 'Lá»—i cáº­p nháº­t: ') + (j.text || JSON.stringify(j)));
-        if (j.ok) setStatus('ÄÃ£ táº£i xong báº£n má»›i. á»¨ng dá»¥ng sáº½ tá»± Ä‘Ã³ng rá»“i má»Ÿ láº¡i báº±ng báº£n má»›i.', true);
+        log((j.ok ? '' : 'Lỗi cập nhật: ') + (j.text || JSON.stringify(j)));
+        if (j.ok) setStatus('Đã tải xong bản mới. Ứng dụng sẽ tự đóng rồi mở lại bằng bản mới.', true);
       } catch (e) {
-        setStatus('Táº£i báº£n má»›i tháº¥t báº¡i. HÃ£y kiá»ƒm tra hai mÃ¡y cÃ¹ng máº¡ng vÃ  thá»­ láº¡i.', false);
+        setStatus('Tải bản mới thất bại. Hãy kiểm tra hai máy cùng mạng và thử lại.', false);
       }
     }
     function fakeDiscover(){
-      setStatus('Nháº­p Ä‘á»‹a chá»‰ IP cá»§a mÃ¡y cÃ²n láº¡i rá»“i báº¥m Káº¿t ná»‘i.', false);
-      log('HÃ£y nháº­p Ä‘á»‹a chá»‰ IP cá»§a mÃ¡y cÃ²n láº¡i á»Ÿ trang Má»Ÿ rá»™ng mÃ n hÃ¬nh Ä‘á»ƒ káº¿t ná»‘i.');
+      setStatus('Nhập địa chỉ IP của máy còn lại rồi bấm Kết nối.', false);
+      log('Hãy nhập địa chỉ IP của máy còn lại ở trang Mở rộng màn hình để kết nối.');
     }
     async function runLocal(){
-      log('Äang cháº¡y local-loop (capture/encode/decode, baseline 1 mÃ¡y)...');
+      log('Đang chạy local-loop (capture/encode/decode, baseline 1 máy)...');
       try {
         const r = await fetch('/api/run-local-loop');
         const j = await r.json();
-        log((j.ok ? '' : 'Lá»—i: ') + (j.text || JSON.stringify(j)));
+        log((j.ok ? '' : 'Lỗi: ') + (j.text || JSON.stringify(j)));
       } catch (e) {
-        log('KhÃ´ng gá»i Ä‘Æ°á»£c dá»‹ch vá»¥ ná»™i bá»™. HÃ£y má»Ÿ TwinScreen báº±ng file exe.');
+        log('Không gọi được dịch vụ nội bộ. Hãy mở TwinScreen bằng file exe.');
       }
     }
     async function runLoopback(){
-      log('Äang cháº¡y loopback (phÃ¢n máº£nh + mÃ£ hÃ³a AES-GCM + decode)...');
+      log('Đang chạy loopback (phân mảnh + mã hóa AES-GCM + decode)...');
       try {
         const r = await fetch('/api/run-loopback');
         const j = await r.json();
-        log((j.ok ? '' : 'Lá»—i: ') + (j.text || JSON.stringify(j)));
+        log((j.ok ? '' : 'Lỗi: ') + (j.text || JSON.stringify(j)));
       } catch (e) {
-        log('KhÃ´ng gá»i Ä‘Æ°á»£c dá»‹ch vá»¥ ná»™i bá»™. HÃ£y má»Ÿ TwinScreen báº±ng file exe.');
+        log('Không gọi được dịch vụ nội bộ. Hãy mở TwinScreen bằng file exe.');
       }
     }
-    // Hiá»ƒn thá»‹ IP LAN tháº­t cá»§a mÃ¡y nÃ y, khÃ´ng sinh sá»‘ ngáº«u nhiÃªn.
+    // Hiển thị IP LAN thật của máy này, không sinh số ngẫu nhiên.
     fetch('/api/local-ip')
       .then(r => r.json())
       .then(j => {
@@ -812,14 +812,14 @@
       if (ipNow) saveSourceIp(ipNow.split(':')[0]);
       window._ucT = setTimeout(() => checkUpdate(ipNow), 800);
     });
-    // Láº¥y phiÃªn báº£n cá»§a chÃ­nh app nÃ y Ä‘á»ƒ Ä‘á»‘i chiáº¿u khi cÃ³ báº£n má»›i á»Ÿ mÃ¡y cÃ²n láº¡i.
+    // Lấy phiên bản của chính app này để đối chiếu khi có bản mới ở máy còn lại.
     fetch('/api/version').then(r => r.json()).then(j => {
       try {
         const m = JSON.parse(j.text || '{}');
         if (m.version) localVersion = m.version;
       } catch(e) {}
     }).catch(() => {});
-    // Tá»± dÃ² tÃ¬m báº£n má»›i trong máº¡ng LAN, khÃ´ng cáº§n nháº­p IP cá»§a mÃ¡y cÃ²n láº¡i.
+    // Tự dò tìm bản mới trong mạng LAN, không cần nhập IP của máy còn lại.
     setInterval(pollPeer, 4000);
     setTimeout(pollPeer, 1500);
     document.querySelectorAll('input[name=role]').forEach(r => r.addEventListener('change', updateConnectBtn));

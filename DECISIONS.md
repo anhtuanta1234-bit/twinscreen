@@ -2316,47 +2316,68 @@ timeout. Chưa đo được trên hai máy/WiFi thật; mọi cải thiện cả
    đứng/giật cục.
 4. Gửi kèm log hai máy + version nếu còn bất thường.
 
-## D071 ? v0.2.66: b?t "k?t/gi?t" con tr? sau khi nh??ng quy?n (awaiting ?n ??nh, polling nhanh h?n)
+## D071 — v0.2.66: bớt "kẹt/giật" con trỏ sau khi nhường quyền (awaiting ổn định, polling nhanh hơn)
 
-**B?i c?nh / ph?n h?i ng??i d?ng th?t (v0.2.65, hai m?y):** k?o qua l?i gi?a hai m?n v?n gi?t/lag
-tr?, chu?t nh?y lung tung kh?ng b?m v?o m?n h?nh, ph?n h?i ng??i d?ng lag.
+**Bối cảnh / phản hồi người dùng thật (v0.2.65, hai máy):** kéo qua lại giữa hai màn vẫn giật/lag
+trễ, chuột nhảy lung tung không bám vào màn hình, phản hồi người dùng lag.
 
-**Nguy?n nh?n b? sung trong m? (`display.rs`):**
-- `CursorMode` khi h?t `LOCAL_LEASE` m? m?y ch?nh ch?a b?m t?i anchor: v?o `awaiting` v? ??ng b?ng
-  ?i?u khi?n m?y ch?nh t?i `LOCAL_AWAIT_MAX = 600 ms` r?i m?i ?p ??ch ? c?m gi?c k?t r?i nh?y.
-- Chu?i echo (TSC1 ?i d?n v? anchor) thay ??i t?ng g?i n?n kh?ng n?n ?p gi?a ch?ng; nh?ng ??ch
-  m?y ch?nh ??ng y?n ? v? tr? kh?c anchor l? ?i?u khi?n th?t v? ph?i ???c nh? s?m.
-- Lu?ng ?p con tr? ng? 20 ms sau m?i v?ng k? c? khi v?a ?p/?ang ch?, c?ng th?m ?? tr?.
+**Nguyên nhân bổ sung trong mã (`display.rs`):**
+- `CursorMode` khi hết `LOCAL_LEASE` mà máy chính chưa bám tới anchor: vào `awaiting` và đóng băng
+  điều khiển máy chính tới `LOCAL_AWAIT_MAX = 600 ms` rồi mới áp đích → cảm giác kẹt rồi nhảy.
+- Chuỗi echo (TSC1 đi dần về anchor) thay đổi từng gói nên không nên áp giữa chừng; nhưng đích
+  máy chính đứng yên ở vị trí khác anchor là điều khiển thật và phải được nhả sớm.
+- Luồng áp con trỏ ngủ 20 ms sau mỗi vòng kể cả khi vừa áp/đang chờ, cộng thêm độ trễ.
 
-**S?a:**
-- `LOCAL_AWAIT_MAX` 600 ? 250 ms (ch?n c?ng).
-- Khi ?ang `awaiting`, n?u ??ch m?y ch?nh **?n ??nh** kh?c anchor trong `REMOTE_STABLE_TAKEOVER`
-  = 80 ms th? nh? quy?n s?m v? ?p ??ch ??; n?u ??ch li?n t?c ??i (chu?i echo ?ang ?i d?n) th? gi?
-  ch? t?i h?n ch?n c?ng ?? tr?nh snap-back. Kh?ng ?p ??ch "?ang ?i d?n" v? anchor.
-- Lu?ng con tr?: khi v?a ?p ??ch ho?c ?ang `awaiting`/?ang nh??ng quy?n th? ch? 4 ms (thay 20 ms);
-  khi ??ng y?n v?n 20 ms. B? qua v?ng ?p khi ?ang `awaiting` ch? trong nh?nh `same_target` c?.
-- Bump phi?n b?n 0.2.66.
+**Sửa:**
+- `LOCAL_AWAIT_MAX` 600 → 250 ms (chặn cứng).
+- Khi đang `awaiting`, nếu đích máy chính **ổn định** khác anchor trong `REMOTE_STABLE_TAKEOVER`
+  = 80 ms thì nhả quyền sớm và áp đích đó; nếu đích liên tục đổi (chuỗi echo đang đi dần) thì giữ
+  chờ tới hạn chặn cứng để tránh snap-back. Không áp đích "đang đi dần" về anchor.
+- Luồng con trỏ: khi vừa áp đích hoặc đang `awaiting`/đang nhường quyền thì chờ 4 ms (thay 20 ms);
+  khi đứng yên vẫn 20 ms. Bỏ qua vòng áp khi đang `awaiting` chỉ trong nhánh `same_target` cũ.
+- Bump phiên bản 0.2.66.
 
-**Ki?m ch?ng:** test `cursor_mode_releases_early_when_remote_target_is_stable` (??ch ?n ??nh
-kh?c anchor ???c ?p sau ~80 ms), c?c test snap-back/timeout/nh??ng quy?n c? v?n xanh. Gate
-`build.ps1 -Release` c?n ch?y xanh tr??c khi ph?t h?nh.
+**Kiểm chứng:** test `cursor_mode_releases_early_when_remote_target_is_stable` (đích ổn định
+khác anchor được áp sau ~80 ms), các test snap-back/timeout/nhường quyền cũ vẫn xanh. Gate
+`build.ps1 -Release` cần chạy xanh trước khi phát hành.
 
-**[C?N NG??I TEST]** ? c?p nh?t **c? hai m?y** l?n v0.2.66 r?i ki?m tr?n WiFi th?t:
-1. K?o chu?t qua l?i gi?a hai m?n: con tr? b?m ??ng, kh?ng nh?y l?i/lung tung, kh?ng k?t n?a gi?y.
-2. M?y ph? r? chu?t r?i d?ng: m?y ch?nh ?i?u khi?n l?i ???c trong < ~0,3 s, kh?ng gi?t.
-3. K?o nhanh, b?m/k?o/th?, l?n chu?t, g? ph?m: ph?n h?i ??ng.
-4. N?u c?n lag/gi?t, g?i `%TEMP%\TwinScreen-encoder.log`, `TwinScreen-display.log`,
-   `TwinScreen-input.log` c?a c? hai m?y k?m version (kh?ng h?a 0 ms tr?n WiFi).
+**[CẦN NGƯỜI TEST]** — cập nhật **cả hai máy** lên v0.2.66 rồi kiểm trên WiFi thật:
+1. Kéo chuột qua lại giữa hai màn: con trỏ bám đúng, không nhảy lùi/lung tung, không kẹt nửa giây.
+2. Máy phụ rê chuột rồi dừng: máy chính điều khiển lại được trong < ~0,3 s, không giật.
+3. Kéo nhanh, bấm/kéo/thả, lăn chuột, gõ phím: phản hồi đúng.
+4. Nếu còn lag/giật, gửi `%TEMP%\TwinScreen-encoder.log`, `TwinScreen-display.log`,
+   `TwinScreen-input.log` của cả hai máy kèm version (không hứa 0 ms trên WiFi).
 
-## D072 ? v0.2.67: s?a l?i font ch? ti?ng Vi?t b? sai trong giao di?n
+## D072 — v0.2.67: sửa lỗi font chữ tiếng Việt bị sai trong giao diện
 
-**B?i c?nh:** ng??i d?ng b?o "ki?u ch? sai h?t r?i kh?ng ph?i font ch? ti?ng vi?t".
+**Bối cảnh:** người dùng báo "kiểu chữ sai hết rồi không phải font chữ tiếng việt".
 
-**Nguy?n nh?n:** `crates/app/ui/index.html` nh?ng font Inter d?ng base64 WOFF2 (subset) nh?ng subset
-kh?ng ph? ?? k? t? ti?ng Vi?t c? d?u, khi?n ch? c? d?u hi?n th? sai/thi?u n?t.
+**Nguyên nhân ban đầu (chưa đúng):** `crates/app/ui/index.html` nhúng font Inter dạng base64 WOFF2
+(subset); đã bỏ font Inter nhúng và chuyển sang font hệ thống (`Segoe UI Variable Text`, `Segoe UI`,
+`Be Vietnam Pro`, `system-ui`, sans-serif). Đây **không phải** nguyên nhân thật vì người dùng vẫn
+báo lỗi sau v0.2.67.
 
-**S?a:** b? font Inter nh?ng; d?ng font h? th?ng h? tr? ti?ng Vi?t (`Segoe UI Variable Text`,
-`Segoe UI`, `Be Vietnam Pro`, `system-ui`, sans-serif). Kh?ng ??i n?i dung/b? c?c.
+**Kiểm chứng:** gate `build.ps1 -Release` xanh. **[CẦN NGƯỜI TEST]** — cập nhật máy lên v0.2.67 và
+kiểm tra chữ tiếng Việt có dấu hiển thị đúng.
 
-**Ki?m ch?ng:** gate `build.ps1 -Release` xanh. C?n ng??i d?ng m? l?i app ?? x?c nh?n hi?n th?.
-**[C?N NG??I TEST]** ? c?p nh?t m?y l?n v0.2.67 v? ki?m tra ch? ti?ng Vi?t c? d?u hi?n th? ??ng.
+## D073 — v0.2.68: sửa gốc lỗi "kiểu chữ sai hết" — HTML bị mã hoá kép (mojibake) từ v0.2.66
+
+**Nguyên nhân thật:** bước bump phiên bản v0.2.66 đã dùng `Get-Content`/`Set-Content -Encoding UTF8`
+của Windows PowerShell 5.1 trên `crates/app/ui/index.html`. `Get-Content` đọc file UTF-8 theo bảng mã
+ANSI hệ thống (cp1252/cp1258), rồi `Set-Content -Encoding UTF8` ghi lại các ký tự đã bị đọc sai thành
+UTF-8 → toàn bộ chữ tiếng Việt có dấu trong giao diện bị mã hoá kép (mojibake kiểu `Ã¡Â»â€œi...`,
+478 ký tự `Ã`, 435 `á»`, 273 `áº`), thêm BOM. v0.2.67 chỉ bỏ font Inter nên không sửa được mojibake;
+người dùng nhìn chữ vỡ thành ký tự lạ và tưởng là lỗi font.
+
+**Sửa:**
+- Khôi phục `crates/app/ui/index.html` bằng cách đảo mã hoá kép (encode lại cp1252 rồi decode UTF-8),
+  xác nhận 0 ký tự mojibake, 0 ký tự điều khiển C1, 0 U+FFFD, và đối chiếu với bản v0.2.65: chỉ khác
+  các thay đổi chủ ý (bỏ `@font-face` Inter, font stack tiếng Việt, version, placeholder `inherit`).
+- Ghi lại file UTF-8 không BOM bằng Python (không dùng `Get-Content`/`Set-Content` cho file có
+  tiếng Việt); sửa nốt `.pin-input::placeholder` còn tham chiếu `"Inter"` thành `inherit`.
+- Sửa lại nội dung D071/D072 trong `DECISIONS.md` từng bị mất dấu thành `?` do pipe PowerShell → Python
+  dùng mã hoá ASCII (ghi bằng file UTF-8, không truyền tiếng Việt qua pipe).
+- Bump phiên bản 0.2.68.
+
+**Kiểm chứng:** gate `build.ps1 -Release` xanh trước khi phát hành. **[CẦN NGƯỜI TEST]** — cập nhật
+lên v0.2.68, mở lại app và kiểm tra toàn bộ chữ tiếng Việt có dấu hiển thị đúng (không còn ký tự lạ).
