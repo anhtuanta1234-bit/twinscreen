@@ -2490,3 +2490,41 @@ chút và hồ sơ cao tốn băng thông hơn; không tuyên bố nét y hệt 
 Cân bằng / Nét hơn / Nét tối đa trên WiFi thật: xem chữ nhỏ trong Explorer/trình duyệt có sắc nét
 hơn không; nếu chọn Nét/Nét tối đa mà hình giật hoặc truyền hình chậm, hạ về Cân bằng/Mượt và gửi
 `%TEMP%\TwinScreen-encoder.log` (dòng `dieu tiet`) cùng log máy nhận.
+
+## D077 — v0.2.72: sửa con trỏ chữ I (viền đen, đủ thanh ngang dưới) và làm mượt chuột khi WiFi dồn gói
+
+**Bối cảnh:** người dùng báo con trỏ chữ I khi rê vào ô nhập chữ không có viền đen và mất gạch
+ngang bên dưới; đồng thời chuột còn giật khi dùng qua WiFi.
+
+**Đo trên máy phát triển (Windows 11, LoadCursorW IDC_IBEAM + DrawIconEx trên nền đen/trắng):**
+con trỏ chữ I của Windows 11 là ảnh 32×32 32bpp nhưng toàn bộ điểm ảnh là kiểu XOR: trên nền đen
+ra trắng, trên nền trắng ra đen. Công thức suy alpha cũ biến XOR thành trắng đục nên chữ I thành
+vệt trắng trơn, không có viền đen; trên trang trắng thì thanh ngang dưới biến mất. Mũi tên và bàn
+tay là ảnh màu/alpha thường, không dính lỗi này.
+
+**Quyết định:**
+1. `derive_cursor_bgra(black, white, w, h)` nhận diện điểm XOR (`white - black < -48`): vẽ lõi
+   trắng đục rồi tô viền đen 1 điểm ảnh (8 hướng) quanh lõi, chỉ ghi vào ô trong suốt/đã đen, giữ
+   nguyên màu các con trỏ khác. Nhờ vậy chữ I có ruột trắng + viền đen và giữ đủ thanh ngang
+   trên/dưới trên mọi nền. Test mới `derive_cursor_bgra_ibeam_xor_gets_black_outline` và
+   `ibeam_cursor_has_visible_glyph` kiểm cả viền đen, ruột trắng và thanh ngang dưới.
+2. Chống mất gói vị trí chuột: mỗi gói `TSC1` gửi 2 bản liền nhau trên cổng con trỏ riêng
+   (`port+1`); bản trùng cùng số thứ tự bị `CursorSeqGate` bỏ nên không nhảy lùi.
+3. Làm mượt chuyển động ở máy nhận (`display.rs::cursor_follow_step` + `cursor_smooth_tau_ms`):
+   khi đang điều khiển bình thường, vị trí con trỏ tiến dần về đích theo thời gian thực (hằng số
+   mượt 2–10 ms tuỳ khoảng cách gói: gói đều 2 ms gần như bám tức thì, gói bị dồn 20 ms trải cú
+   nhảy ra mượt hơn); nhảy xa >160 px hoặc sát đích ≤0,35 px thì bám thẳng; khi nhường quyền/chờ
+   bám đích thì tắt làm mượt để không ảnh hưởng logic nhường chuột. Nếu con trỏ thật lệch khỏi vị
+   trí mượt >4 px (cú bấm gọi `SetCursorPos` của luồng nhập, hoặc người dùng máy nhận tự rê) thì
+   đồng bộ lại ngay, không kéo giật lùi. Luồng con trỏ thức mỗi 1 ms khi còn đang trượt.
+4. Bump phiên bản 0.2.72.
+
+**Hệ quả:** chữ I hiện đúng viền đen và đủ nét; chuột mượt hơn khi WiFi mất gói/dồn gói. Không
+tuyên bố 0 ms hay 100% trên mọi WiFi — vẫn phụ thuộc mạng; cần đo hai máy thật.
+
+**Kiểm chứng:** test `derive_cursor_bgra_ibeam_xor_gets_black_outline`,
+`cursor_follow_step_smooths_bursts_and_snaps_far_jumps`, `derive_cursor_bgra_recovers_color_and_alpha`,
+`derive_cursor_bgra_keeps_white_fill_and_black_outline`; gate `build.ps1 -Release` xanh.
+**[CẦN NGƯỜI TEST]** hai máy: cập nhật v0.2.72, rê vào ô nhập chữ (Notepad/trình duyệt) xem chữ I
+có viền đen và đủ thanh ngang dưới; rê chuột nhanh/chậm, bấm nút qua WiFi; nếu còn giật gửi log
+`%TEMP%\\TwinScreen-encoder.log` và mô tả mạng (WiFi 2.4/5 GHz, khoảng cách).

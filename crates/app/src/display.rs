@@ -692,6 +692,12 @@ fn spawn_cursor_thread(
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
             *g = Some(wake_tx);
         }
+        // Trạng thái làm mượt: vị trí đang hiển thị (float), đích thật gần nhất
+        // và thời điểm gói đích đổi. Đặt lại mỗi khi nhường quyền/rời cửa sổ.
+        let mut smooth: Option<(f64, f64)> = None;
+        let mut last_real: Option<(i32, i32)> = None;
+        let mut last_new_real = Instant::now() - Duration::from_millis(16);
+        let mut last_step = Instant::now();
         while !closed.load(Ordering::Relaxed) && !WINDOW_CLOSED.load(Ordering::Relaxed) {
             const IDLE_WAIT_MS: u64 = 20;
             let Some((ox, oy, cw, ch)) = CURSOR_VIEW.lock().ok().and_then(|g| *g) else {
@@ -718,16 +724,56 @@ fn spawn_cursor_thread(
             }
             let (tx, ty) = clamp_cursor_target(ox, oy, cw, ch, fx, fy);
             let now = Instant::now();
+            let dt_ms = now.duration_since(last_step).as_secs_f64() * 1000.0;
+            last_step = now;
             // Đặt con trỏ, đọc vị trí thật và cập nhật trạng thái trong CÙNG khoá
             // với luồng nhập: hai luồng không bao giờ nhìn thấy trạng thái nửa vời
             // (tránh nhận nhầm là người dùng máy nhận tự rê chuột, và tránh kéo
             // con trỏ về chỗ cũ ngay sau khi người dùng vừa nhích).
             let mut mode = CURSOR_MODE.lock().unwrap_or_else(|p| p.into_inner());
+            // Chỉ làm mượt khi đang ở chế độ bình thường (không nhường quyền,
+            // không chờ máy chính bám tới đích). Các nhánh nhường quyền so khớp
+            // toạ độ chính xác nên phải dùng đích thật, không được nội suy.
+            let normal = mode.pending.is_none()
+                && mode.awaiting.is_none()
+                && mode.stale.is_none()
+                && !mode.buttons_down
+                && !mode.local_active(now);
+            let (sx, sy) = if normal {
+                let mut cur = smooth.unwrap_or((f64::from(tx), f64::from(ty)));
+                // Bấm chuột/TSIN hoặc chương trình khác vừa gọi SetCursorPos làm
+                // con trỏ thật lệch khỏi vị trí mượt: đồng bộ lại ngay, tránh
+                // kéo con trỏ giật lùi về vị trí mượt cũ.
+                let mut at = POINT::default();
+                if unsafe { GetCursorPos(&mut at) }.is_ok() {
+                    let dx = f64::from(at.x) - cur.0;
+                    let dy = f64::from(at.y) - cur.1;
+                    if dx * dx + dy * dy > 16.0 {
+                        cur = (f64::from(at.x), f64::from(at.y));
+                    }
+                }
+                if last_real != Some((tx, ty)) {
+                    let gap = now.duration_since(last_new_real).as_secs_f64() * 1000.0;
+                    let tau = cursor_smooth_tau_ms(gap);
+                    cur = cursor_follow_step(cur, (tx, ty), dt_ms, tau);
+                    last_real = Some((tx, ty));
+                    last_new_real = now;
+                } else {
+                    cur = cursor_follow_step(cur, (tx, ty), dt_ms, 4.0);
+                }
+                smooth = Some(cur);
+                (cur.0.round() as i32, cur.1.round() as i32)
+            } else {
+                smooth = None;
+                last_real = None;
+                (tx, ty)
+            };
+            let settling = normal && (sx != tx || sy != ty);
             // Gói TSC1 lặp lại (keepalive mỗi 40 ms, hoặc gói trùng trên đường
             // hình) mà đích không đổi, không có phiên nhường chuột/đích cũ: khỏi
             // gọi GetCursorPos + WindowFromPoint. Luồng nhập vẫn tự phát hiện
             // người dùng máy nhận rê chuột và xoá trạng thái khi rời cửa sổ.
-            let same_target = mode.applied == Some((tx, ty))
+            let same_target = mode.applied == Some((sx, sy))
                 && mode.pending.is_none()
                 && mode.stale.is_none()
                 && mode.awaiting.is_none()
@@ -737,7 +783,7 @@ fn spawn_cursor_thread(
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                     let over = unsafe { WindowFromPoint(pt) } == hwnd;
-                    if let Some((x, y)) = mode.remote_target((tx, ty), (pt.x, pt.y), now, vis, over)
+                    if let Some((x, y)) = mode.remote_target((sx, sy), (pt.x, pt.y), now, vis, over)
                     {
                         let _ = unsafe { SetCursorPos(x, y) };
                         moved = true;
@@ -746,9 +792,16 @@ fn spawn_cursor_thread(
             }
             let waiting = mode.awaiting.is_some() || mode.local_active(now);
             drop(mode);
-            // Khi vừa áp đích/đang chờ nhường quyền thì dò lại nhanh để phản hồi
-            // mượt; khi đã đứng yên thì chờ lâu hơn để đỡ CPU.
-            wait_cursor(&wake_rx, if moved || waiting { 4 } else { IDLE_WAIT_MS });
+            // Khi đang trượt mượt thì thức mỗi 1 ms để từng bước nhỏ đều đặn;
+            // vừa áp đích/đang chờ nhường quyền thì 4 ms; đứng yên thì 20 ms.
+            let wait_ms = if settling {
+                1
+            } else if moved || waiting {
+                4
+            } else {
+                IDLE_WAIT_MS
+            };
+            wait_cursor(&wake_rx, wait_ms);
         }
         if let Ok(mut g) = CURSOR_WAKE_TX.lock() {
             *g = None;
@@ -761,6 +814,33 @@ fn spawn_cursor_thread(
 /// người dùng máy nhận tự rê chuột.
 fn manhattan(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
     (ax - bx).abs() + (ay - by).abs()
+}
+
+/// Hệ số làm mượt vị trí con trỏ theo khoảng cách giữa hai gói `TSC1` liên
+/// tiếp (ms). Gói đều 2 ms (WiFi tốt) → hằng số 2 ms, gần như bám tức thì;
+/// gói bị dồn/trễ 20 ms → 7 ms, trải cú nhảy thành chuyển động liền mạch thay
+/// vì giật từng bước. Kẹp 2–10 ms để không tạo cảm giác trễ rõ.
+fn cursor_smooth_tau_ms(gap_ms: f64) -> f64 {
+    (gap_ms * 0.35).clamp(2.0, 10.0)
+}
+
+/// Một bước tiến con trỏ mượt về đích: lọc thông thấp theo thời gian (không
+/// phụ thuộc tần số lặp), nhảy xa (>160 px) hoặc đã sát đích (≤0,35 px) thì
+/// bám thẳng để không trễ khi rê nhanh/bấm chuột. Hàm thuần để test.
+fn cursor_follow_step(cur: (f64, f64), target: (i32, i32), dt_ms: f64, tau_ms: f64) -> (f64, f64) {
+    let tx = f64::from(target.0);
+    let ty = f64::from(target.1);
+    let dx = tx - cur.0;
+    let dy = ty - cur.1;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist > 160.0 || dist <= 0.35 {
+        return (tx, ty);
+    }
+    let alpha = (1.0 - (-dt_ms.max(0.0) / tau_ms.max(0.5)).exp()).clamp(0.0, 1.0);
+    let nx = cur.0 + dx * alpha;
+    let ny = cur.1 + dy * alpha;
+    let remain = ((tx - nx).powi(2) + (ty - ny).powi(2)).sqrt();
+    if remain <= 0.35 { (tx, ty) } else { (nx, ny) }
 }
 
 /// Đổi toạ độ chuẩn hoá (0..1) trong khung hình sang điểm ảnh của cửa sổ hình,
@@ -1590,6 +1670,34 @@ mod tests {
         // không được coi là người dùng cầm chuột, lệch 4 mới đúng là rê thật.
         assert!(manhattan(100, 100, 102, 101) <= 3);
         assert!(manhattan(100, 100, 103, 101) > 3);
+    }
+
+    /// Làm mượt con trỏ: bước nhỏ theo thời gian, bám dần không vọt quá đích;
+    /// gói dồn 20 ms cho hằng số mượt lớn hơn gói đều 2 ms; nhảy xa (>160 px)
+    /// và sát đích thì bám thẳng để không trễ.
+    #[test]
+    fn cursor_follow_step_smooths_bursts_and_snaps_far_jumps() {
+        assert_eq!(cursor_smooth_tau_ms(2.0), 2.0);
+        assert!((cursor_smooth_tau_ms(20.0) - 7.0).abs() < 1e-9);
+        assert_eq!(cursor_smooth_tau_ms(500.0), 10.0);
+        let a = cursor_follow_step((0.0, 0.0), (10, 0), 1.0, 2.0);
+        assert!(a.0 > 0.0 && a.0 < 10.0, "phai di chuyen mot phan: {a:?}");
+        assert_eq!(a.1, 0.0);
+        let b = cursor_follow_step(a, (10, 0), 1.0, 2.0);
+        assert!(b.0 > a.0 && b.0 < 10.0, "buoc sau gan dich hon: {b:?}");
+        // Nhảy xa bám thẳng, không trượt dài.
+        assert_eq!(
+            cursor_follow_step((0.0, 0.0), (400, 0), 1.0, 10.0),
+            (400.0, 0.0)
+        );
+        // Sát đích thì chốt đúng toạ độ nguyên.
+        assert_eq!(
+            cursor_follow_step((9.9, 0.0), (10, 0), 1.0, 10.0),
+            (10.0, 0.0)
+        );
+        // dt = 0 không làm đổi vị trí.
+        let c = cursor_follow_step((0.0, 0.0), (10, 0), 0.0, 2.0);
+        assert_eq!(c, (0.0, 0.0));
     }
     /// Mô phỏng luồng nhập: cú bấm nhanh không mất, bấm ngoài cửa sổ không gửi,
     /// đã gửi nhấn thì luôn gửi nhả dù con trỏ rời cửa sổ (không kẹt nút).

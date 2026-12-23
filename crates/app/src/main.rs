@@ -1976,17 +1976,34 @@ fn render_cursor_on_color(
 }
 
 /// Từ hai ảnh vẽ trên nền đen và trắng suy ra BGRA thẳng (màu gốc + alpha):
-/// `O_den = C * (A/255)`, `O_trang - O_den = 255 - A`. Nhờ vậy con trỏ ở máy
-/// phụ giữ đúng màu và độ mượt mà Windows đang vẽ ở máy chính.
-fn derive_cursor_bgra(black: &[u8], white: &[u8]) -> Vec<u8> {
-    let n = black.len().min(white.len()) / 4;
+/// `O_den = C * (A/255)`, `O_trang - O_den = 255 - A`.
+///
+/// Điểm ảnh XOR (kiểu con trỏ chữ I của Windows: trên nền đen ra trắng, trên
+/// nền trắng ra đen) không thể biểu diễn bằng alpha thường — trước đây nó bị
+/// đổi thành trắng đục nên chữ I thành vệt trắng, trên trang trắng mất hẳn
+/// gạch ngang dưới và không có viền đen. Ở đây: lõi XOR vẽ trắng đục, tô thêm
+/// viền đen 1 điểm ảnh quanh lõi (4/8 hướng) để con trỏ chữ I có viền đen rõ
+/// và giữ đủ thanh ngang trên/dưới trên mọi nền.
+fn derive_cursor_bgra(black: &[u8], white: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let total = (w as usize).saturating_mul(h as usize);
+    let n = (black.len().min(white.len()) / 4).min(total);
     let mut out = vec![0u8; n * 4];
-    for i in 0..n {
+    let mut invert = vec![false; n];
+    for (i, inv) in invert.iter_mut().enumerate().take(n) {
         let p = i * 4;
         let diff = ((white[p] as f32 - black[p] as f32)
             + (white[p + 1] as f32 - black[p + 1] as f32)
             + (white[p + 2] as f32 - black[p + 2] as f32))
             / 3.0;
+        if diff < -48.0 {
+            // XOR: đen→trắng, trắng→đen. Lõi trắng đục, viền tô ở bước sau.
+            *inv = true;
+            out[p] = 255;
+            out[p + 1] = 255;
+            out[p + 2] = 255;
+            out[p + 3] = 255;
+            continue;
+        }
         let a = (255.0 - diff).round().clamp(0.0, 255.0) as u8;
         if a == 0 {
             continue;
@@ -1996,6 +2013,51 @@ fn derive_cursor_bgra(black: &[u8], white: &[u8]) -> Vec<u8> {
             out[p + c] = ((black[p + c] as f32 * k).round()).clamp(0.0, 255.0) as u8;
         }
         out[p + 3] = a;
+    }
+    // Viền đen 1px quanh lõi XOR (kể cả chéo để góc liền mạch). Không đè lên
+    // lõi; ô trong suốt hoặc đã đen thì ghi đen đục.
+    if invert.iter().any(|&v| v) && w > 0 && h > 0 {
+        let w_us = w as usize;
+        let h_us = h as usize;
+        let mut outline = vec![false; n];
+        for y in 0..h_us {
+            for x in 0..w_us {
+                let i = y * w_us + x;
+                if !invert[i] {
+                    continue;
+                }
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= w_us as i32 || ny >= h_us as i32 {
+                            continue;
+                        }
+                        let ni = ny as usize * w_us + nx as usize;
+                        if !invert[ni] {
+                            outline[ni] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, &is_outline) in outline.iter().enumerate().take(n) {
+            if !is_outline {
+                continue;
+            }
+            let p = i * 4;
+            let already_black =
+                out[p + 3] == 255 && out[p] == 0 && out[p + 1] == 0 && out[p + 2] == 0;
+            if out[p + 3] == 0 || already_black {
+                out[p] = 0;
+                out[p + 1] = 0;
+                out[p + 2] = 0;
+                out[p + 3] = 255;
+            }
+        }
     }
     out
 }
@@ -2079,7 +2141,7 @@ fn extract_cursor_image(
     let (Some(black), Some(white)) = (black, white) else {
         return None;
     };
-    let bgra = derive_cursor_bgra(&black, &white);
+    let bgra = derive_cursor_bgra(&black, &white, size, size);
     Some(CursorImage {
         w: size as u16,
         h: size as u16,
@@ -2323,6 +2385,10 @@ fn spawn_cursor_sender(
                 cp[17..21].copy_from_slice(&cursor_scale.to_le_bytes());
                 cp[21..25].copy_from_slice(&seq.to_le_bytes());
                 if let Some(d) = &dedicated {
+                    // Gửi 2 bản liền nhau trên cổng con trỏ riêng: WiFi hay làm
+                    // mất 1 gói nhỏ, mất gói vị trí làm con trỏ khựng một nhịp.
+                    // Bản trùng cùng số thứ tự bị máy nhận lọc bỏ nên không nhảy.
+                    let _ = d.send_to(&cp, &cursor_target);
                     let _ = d.send_to(&cp, &cursor_target);
                 }
                 let _ = sock.send_to(&cp, &target);
@@ -3335,6 +3401,42 @@ mod input_diag_tests {
             opaque < img.w as usize * img.h as usize,
             "I-beam bi duc toan khung (o den)"
         );
+        // Phải có cả ruột trắng lẫn viền đen (trước đây XOR biến thành trắng
+        // trơn: trên trang trắng mất gạch ngang dưới, không có viền đen).
+        let c = img.w as usize;
+        let mut black_opaque = 0usize;
+        let mut white_opaque = 0usize;
+        let mut bottom_row = 0usize;
+        let mut last_y = 0usize;
+        for (i, p) in img.bgra.as_chunks::<4>().0.iter().enumerate() {
+            if p[3] == 0 {
+                continue;
+            }
+            let y = i / c;
+            if y > last_y {
+                last_y = y;
+                bottom_row = 1;
+            } else if y == last_y {
+                bottom_row += 1;
+            }
+            if p[0] < 40 && p[1] < 40 && p[2] < 40 {
+                black_opaque += 1;
+            } else if p[0] > 215 && p[1] > 215 && p[2] > 215 {
+                white_opaque += 1;
+            }
+        }
+        assert!(
+            black_opaque >= 4,
+            "I-beam thieu vien den (black={black_opaque})"
+        );
+        assert!(
+            white_opaque >= 4,
+            "I-beam thieu ruot trang (white={white_opaque})"
+        );
+        assert!(
+            bottom_row >= 3,
+            "I-beam mat thanh ngang duoi (day={bottom_row} diem)"
+        );
     }
 
     /// Đo thật: hình con trỏ hệ thống (mũi tên, I-beam, bàn tay, mũi tên ngang)
@@ -3732,7 +3834,7 @@ mod cursor_color_tests {
     fn derive_cursor_bgra_recovers_color_and_alpha() {
         let black = [255u8, 255, 255, 0, 128, 128, 128, 0, 0, 0, 0, 0];
         let white = [255u8, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0];
-        let out = derive_cursor_bgra(&black, &white);
+        let out = derive_cursor_bgra(&black, &white, 3, 1);
         assert_eq!(&out[0..4], &[255, 255, 255, 255]);
         // trắng alpha ~128: màu gần 255, alpha 128
         assert!(out[4] >= 250 && out[5] >= 250 && out[6] >= 250);
@@ -3755,10 +3857,47 @@ mod cursor_color_tests {
             0, 0, 0, 0, // viền vẫn đen
             255, 255, 255, 0, // ruột vẫn trắng
         ];
-        let out = derive_cursor_bgra(&black, &white);
+        let out = derive_cursor_bgra(&black, &white, 3, 1);
         assert_eq!(&out[0..4], &[0, 0, 0, 0]);
         assert_eq!(&out[4..8], &[0, 0, 0, 255]);
         assert_eq!(&out[8..12], &[255, 255, 255, 255]);
+    }
+
+    /// Con trỏ chữ I (XOR): lõi trắng đục giữ đủ thanh ngang, viền đen 1px
+    /// quanh lõi để không chìm trên trang trắng và không mất nét.
+    #[test]
+    fn derive_cursor_bgra_ibeam_xor_gets_black_outline() {
+        // 5x3: hàng giữa có thanh ngang 3 điểm XOR (trắng trên nền đen,
+        // đen trên nền trắng); còn lại trong suốt.
+        let mut black = vec![0u8; 5 * 3 * 4];
+        let mut white = vec![255u8; 5 * 3 * 4];
+        for x in 1..4 {
+            let p = (5 + x) * 4;
+            black[p] = 255;
+            black[p + 1] = 255;
+            black[p + 2] = 255;
+            white[p] = 0;
+            white[p + 1] = 0;
+            white[p + 2] = 0;
+        }
+        let out = derive_cursor_bgra(&black, &white, 5, 3);
+        let px = |x: usize, y: usize| {
+            let p = (y * 5 + x) * 4;
+            [out[p], out[p + 1], out[p + 2], out[p + 3]]
+        };
+        // Lõi XOR trắng đục, đủ 3 thanh ngang.
+        for x in 1..4 {
+            assert_eq!(px(x, 1), [255, 255, 255, 255]);
+        }
+        // Viền đen phía trên/dưới và hai đầu.
+        assert_eq!(px(1, 0), [0, 0, 0, 255]);
+        assert_eq!(px(2, 0), [0, 0, 0, 255]);
+        assert_eq!(px(2, 2), [0, 0, 0, 255]);
+        assert_eq!(px(0, 1), [0, 0, 0, 255]);
+        assert_eq!(px(4, 1), [0, 0, 0, 255]);
+        // Góc chéo kề đầu thanh cũng được tô đen cho viền liền mạch.
+        assert_eq!(px(0, 0), [0, 0, 0, 255]);
+        assert_eq!(px(0, 2), [0, 0, 0, 255]);
     }
 
     #[test]
