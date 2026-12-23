@@ -993,6 +993,18 @@ pub(crate) fn boost_input_priority() {
     }
 }
 
+/// Nâng ưu tiên luồng video (giải mã, vẽ, gửi mạng) lên trên mức thường nhưng
+/// dưới luồng chuột/nhập. Máy nhận yếu/đang bận: khung giải mã và Present
+/// không bị luồng nền đẩy lùi, còn chuột/phím vẫn được ưu tiên cao nhất.
+pub(crate) fn boost_video_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 /// Ghi chẩn đoán luồng giải mã (exe không có console nên lỗi bị nuốt mất).
 fn log_decode(msg: &str) {
     use std::io::Write;
@@ -1098,6 +1110,7 @@ pub(crate) fn run_net_recv_on_socket(
         let decoder_name = std::sync::Arc::clone(&decoder_name);
         std::thread::spawn(move || {
             let _timer = TimerGuard::new();
+            crate::boost_video_priority();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut decoder = match H264Decoder::new(low_latency) {
                     Ok(d) => {
@@ -1344,8 +1357,9 @@ pub(crate) fn run_net_recv_on_socket(
     let started_at = std::time::Instant::now();
     let mut last_hint = std::time::Instant::now();
     let mut last_diag = std::time::Instant::now();
-    // Đo mất mảnh UDP + gửi phản hồi TSFB về máy gửi mỗi ~0,5 giây để nó tự
-    // điều tiết bitrate/fps theo tình trạng thật của máy nhận.
+    // Đo mất mảnh UDP + gửi phản hồi TSFB về máy gửi mỗi ~0,25 giây để nó tự
+    // điều tiết bitrate/fps theo tình trạng thật của máy nhận. Trước đây 0,5 s:
+    // WiFi nghẽn kéo dài thêm nửa giây ở mức cũ là video/chuột còn trễ thêm.
     let mut loss_window = twinscreen_netcore::PacketLossWindow::new();
     let mut last_feedback_at = std::time::Instant::now();
     let mut prev_reassembled: u32 = 0;
@@ -1355,11 +1369,11 @@ pub(crate) fn run_net_recv_on_socket(
     let mut prev_queue_drops: u32 = 0;
     let mut feedback_video_started = false;
     let mut last_overflow_log = std::time::Instant::now() - Duration::from_secs(5);
-    // Hàng đợi giải mã tối đa 3 access unit (~50 ms @60fps): đủ hấp thụ cụm
-    // khung tới dồn dập trên WiFi (trước đây 2 khung làm tràn ngay mỗi cụm,
-    // sinh TKRQ/IDR liên tục). Bộ giải mã 1080p chỉ ~7 ms/khung nên hàng đợi
-    // luôn rút cạn ngay, không cộng độ trễ thường trực.
-    const AU_QUEUE_MAX: usize = 3;
+    // Hàng đợi giải mã tối đa 2 access unit (~33 ms @60fps): đủ hấp thụ một
+    // cụm khung tới dồn dập nhưng không giữ khung cũ quá lâu làm tăng độ trễ
+    // hiển thị; bộ giải mã GPU 1080p chỉ ~1,5 ms/khung nên hàng đợi luôn được
+    // rút cạn ngay. (3 khung trước đây cho độ trễ hàng đợi tới 50 ms.)
+    const AU_QUEUE_MAX: usize = 2;
     while deadline.is_none_or(|d| std::time::Instant::now() < d) {
         if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
@@ -1433,9 +1447,9 @@ pub(crate) fn run_net_recv_on_socket(
                 ack_count += 1;
             }
         }
-        // Phản hồi cho máy gửi mỗi ~0,5 giây: mất gói, hàng đợi, khung bỏ, fps vẽ.
+        // Phản hồi cho máy gửi mỗi ~0,25 giây: mất gói, hàng đợi, khung bỏ, fps vẽ.
         // Máy gửi dựa vào đây để tự hạ/nâng bitrate và fps.
-        if last_feedback_at.elapsed() >= Duration::from_millis(500) {
+        if last_feedback_at.elapsed() >= Duration::from_millis(250) {
             let interval_ms = last_feedback_at.elapsed().as_millis().clamp(1, 60_000) as u32;
             last_feedback_at = std::time::Instant::now();
             let sample = loss_window.take();
@@ -2681,6 +2695,7 @@ pub(crate) fn run_net_send_capture(
             .name("ts-send".into())
             .spawn(move || {
                 let _timer = TimerGuard::new();
+                crate::boost_video_priority();
                 let mut frame_id: u32 = 0;
                 let mut packets: u32 = 0;
                 // Dùng recv_timeout thay vì `for pkt in recv`: khi dừng phiên, cờ
@@ -2781,7 +2796,7 @@ pub(crate) fn run_net_send_capture(
     let mut nv12_buf: Vec<u8> = Vec::new();
     let mut last_sent_at = std::time::Instant::now();
     let mut idle_since = std::time::Instant::now();
-    // Điều tiết bitrate/fps theo phản hồi thật của máy nhận (TSFB mỗi ~0,5 s):
+    // Điều tiết bitrate/fps theo phản hồi thật của máy nhận (TSFB mỗi ~0,25 s):
     // mất gói hoặc hàng đợi tràn thì hạ, êm liên tục thì nâng lại, không vượt
     // mức người dùng chọn.
     let mut controller = twinscreen_netcore::AdaptiveController::new(

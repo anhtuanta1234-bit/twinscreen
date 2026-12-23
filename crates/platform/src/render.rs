@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD, IDXGIDevice1, IDXGIFactory2,
-    IDXGISwapChain1,
+    CreateDXGIFactory1, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::core::Interface;
 
@@ -41,6 +41,20 @@ pub fn set_present_immediate(on: bool) {
 /// Chế độ trình chiếu hiện tại có phải "độ trễ thấp nhất" không.
 pub fn present_immediate() -> bool {
     PRESENT_IMMEDIATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Hai lần thử `Present` theo thứ tự ưu tiên: `(SyncInterval, Flags)`. Chế độ
+/// "độ trễ thấp nhất" thử Present(0, ALLOW_TEARING) trước, lỗi thì lùi về
+/// Present(1, 0); chế độ chống rách làm ngược lại. Trước đây nhánh dự phòng
+/// lặp lại đúng lời gọi vừa lỗi nên tearing không được phép là mất hình.
+fn present_attempts(immediate: bool) -> [(u32, u32); 2] {
+    let tearing = (0, DXGI_PRESENT_ALLOW_TEARING.0);
+    let vsync = (1, 0);
+    if immediate {
+        [tearing, vsync]
+    } else {
+        [vsync, tearing]
+    }
 }
 
 pub struct D3D11Renderer {
@@ -482,13 +496,21 @@ impl D3D11Renderer {
         // Vẫn giữ SetMaximumFrameLatency(1) để chỉ chờ tối đa một nhịp; driver
         // không nhận SyncInterval 1 thì mới quay lại Present(0, tearing) để
         // không mất hình.
-        let first = if present_immediate() {
-            unsafe { self.swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }
-        } else {
-            unsafe { self.swapchain.Present(1, Default::default()) }
+        // Gọi lần một theo chế độ chọn; lỗi thì thử cách CÒN LẠI chứ không lặp
+        // lại đúng lời gọi vừa lỗi. Trước đây nhánh dự phòng gọi lại Present(0,
+        // ALLOW_TEARING) y hệt nên khi cửa sổ/driver không cho tearing thì mọi
+        // khung đều báo lỗi TS-REN-012 (hình đứng hoặc giật). Giờ tearing lỗi
+        // thì quay sang Present(1, 0) khóa vsync; vsync lỗi thì thử tearing.
+        let [first_try, fallback_try] = present_attempts(present_immediate());
+        let first = unsafe {
+            self.swapchain
+                .Present(first_try.0, DXGI_PRESENT(first_try.1))
         };
         if first.is_err() {
-            let retry = unsafe { self.swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
+            let retry = unsafe {
+                self.swapchain
+                    .Present(fallback_try.0, DXGI_PRESENT(fallback_try.1))
+            };
             if retry.is_err() {
                 return Err(BackendError::Message(format!(
                     "TS-REN-012 Present: {first:?} / {retry:?}"
@@ -574,6 +596,18 @@ mod tests {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
     };
+
+    /// Nhánh dự phòng của Present phải là cách KHÁC nhánh đầu (trước đây lặp
+    /// lại đúng Present(0, ALLOW_TEARING) nên tearing lỗi là mọi khung lỗi theo).
+    #[test]
+    fn present_fallback_uses_other_sync_mode() {
+        let imm = present_attempts(true);
+        assert_eq!(imm[0], (0, DXGI_PRESENT_ALLOW_TEARING.0));
+        assert_eq!(imm[1], (1, 0));
+        let vs = present_attempts(false);
+        assert_eq!(vs[0], (1, 0));
+        assert_eq!(vs[1], (0, DXGI_PRESENT_ALLOW_TEARING.0));
+    }
 
     /// Đường GPU NV12 -> BGRA phải chạy thật trên máy này và cho màu đúng: Y=235,
     /// UV=128 là trắng. Máy không có video processor thì bỏ qua (đường CPU vẫn là

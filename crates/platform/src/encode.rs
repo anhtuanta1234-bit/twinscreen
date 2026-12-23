@@ -814,6 +814,15 @@ impl HwEncodeWorker {
         let handle = std::thread::Builder::new()
             .name("ts-hwenc".into())
             .spawn(move || {
+                // Ưu tiên trên mức thường (dưới luồng chuột/nhập HIGHEST): khi
+                // máy chính bận, vòng nén phần cứng vẫn được lên lịch đều để
+                // gói ra ngay, không bị luồng chụp/vẽ đẩy lùi vài ms mỗi khung.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
                 struct AliveGuard(std::sync::Arc<AtomicBool>);
                 impl Drop for AliveGuard {
                     fn drop(&mut self) {

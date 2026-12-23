@@ -2418,3 +2418,39 @@ trỏ có bám tay, bấm trúng không; (c) xem `%TEMP%\TwinScreen-encoder.log`
 `bitrate` hạ xuống 2000–8000 kbps thay vì kẹt 12000, `gui` và `nhan` gần nhau, ít TKRQ; gửi thêm
 `TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-input.log` của máy nhận nếu còn lỗi.
 Lưu ý: máy phát triển chỉ có một màn hình và không ở cùng mạng với máy nhận nên chưa tự tái hiện được.
+
+## D075 — v0.2.70: ép độ trễ thấp tối đa (Present dự phòng đúng, ưu tiên luồng video, phản hồi 0,25 s, hồ sơ 3/6/12 Mbps)
+
+**Bối cảnh:** người dùng yêu cầu "không còn độ trễ, không giật lag 100% như cắm dây HDMI". Về vật lý
+không thể hứa 0 ms trên WiFi: chặng chụp → nén → truyền WiFi → giải mã → vẽ luôn cộng dồn độ trễ
+mạng và jitter; nhưng vẫn còn những chỗ cộng thẳng độ trễ/hao phí có thể bỏ được.
+
+**Quyết định:**
+1. `render.rs::blit_and_present`: trước đây nhánh dự phòng lặp lại đúng `Present(0, ALLOW_TEARING)`
+   vừa lỗi, nên khi cửa sổ/driver không cho tearing thì mọi khung báo TS-REN-012. Nay thử đúng hai
+   cách khác nhau: chế độ "độ trễ thấp nhất" thử `Present(0, ALLOW_TEARING)` rồi lùi
+   `Present(1, 0)`; chế độ chống rách làm ngược lại. Hàm thuần `present_attempts` có test.
+2. Ưu tiên luồng: thêm `boost_video_priority` (`ABOVE_NORMAL`, dưới chuột/nhập `HIGHEST`) cho luồng
+   giải mã, luồng vẽ/Present, luồng gửi mạng video và luồng nén phần cứng (`HwEncodeWorker`); máy
+   bận không đẩy lùi giải mã/vẽ/gửi vài ms mỗi khung.
+3. Máy nhận gửi phản hồi `TSFB` mỗi **250 ms** (trước 500 ms): mất gói/cả khung nặng hạ bitrate
+   ngay trong ~0,25 s thay vì chờ tới 1 s; bộ điều tiết vẫn giữ chống hạ oan (dấu hiệu nhẹ cần 2
+   phản hồi) và nâng lại sau 2 s êm.
+4. Hàng đợi giải mã máy nhận giảm từ 3 xuống **2 access unit** (~33 ms): bớt độ trễ hàng đợi tối đa
+   17 ms; giải mã GPU 1080p ~1,5 ms/khung nên vẫn rút cạn ngay.
+5. Hạ tiếp hồ sơ bitrate trần: Mượt 3 Mbps, Cân bằng (mặc định) 6 Mbps, Nét 12 Mbps (v0.2.69 là
+   4/8/14, trước nữa 16/24/36); sàn bộ điều tiết vẫn 25% mức chọn, tối thiểu 1,5 Mbps.
+6. `decode.rs::download_nv12` cấp phát đúng dung lượng rồi chép thẳng từ texture, bỏ lượt tô 0
+   toàn bộ 3,1 MB NV12 mỗi khung trước khi ghi đè.
+7. Bump phiên bản 0.2.70.
+
+**Hệ quả:** độ trễ hiển thị/ưu tiên CPU và phản ứng khi nghẽn tốt hơn; hình có thể mềm hơn một
+chút ở mức mặc định và khi mạng yếu. Không tuyên bố 0 ms/100% như HDMI — giới hạn WiFi là vật lý.
+
+**Kiểm chứng:** test đơn vị cho `present_attempts`, sàn hồ sơ mới, phản hồi 250 ms; gate
+`build.ps1 -Release` xanh. **[CẦN NGƯỜI TEST]** — cài v0.2.70 trên CẢ HAI máy, thử trên WiFi thật:
+(a) rê chuột nhanh qua lại + bấm/kéo/thả: con trỏ bám tay, không nhảy, bấm ăn ngay;
+(b) mở video/kéo cửa sổ: hình không giật khựng, không đứng vài trăm ms;
+(c) trên máy gửi xem `%TEMP%\TwinScreen-encoder.log`: dòng `dieu tiet` phải thấy bitrate hạ
+nhanh (250 ms) và ổn định 1500–6000 kbps, ít `TKRQ`, `gui` và `nhan` gần nhau; nếu còn giật gửi
+thêm log máy nhận (`TwinScreen-decode.log`, `TwinScreen-display.log`, `TwinScreen-input.log`).

@@ -866,15 +866,16 @@ fn serve_http_loop(listener: TcpListener) {
                                 .unwrap_or(0);
                             let (max_edge, bitrate, fps) =
                                 match query_param(&raw_path, "quality").as_deref() {
-                                    // Giảm mạnh so với 16/24/36 Mbps trước đây: log
-                                    // hai máy thật v0.2.68 cho thấy sàn cũ 12 Mbps vẫn
-                                    // làm WiFi mất 40–70% cả khung, máy nhận chỉ
-                                    // 10–30 fps và chuột nhảy/không bấm được. Hồ sơ
-                                    // này là trần; bộ điều tiết còn hạ tới 25% (sàn
-                                    // 1,5–3,5 Mbps) khi mạng yếu rồi tự nâng lại.
-                                    Some("smooth") => (1920u32, 4_000_000u32, 60u32),
-                                    Some("sharp") => (1920u32, 14_000_000u32, 60u32),
-                                    _ => (1920u32, 8_000_000u32, 60u32),
+                                    // Hạ nữa so với 16/24/36 Mbps trước đây rồi 4/8/14
+                                    // của v0.2.69: log hai máy thật v0.2.68 cho thấy
+                                    // sàn cũ 12 Mbps vẫn làm WiFi mất 40–70% cả khung,
+                                    // máy nhận chỉ 10–30 fps và chuột nhảy/không bấm
+                                    // được. Mục tiêu số một là mượt/trễ thấp như cắm
+                                    // dây; hồ sơ này là trần, bộ điều tiết còn hạ tới
+                                    // 25% (sàn 0,75–3 Mbps) khi mạng yếu rồi tự nâng lại.
+                                    Some("smooth") => (1920u32, 3_000_000u32, 60u32),
+                                    Some("sharp") => (1920u32, 12_000_000u32, 60u32),
+                                    _ => (1920u32, 6_000_000u32, 60u32),
                                 };
                             // Phiên cũ phải thoát HẲN trước khi mở phiên mới, nếu không
                             // hai luồng cùng chụp/ghi trạng thái và cổng sẽ chồng nhau.

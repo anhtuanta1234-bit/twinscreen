@@ -1183,6 +1183,9 @@ fn run_display_loop(
     std::panic::set_hook(Box::new(|info| {
         dlog(&format!("PANIC in display thread: {info}"));
     }));
+    // Vẽ/Present ở mức ưu tiên trên thường (dưới chuột/nhập HIGHEST): không bị
+    // luồng nền đẩy lùi khi CPU bận, nhưng vẫn nhường chuột/phím.
+    crate::boost_video_priority();
     // Bảo đảm per-monitor DPI aware kể cả khi cửa sổ giao diện chưa từng được tạo.
     // Nhờ vậy toạ độ/cỡ cửa sổ là ĐIỂM ẢNH VẬT LÝ, khớp với khung hình chụp được —
     // điều kiện để con trỏ đúng cỡ. Gọi lại khi đã aware chỉ trả false.

@@ -1,6 +1,6 @@
 //! Phản hồi của máy nhận (`TSFB`) và bộ điều tiết bitrate/fps phía máy gửi.
 //!
-//! Máy nhận gửi mỗi ~0,5 giây: mất gói (‰), hàng đợi giải mã, số khung bị bỏ,
+//! Máy nhận gửi mỗi ~0,25 giây: mất gói (‰), hàng đợi giải mã, số khung bị bỏ,
 //! khung ghép được/giải mã/vẽ và fps vẽ. Máy gửi hạ bitrate/fps khi mất gói
 //! hoặc hàng đợi tràn, nâng lại từ từ khi mạng êm. Toàn bộ logic thuần, không
 //! gọi Windows API, để test được.
@@ -12,7 +12,7 @@ pub const FEEDBACK_VERSION: u8 = 1;
 /// Kích thước gói TSFB cố định (byte).
 pub const FEEDBACK_LEN: usize = 28;
 
-/// Số liệu máy nhận gửi ngược cho máy gửi trong một khoảng ~0,5 giây.
+/// Số liệu máy nhận gửi ngược cho máy gửi trong một khoảng ~0,25 giây.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecvFeedback {
     /// Tỉ lệ mất mảnh UDP trong khoảng, phần nghìn (0..=1000).
@@ -507,6 +507,40 @@ mod tests {
         assert_eq!(balanced.min_bps, 2_000_000);
         let sharp = AdaptiveConfig::for_quality(14_000_000, 60);
         assert_eq!(sharp.min_bps, 3_500_000);
+    }
+
+    /// Hồ sơ mặc định v0.2.70 (Mượt 3 / Cân bằng 6 / Nét 12 Mbps): sàn vẫn
+    /// 1,5 Mbps cho hai mức đầu và 3 Mbps cho mức Nét.
+    #[test]
+    fn default_profiles_v0270_floors() {
+        assert_eq!(
+            AdaptiveConfig::for_quality(3_000_000, 60).min_bps,
+            1_500_000
+        );
+        assert_eq!(
+            AdaptiveConfig::for_quality(6_000_000, 60).min_bps,
+            1_500_000
+        );
+        assert_eq!(
+            AdaptiveConfig::for_quality(12_000_000, 60).min_bps,
+            3_000_000
+        );
+    }
+
+    /// Phản hồi 250 ms: mất cả khung nặng vẫn hạ ngay trong một cửa sổ, thời
+    /// gian phản ứng ngắn hơn trước (~0,25 s thay vì 0,5 s).
+    #[test]
+    fn quarter_second_feedback_lowers_immediately() {
+        let cfg = AdaptiveConfig::for_quality(6_000_000, 60);
+        let mut c = AdaptiveController::new(cfg);
+        let fb = RecvFeedback {
+            frames_ok: 3, // 12 fps nhận được trong 250 ms
+            ..Default::default()
+        };
+        let d = c.on_feedback_rate(&fb, 250, Some(50.0));
+        assert!(d.bitrate_changed && d.fps_changed, "phải hạ ngay");
+        assert_eq!(d.bitrate_bps, 4_800_000);
+        assert_eq!(d.fps, 54);
     }
 
     #[test]

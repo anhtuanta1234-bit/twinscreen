@@ -770,7 +770,6 @@ impl MfDxvaDecoder {
         .map_err(|e| BackendError::Message(format!("TS-DEC-134 Map: {e}")))?;
         let vw = self.width.min(desc.Width);
         let vh = self.height.min(desc.Height);
-        let mut out = vec![0u8; (vw as usize) * (vh as usize) * 3 / 2];
         let row_pitch = mapped.RowPitch as usize;
         // Mặt UV bắt đầu ngay sau mặt Y: `row_pitch * chiều cao texture`.
         // KHÔNG dùng `DepthPitch`: đó là tổng kích thước cả mặt Y lẫn UV
@@ -791,25 +790,19 @@ impl MfDxvaDecoder {
             )));
         }
         let src = mapped.pData as *const u8;
+        // Cấp phát đúng dung lượng rồi chép từng hàng vào, KHÔNG tô 0 cả 3,1 MB
+        // rồi mới ghi đè (tiết kiệm một lượt ghi toàn khung mỗi nhịp 60 fps).
+        let mut out = Vec::with_capacity((vw as usize) * (vh as usize) * 3 / 2);
         if !src.is_null() && row_pitch >= vw as usize {
-            let (y_dst, uv_dst) = out.split_at_mut((vw as usize) * (vh as usize));
             for row in 0..vh as usize {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.add(row * row_pitch),
-                        y_dst.as_mut_ptr().add(row * vw as usize),
-                        vw as usize,
-                    );
-                }
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(src.add(row * row_pitch), vw as usize)
+                });
             }
             for row in 0..(vh / 2) as usize {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.add(uv_offset + row * row_pitch),
-                        uv_dst.as_mut_ptr().add(row * vw as usize),
-                        vw as usize,
-                    );
-                }
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(src.add(uv_offset + row * row_pitch), vw as usize)
+                });
             }
         }
         // Phòng vệ: khung NV12 toàn số 0 (Y=0, U=V=0 -> xanh lá) không phải
