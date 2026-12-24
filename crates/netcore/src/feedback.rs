@@ -142,7 +142,12 @@ impl PacketLossWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveConfig {
     pub base_bps: u32,
+    /// Sàn thường (55% mức gốc, tối thiểu 3,5 Mbps) cho mất gói nhẹ/kéo dài.
     pub min_bps: u32,
+    /// Sàn khẩn cấp (25% mức gốc, tối thiểu 1,5 Mbps) chỉ dùng khi mất gói
+    /// RẤT nặng/mất cả khung nặng thật sự trên WiFi — vẫn giữ đường thoát
+    /// cho gói chuột/phím thay vì treo cả phiên.
+    pub emergency_min_bps: u32,
     pub base_fps: u32,
     pub min_fps: u32,
     /// Mất gói từ mức này (‰) trở lên thì hạ.
@@ -166,13 +171,14 @@ impl AdaptiveConfig {
         let min_fps = 30.min(base_fps).max(1);
         Self {
             base_bps: base_bps.max(1),
-            // Sàn bitrate = 25% mức người dùng chọn (ít nhất 1,5 Mbps): log hai
-            // máy thật v0.2.68 cho thấy sàn cũ 12 Mbps vẫn làm WiFi mất 40–70%
-            // cả khung (dù mất mảnh trong khung đo được 0‰), máy nhận chỉ vẽ
-            // 10–30 fps và gói chuột/phím phải xếp hàng sau video. Thà nhòe lúc
-            // mạng yếu còn hơn giật/trễ chuột; mạng êm lại thì tự nâng về mức
-            // người dùng chọn (tối đa 2 giây/lần, +8%).
-            min_bps: (base_bps / 4).max(1_500_000).min(base_bps.max(1)),
+            // Sàn bitrate = 55% mức người dùng chọn (ít nhất 3,5 Mbps): log
+            // thật v0.2.74 cho thấy sàn cũ 25% (2000 kbps ở hồ sơ 8 Mbps) làm
+            // hình 1080p bị vỡ/nhiễu/nhòe dù mất gói đo được 0‰; nguyên nhân
+            // là bộ điều tiết hạ oan vì tràn hàng đợi giải mã và lệch cửa sổ
+            // phản hồi. Sàn 55% vẫn đủ giảm tải khi mạng yếu thật nhưng giữ
+            // 1080p đủ nét; mạng êm lại thì tự nâng về mức người dùng chọn.
+            min_bps: (base_bps * 55 / 100).max(3_500_000).min(base_bps.max(1)),
+            emergency_min_bps: (base_bps / 4).max(1_500_000).min(base_bps.max(1)),
             base_fps,
             min_fps,
             high_loss_permille: 20,
@@ -205,6 +211,11 @@ pub struct AdaptiveController {
     /// một lần tràn hàng đợi lúc khởi động / một cụm WiFi thoáng qua không kéo
     /// tụt bitrate cả phiên.
     high_streak: u32,
+    /// Số phản hồi liên tiếp hàng đợi giải mã của máy nhận có dấu hiệu tràn.
+    /// Tràn hàng đợi là máy nhận giải mã/vẽ không kịp, KHÔNG phải mất gói
+    /// mạng: chỉ hạ nhịp khung để máy nhận theo kịp, giữ nguyên bitrate cho
+    /// hình khỏi nhòe.
+    queue_streak: u32,
 }
 
 impl AdaptiveController {
@@ -215,6 +226,7 @@ impl AdaptiveController {
             cfg,
             stable_ms: 0,
             high_streak: 0,
+            queue_streak: 0,
         }
     }
 
@@ -246,32 +258,50 @@ impl AdaptiveController {
         let prev_fps = self.fps;
         let interval_ms = interval_ms.max(1);
         let recv_fps = fb.frames_ok as f32 * 1000.0 / interval_ms as f32;
-        // Mất ≥20% số khung nguyên (và đủ mẫu để không nhiễu lúc mới nối):
+        // Mất ≥ ~1/3 số khung nguyên (và đủ mẫu để không nhiễu lúc mới nối):
         // hạ như mất mảnh, dù bộ đo mảnh báo 0‰.
         let whole_frame_loss = sent_fps
-            .is_some_and(|sent| sent > 12.0 && recv_fps > 2.0 && sent > recv_fps * 1.35 + 3.0);
-        let sample_bad = fb.loss_permille >= self.cfg.high_loss_permille
-            || fb.queue_drops > 0
-            || whole_frame_loss;
-        if sample_bad {
+            .is_some_and(|sent| sent > 12.0 && recv_fps > 2.0 && sent > recv_fps * 1.45 + 3.0);
+        let net_bad = fb.loss_permille >= self.cfg.high_loss_permille || whole_frame_loss;
+        if net_bad {
             self.high_streak = self.high_streak.saturating_add(1);
         } else {
             self.high_streak = 0;
         }
-        // Hạ ngay khi mất gói rất nặng (≥80‰), mất ≥3 khung trong một cửa
-        // sổ, hoặc mất cả khung nặng (nhận dưới 40% số khung đã gửi: WiFi
-        // không theo nổi, chờ thêm một cửa sổ chỉ làm trễ chuột kéo dài); các
-        // dấu hiệu nhẹ phải lặp lại ≥2 phản hồi liên tiếp mới hạ.
-        let heavy = fb.loss_permille >= 80
-            || fb.queue_drops >= 3
-            || (whole_frame_loss && sent_fps.is_some_and(|sent| recv_fps < sent * 0.40));
-        if heavy || self.high_streak >= 2 {
-            self.bps = ((u64::from(self.bps) * 80 / 100) as u32).max(self.cfg.min_bps);
+        // Hàng đợi giải mã tràn (máy nhận không giải mã/vẽ kịp) tách hẳn khỏi
+        // mất gói mạng. Một lần tràn đơn lẻ lúc khởi động bị bỏ qua; lặp lại
+        // hoặc tràn nặng thì chỉ hạ FPS, KHÔNG hạ bitrate (log v0.2.74 hạ về
+        // 2000 kbps dù mất gói 0‰ vì chính queue_drops kích hoạt đường bitrate).
+        let queue_pressure = fb.queue_drops > 0 || fb.queue_len > self.cfg.queue_len_max_for_stable;
+        if queue_pressure {
+            self.queue_streak = self.queue_streak.saturating_add(1);
+        } else {
+            self.queue_streak = 0;
+        }
+        // Mất gói thật rất nặng (≥80‰) hoặc mất cả khung nặng (nhận dưới 50%
+        // số khung đã gửi) hạ ngay cả bitrate lẫn fps trong một cửa sổ; mất
+        // gói nhẹ phải lặp lại ≥2 phản hồi liên tiếp mới hạ.
+        let severe_loss = fb.loss_permille >= 80
+            || (whole_frame_loss && sent_fps.is_some_and(|sent| recv_fps < sent * 0.50));
+        let severe_queue = fb.queue_drops >= 4;
+        if severe_loss || self.high_streak >= 2 {
+            let floor = if severe_loss {
+                self.cfg.emergency_min_bps
+            } else {
+                self.cfg.min_bps
+            };
+            self.bps = ((u64::from(self.bps) * 80 / 100) as u32).max(floor);
             let reduced = ((u64::from(self.fps) * 90 / 100) as u32).max(self.cfg.min_fps);
             self.fps = reduced.min(self.cfg.base_fps);
             self.stable_ms = 0;
             self.high_streak = 0;
-        } else if !sample_bad
+            self.queue_streak = 0;
+        } else if severe_queue || self.queue_streak >= 2 {
+            let reduced = ((u64::from(self.fps) * 90 / 100) as u32).max(self.cfg.min_fps);
+            self.fps = reduced.min(self.cfg.base_fps);
+            self.stable_ms = 0;
+            self.queue_streak = 0;
+        } else if !net_bad
             && fb.loss_permille <= self.cfg.low_loss_permille
             && fb.queue_drops == 0
             && fb.queue_len <= self.cfg.queue_len_max_for_stable
@@ -387,15 +417,17 @@ mod tests {
         assert_eq!(d.bitrate_bps, 19_200_000);
         assert_eq!(d.fps, 54);
         // Một lần tràn hàng đợi đơn lẻ (thường gặp lúc khởi động) chưa hạ;
-        // tràn liên tiếp 2 phản hồi mới hạ.
+        // tràn liên tiếp 2 phản hồi chỉ hạ FPS (máy nhận theo kịp), KHÔNG hạ
+        // bitrate để hình khỏi nhòe khi mất gói vẫn 0‰.
         let queued = RecvFeedback {
             loss_permille: 0,
             queue_drops: 1,
             ..Default::default()
         };
-        assert!(!c.on_feedback(&queued, 500).bitrate_changed);
+        assert!(!c.on_feedback(&queued, 500).fps_changed);
         let d = c.on_feedback(&queued, 500);
-        assert_eq!(d.bitrate_bps, 15_360_000);
+        assert_eq!(d.bitrate_bps, 19_200_000);
+        assert!(!d.bitrate_changed, "tràn hàng đợi không được hạ bitrate");
         assert_eq!(d.fps, 48);
         // 4 phản hồi êm * 500 ms = 2000 ms -> nâng lại.
         assert!(!c.on_feedback(&low, 500).bitrate_changed);
@@ -403,7 +435,7 @@ mod tests {
         assert!(!c.on_feedback(&low, 500).bitrate_changed);
         let d = c.on_feedback(&low, 500);
         assert!(d.bitrate_changed);
-        assert!(d.bitrate_bps > 15_360_000);
+        assert!(d.bitrate_bps > 19_200_000);
         assert_eq!(d.fps, 51);
         // Nâng tiếp không bao giờ vượt mức người dùng chọn.
         for _ in 0..200 {
@@ -464,7 +496,8 @@ mod tests {
         assert!(d.bitrate_changed && d.fps_changed);
         assert_eq!(d.bitrate_bps, 19_200_000);
         assert_eq!(d.fps, 54);
-        // Sàn bitrate là 25% mức gốc (24 Mbps → 6 Mbps), không tụt sâu hơn.
+        // Mất gói rất nặng được phép tụt tới sàn khẩn cấp 25% (24 Mbps → 6 Mbps),
+        // còn tràn hàng đợi/ê mạng thì không bao giờ đụng tới bitrate.
         for _ in 0..50 {
             c.on_feedback(&heavy, 500);
         }
@@ -498,39 +531,61 @@ mod tests {
     }
 
     /// Các hồ sơ v0.2.71: Mượt 4 / Cân bằng 8 / Nét 16 / Nét tối đa 28 Mbps;
-    /// sàn 25% (tối thiểu 1,5 Mbps) để WiFi yếu vẫn còn đường thoát.
+    /// từ v0.2.75 sàn 55% (tối thiểu 3,5 Mbps) để 1080p không bị nhòe khi mạng
+    /// vẫn êm mà chỉ tràn hàng đợi / lệch cửa sổ phản hồi.
     #[test]
     fn lower_profiles_have_low_floor() {
         let smooth = AdaptiveConfig::for_quality(4_000_000, 60);
-        assert_eq!(smooth.min_bps, 1_500_000);
+        assert_eq!(smooth.min_bps, 3_500_000);
         let balanced = AdaptiveConfig::for_quality(8_000_000, 60);
-        assert_eq!(balanced.min_bps, 2_000_000);
+        assert_eq!(balanced.min_bps, 4_400_000);
         let sharp = AdaptiveConfig::for_quality(16_000_000, 60);
-        assert_eq!(sharp.min_bps, 4_000_000);
+        assert_eq!(sharp.min_bps, 8_800_000);
         let ultra = AdaptiveConfig::for_quality(28_000_000, 60);
-        assert_eq!(ultra.min_bps, 7_000_000);
+        assert_eq!(ultra.min_bps, 15_400_000);
     }
 
-    /// Hồ sơ mặc định v0.2.71 (4/8/16/28 Mbps): sàn đúng 25%, tối thiểu
-    /// 1,5 Mbps cho mức thấp nhất.
+    /// Hồ sơ mặc định v0.2.71 (4/8/16/28 Mbps) giữ nguyên sàn 55% mới.
     #[test]
     fn default_profiles_v0271_floors() {
         assert_eq!(
             AdaptiveConfig::for_quality(4_000_000, 60).min_bps,
-            1_500_000
+            3_500_000
         );
         assert_eq!(
             AdaptiveConfig::for_quality(8_000_000, 60).min_bps,
-            2_000_000
+            4_400_000
         );
         assert_eq!(
             AdaptiveConfig::for_quality(16_000_000, 60).min_bps,
-            4_000_000
+            8_800_000
         );
         assert_eq!(
             AdaptiveConfig::for_quality(28_000_000, 60).min_bps,
-            7_000_000
+            15_400_000
         );
+    }
+
+    /// Tràn hàng đợi giải mã kéo dài (mất gói 0‰) chỉ hạ FPS tới sàn 30, không
+    /// bao giờ kéo bitrate xuống dưới mức người dùng chọn: log v0.2.74 bị
+    /// 2000 kbps vì queue_drops kích hoạt hạ bitrate dù mạng êm.
+    #[test]
+    fn decoder_queue_pressure_never_blurs_bitrate() {
+        let base = 8_000_000;
+        let cfg = AdaptiveConfig::for_quality(base, 60);
+        let mut c = AdaptiveController::new(cfg);
+        let fb = RecvFeedback {
+            loss_permille: 0,
+            queue_len: 1,
+            queue_drops: 2,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            let d = c.on_feedback(&fb, 250);
+            assert_eq!(d.bitrate_bps, base, "bitrate phải giữ nguyên");
+            assert!(!d.bitrate_changed);
+        }
+        assert_eq!(c.fps(), 30);
     }
 
     /// Phản hồi 250 ms: mất cả khung nặng vẫn hạ ngay trong một cửa sổ, thời
@@ -562,7 +617,7 @@ mod tests {
         for _ in 0..100 {
             c.on_feedback(&awful, 500);
         }
-        assert_eq!(c.bitrate_bps(), cfg.min_bps);
+        assert_eq!(c.bitrate_bps(), cfg.emergency_min_bps);
         assert_eq!(c.fps(), cfg.min_fps);
     }
 }
