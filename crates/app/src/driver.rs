@@ -3,6 +3,9 @@
 //! Gửi lệnh UTF-16 `SETDISPLAYCOUNT <n>` tới `\\.\pipe\MTTVirtualDisplayPipe`.
 //! Nếu driver chưa cài, hàm trả lỗi để luồng gửi hình vẫn tiếp tục bằng màn hình thật.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING, WriteFile,
@@ -10,6 +13,29 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 const PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
+
+/// Cờ trạng thái: màn hình ảo MttVDD đã từng được bật (1) hay chưa (0).
+static VIRTUAL_DISPLAY_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Tuần tự hoá việc khôi phục màn hình để hai đường dừng/đóng app cùng lúc
+/// không gọi gỡ màn hình ảo chồng lên nhau.
+static RESTORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Cờ trạng thái sau khi đặt số màn hình ảo `n`: 1 = bật, 0 = gỡ,
+/// giá trị khác thì giữ trạng thái hiện tại.
+fn virtual_display_enabled_after(n: u32, current: bool) -> bool {
+    match n {
+        1 => true,
+        0 => false,
+        _ => current,
+    }
+}
+
+/// Ghi lại trạng thái màn hình ảo theo lệnh SETDISPLAYCOUNT `n`.
+fn note_virtual_display_count(n: u32) {
+    let current = VIRTUAL_DISPLAY_ENABLED.load(Ordering::Relaxed);
+    VIRTUAL_DISPLAY_ENABLED.store(virtual_display_enabled_after(n, current), Ordering::Relaxed);
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -48,6 +74,8 @@ pub fn set_virtual_display_count(n: u32) -> Result<(), String> {
         let _ = CloseHandle(handle);
     }
     result?;
+    // Ghi trạng thái: n == 1 bật màn hình ảo, n == 0 gỡ.
+    note_virtual_display_count(n);
     Ok(())
 }
 
@@ -59,6 +87,73 @@ pub fn apply_extend_topology() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("SetDisplayConfig Extend lỗi (mã {code})"))
+    }
+}
+
+/// Đặt topology chỉ màn hình nội bộ (PC screen only) khi màn hình ảo vẫn còn
+/// sót sau khi ra lệnh gỡ. Không dùng Clone/Duplicate; Win+P vẫn mở bình thường
+/// và người dùng vẫn chọn Extend được ở lần kết nối sau.
+fn apply_internal_topology() -> Result<(), String> {
+    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig};
+    let code = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL) };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("SetDisplayConfig Internal lỗi (mã {code})"))
+    }
+}
+
+/// Khôi phục máy chính về 1 màn hình (gỡ màn hình ảo MttVDD) khi dừng kết nối
+/// hoặc đóng ứng dụng. Idempotent: chỉ làm gì khi màn hình ảo từng được app bật,
+/// nên gọi nhiều lần hay gọi khi máy đã có 1 màn hình đều không đổi gì.
+/// Trả `Ok(true)` khi đã gỡ và còn 1 màn hình, `Ok(false)` khi không cần làm gì.
+pub fn restore_single_display() -> Result<bool, String> {
+    let _guard = match RESTORE_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    // Đặt cờ về chưa bật trước để lệnh gỡ bên dưới không bị coi là còn bật;
+    // nhờ vậy hai lần gọi song song chỉ một lần thực sự gỡ màn hình ảo.
+    if !VIRTUAL_DISPLAY_ENABLED.swap(false, Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let mut remove_err = None;
+    if let Err(e) = set_virtual_display_count(0) {
+        remove_err = Some(e);
+    }
+    // Chờ Windows gỡ màn hình ảo khỏi desktop (tối đa ~1,5 giây).
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while count_attached_displays() > 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut topo_err = None;
+    // Nếu vẫn còn hơn 1 màn hình thì ép topology chỉ màn hình nội bộ.
+    if count_attached_displays() > 1 {
+        match apply_internal_topology() {
+            Ok(()) => {}
+            Err(e) => topo_err = Some(e),
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while count_attached_displays() > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if count_attached_displays() <= 1 {
+        Ok(true)
+    } else if let Some(e) = topo_err.or(remove_err) {
+        Err(format!("chưa khôi phục được 1 màn hình: {e}"))
+    } else {
+        Err("chưa khôi phục được 1 màn hình: vẫn còn màn hình ảo".to_string())
+    }
+}
+
+/// Bảo đảm khi phiên gửi kết thúc (mọi đường thoát, kể cả lỗi) máy chính về
+/// lại 1 màn hình. Không làm gì nếu phiên không bật màn hình ảo.
+pub struct VirtualDisplaySessionGuard;
+
+impl Drop for VirtualDisplaySessionGuard {
+    fn drop(&mut self) {
+        let _ = restore_single_display();
     }
 }
 
@@ -82,4 +177,21 @@ pub fn count_attached_displays() -> u32 {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::virtual_display_enabled_after;
+
+    /// Lệnh SETDISPLAYCOUNT 1 bật cờ, 0 tắt cờ (để lần dừng sau biết cần gỡ),
+    /// giá trị khác giữ nguyên trạng thái.
+    #[test]
+    fn virtual_display_flag_follows_set_count_commands() {
+        assert!(virtual_display_enabled_after(1, false));
+        assert!(virtual_display_enabled_after(1, true));
+        assert!(!virtual_display_enabled_after(0, true));
+        assert!(!virtual_display_enabled_after(0, false));
+        assert!(virtual_display_enabled_after(2, true));
+        assert!(!virtual_display_enabled_after(2, false));
+    }
 }

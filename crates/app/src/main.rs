@@ -210,6 +210,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Đóng cửa sổ ứng dụng: máy chính về lại 1 màn hình nếu đã bật màn hình ảo.
+            let _ = driver::restore_single_display();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2770,6 +2772,9 @@ pub(crate) fn run_net_send_capture(
     fps: u32,
 ) -> Result<String, String> {
     let target = target.to_string();
+    // Mọi đường thoát khỏi phiên gửi (bấm Dừng kết nối, máy nhận dừng, lỗi...)
+    // đều gỡ màn hình ảo để máy chính về lại 1 màn hình.
+    let _display_guard = driver::VirtualDisplaySessionGuard;
     // Mốc đầu phiên: log bị ghi nối nhiều ngày nên cần dấu phân cách để biết dòng nào
     // thuộc phiên nào.
     write_encoder_note(&format!(

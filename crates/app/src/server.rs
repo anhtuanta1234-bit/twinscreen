@@ -85,6 +85,8 @@ fn stop_and_wait(
 fn shutdown_sessions() {
     let _ = stop_and_wait(&SEND_RUNNING, &SEND_CANCEL, Duration::from_millis(1500));
     let _ = stop_and_wait(&LISTEN_RUNNING, &LISTEN_CANCEL, Duration::from_millis(1500));
+    // Dừng/đóng app thì máy chính phải về lại 1 màn hình (gỡ màn hình ảo nếu có).
+    let _ = crate::driver::restore_single_display();
 }
 
 /// Dừng CẢ HAI loại phiên (đang gửi và đang nghe) trước khi bắt đầu phiên mới.
@@ -100,6 +102,9 @@ fn stop_both_sessions(
 ) -> bool {
     let own = stop_and_wait(own_running, own_cancel, timeout);
     let other = stop_and_wait(other_running, other_cancel, timeout);
+    // Phiên gửi cũ đã dừng (kể cả khi đổi vai trò gửi ↔ nhận): trả máy về
+    // 1 màn hình. Idempotent, không làm gì nếu màn hình ảo chưa từng bật.
+    let _ = crate::driver::restore_single_display();
     own && other
 }
 
