@@ -2946,73 +2946,59 @@ pub(crate) fn run_net_send_capture(
             });
         }
     }
-    // Bật màn hình ảo ở máy gửi để Win+P Extend trỏ vào đó, rồi chụp đầu ra cuối (màn hình ảo).
-    let (driver_note, driver_ready) = if driver::count_attached_displays() >= 2 {
-        // Màn hình ảo có thể còn sót từ phiên trước (app bị tắt đột ngột):
-        // đánh dấu đang bật để lần Dừng/đóng app này chắc chắn gỡ nó và trả
-        // máy chính về 1 màn hình thay vì giữ nguyên Extend.
+    // Bật màn hình ảo ở máy gửi để Extend có màn hình mở rộng thật, rồi chụp đầu ra đó.
+    // KHÔNG gửi SETDISPLAYCOUNT 0 lúc dừng nữa (xem driver.rs): MttVDD 26.12.3 crash khi
+    // nạp lại driver để gỡ màn hình; sau vài lần Windows tắt hẳn thiết bị. Khi đó app
+    // từng lặng lẽ rơi về chụp màn hình chính nên máy phụ thành TRÙNG màn hình. Giờ nếu
+    // thiết bị đã có sẵn (kể cả đang ở chế độ chỉ màn hình PC) chỉ bật lại Extend, không
+    // nạp lại driver; thiếu driver/đang lỗi thì báo lỗi rõ chứ không gửi màn hình chính.
+    if driver::virtual_display_present() {
         driver::mark_virtual_display_present();
-        match driver::apply_extend_topology() {
-            Ok(()) => ("màn hình ảo đã có sẵn + đã chuyển Extend".to_string(), true),
-            Err(e) => (
-                format!(
-                    "màn hình ảo đã có sẵn nhưng chưa Extend được ({e}) - nhấn Win+P chọn Extend"
-                ),
-                true,
-            ),
-        }
     } else {
-        match driver::set_virtual_display_count(1) {
-            Ok(()) => {
-                // Màn hình ảo mới bật cần một nhịp để Windows nhận; chờ ngắn rồi
-                // để vòng lặp bên dưới thử mở đầu ra liên tục (không chặn lâu).
-                std::thread::sleep(std::time::Duration::from_millis(700));
-                match driver::apply_extend_topology() {
-                    Ok(()) => ("đã bật 1 màn hình ảo + tự chuyển Extend".to_string(), true),
-                    Err(e) => (
-                        format!(
-                            "đã bật màn hình ảo nhưng chưa tự Extend được ({e}) - nhấn Win+P chọn Extend"
-                        ),
-                        true,
-                    ),
-                }
-            }
-            Err(e) => (
-                format!("chưa bật được màn hình ảo ({e}) - đang gửi màn hình chính"),
-                false,
-            ),
+        if let Err(e) = driver::set_virtual_display_count(1) {
+            write_encoder_note(&format!("khong bat duoc man hinh ao: {e}"));
+            return Err(format!(
+                "Không bật được màn hình ảo MttVDD ({e}). Kiểm tra 'Virtual Display Driver' trong Device Manager đang bật (nếu đang báo lỗi: chuột phải > Enable device hoặc khởi động lại máy) rồi thử lại — đã dừng để không gửi nhầm màn hình chính (trùng màn hình)."
+            ));
+        }
+        // Màn hình ảo mới bật cần một nhịp để Windows nhận.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+    let driver_note = match driver::apply_extend_topology() {
+        Ok(()) => "màn hình ảo + đã chuyển Extend".to_string(),
+        Err(e) => {
+            write_encoder_note(&format!("khong chuyen duoc Extend: {e}"));
+            let _ = driver::apply_internal_topology();
+            return Err(format!(
+                "Đã có màn hình ảo nhưng chưa chuyển được sang chế độ mở rộng (Extend): {e}. Đã dừng để không gửi nhầm màn hình chính (trùng màn hình). Thử Win+P > Extend rồi kết nối lại."
+            ));
         }
     };
-    // CHỈ chụp màn hình ảo khi driver hoạt động. Không bao giờ lặng lẽ rơi về màn hình
-    // chính: trước đây new_virtual_output() tự lùi về output (0,0), nên mỗi lúc màn
-    // hình ảo chập chờn (log capture có hàng nghìn lần outputs=1), máy chính gửi chính
-    // màn hình của nó sang máy phụ thay vì màn hình mở rộng.
-    // Topology màn hình vừa đổi cần vài giây để ổn định: thử lại tối đa 40 lần × 150 ms
-    // (6 giây). Nếu driver không có thật (lỗi mở pipe) mới chấp nhận gửi màn hình chính.
+    write_encoder_note(&format!("man hinh ao: {driver_note}"));
+    // CHỈ chụp màn hình ảo, không bao giờ lùi về màn hình chính. Topology vừa đổi cần
+    // vài giây ổn định: thử mở đầu ra tối đa 40 lần × 150 ms (6 giây).
     let mut capture_opt = None;
-    if driver_ready {
-        for attempt in 0..40 {
-            if let Ok(c) = DxgiCapture::new_virtual_output() {
-                capture_opt = Some(c);
-                break;
-            }
-            // Giữa chừng Extend có thể chưa áp xong: thử áp lại một lần.
-            if attempt == 20 && driver::count_attached_displays() < 2 {
-                let _ = driver::apply_extend_topology();
-            }
-            std::thread::sleep(Duration::from_millis(150));
+    for attempt in 0..40 {
+        if let Ok(c) = DxgiCapture::new_virtual_output() {
+            capture_opt = Some(c);
+            break;
         }
+        // Giữa chừng Extend có thể bị mất: áp lại khi Windows không còn 2 nguồn hình.
+        if attempt == 20 && !driver::extend_topology_active() {
+            let _ = driver::apply_extend_topology();
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
-    let (first_capture, capturing_virtual) = match capture_opt {
-        Some(c) => (c, true),
-        None if driver_ready => {
+    let first_capture = match capture_opt {
+        Some(c) => c,
+        None => {
             return Err(
                 "Không thấy màn hình ảo sau khi bật driver (đã chờ 6 giây). Kiểm tra driver MttVDD và chọn Extend (Win+P) rồi thử lại — đã dừng để không gửi nhầm màn hình chính."
                     .to_string(),
             );
         }
-        None => (DxgiCapture::new().map_err(|e| e.to_string())?, false),
     };
+    let capturing_virtual = true;
     let (mut cap_w, mut cap_h) = first_capture.size();
     let (first_ox, first_oy) = first_capture.origin();
     write_encoder_note(&format!(
@@ -3331,7 +3317,7 @@ pub(crate) fn run_net_send_capture(
                     // Màn hình ảo có thể vừa bị ngắt khỏi desktop: thử bật Extend lại.
                     if capturing_virtual
                         && capture_backoff_ms >= 200
-                        && driver::count_attached_displays() < 2
+                        && !driver::extend_topology_active()
                     {
                         let _ = driver::apply_extend_topology();
                     }

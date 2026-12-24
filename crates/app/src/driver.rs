@@ -5,7 +5,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING, WriteFile,
@@ -40,9 +40,11 @@ fn is_virtual_display_name(name: &str) -> bool {
     l.contains("mttvdd") || l.contains("virtual display driver")
 }
 
-/// Có adapter màn hình ảo MttVDD đang GẮN vào desktop ngay lúc này không
-/// (kể cả khi ứng dụng vừa khởi động lại và chưa kịp bật nó trong phiên này).
-pub fn virtual_display_attached() -> bool {
+/// Có adapter MttVDD trong danh sách màn hình của Windows, kể cả khi nó
+/// đang bị tắt khỏi desktop (chế độ chỉ màn hình PC). Dùng để biết driver
+/// đã bật sẵn (count >= 1) mà không cần gửi SETDISPLAYCOUNT làm driver nạp
+/// lại (MttVDD 26.12.3 hay crash khi gỡ màn hình bằng SETDISPLAYCOUNT 0).
+pub fn virtual_display_present() -> bool {
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     let mut dev = DISPLAY_DEVICEW {
         cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
@@ -51,9 +53,6 @@ pub fn virtual_display_attached() -> bool {
     for i in 0..32u32 {
         if !unsafe { EnumDisplayDevicesW(None, i, &mut dev, 0) }.as_bool() {
             break;
-        }
-        if dev.StateFlags & 1 == 0 {
-            continue;
         }
         let string = String::from_utf16_lossy(&dev.DeviceString);
         let id = String::from_utf16_lossy(&dev.DeviceID);
@@ -64,12 +63,84 @@ pub fn virtual_display_attached() -> bool {
     false
 }
 
-/// Đánh dấu màn hình ảo đang bật khi phát hiện nó đã gắn sẵn (vd. phiên
-/// trước bị tắt đột ngột): để lần dừng/đóng app sau chắc chắn gọi gỡ.
+/// Đánh dấu màn hình ảo đang bật khi phát hiện nó đã có sẵn (vd. phiên
+/// trước bị tắt đột ngột): để lần dừng/đóng app sau chắc chắn trả về chỉ
+/// màn hình PC.
 pub fn mark_virtual_display_present() {
-    if virtual_display_attached() {
+    if virtual_display_present() {
         VIRTUAL_DISPLAY_ENABLED.store(true, Ordering::SeqCst);
     }
+}
+
+/// Đếm số nguồn hình (source) đang hoạt động theo DisplayConfig: 1 = chỉ màn
+/// hình chính hoặc đang nhân bản (Clone/Duplicate), >=2 = đang mở rộng
+/// (Extend). Hàm thuần để test.
+/// Windows đang thật sự ở topology Extend (>= 2 nguồn hình hoạt động).
+pub fn extend_topology_active() -> bool {
+    matches!(active_display_source_count(), Ok(n) if n >= 2)
+}
+
+fn distinct_source_count(keys: &[(i64, i64, u32)]) -> u32 {
+    let mut seen = std::collections::BTreeSet::new();
+    for k in keys {
+        seen.insert(*k);
+    }
+    seen.len() as u32
+}
+
+/// Số nguồn hình đang hoạt động thật theo Windows DisplayConfig.
+fn active_display_source_count() -> Result<u32, String> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, GetDisplayConfigBufferSizes,
+        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    };
+    const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut npaths = 0u32;
+    let mut nmodes = 0u32;
+    for _ in 0..4 {
+        let size_code =
+            unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut npaths, &mut nmodes) };
+        if size_code.0 != 0 {
+            return Err(format!(
+                "GetDisplayConfigBufferSizes lỗi (mã {})",
+                size_code.0
+            ));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); npaths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nmodes as usize];
+        let mut np = npaths;
+        let mut nm = nmodes;
+        let code = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut np,
+                paths.as_mut_ptr(),
+                &mut nm,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if code.0 == 0 {
+            let keys: Vec<(i64, i64, u32)> = paths
+                .iter()
+                .take(np as usize)
+                .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+                .map(|p| {
+                    (
+                        p.sourceInfo.adapterId.HighPart as i64,
+                        p.sourceInfo.adapterId.LowPart as i64,
+                        p.sourceInfo.id,
+                    )
+                })
+                .collect();
+            return Ok(distinct_source_count(&keys));
+        }
+        if code.0 != ERROR_INSUFFICIENT_BUFFER {
+            return Err(format!("QueryDisplayConfig lỗi (mã {})", code.0));
+        }
+    }
+    Err("QueryDisplayConfig liên tục đổi kích thước bộ đệm".to_string())
 }
 
 /// Ghi lại trạng thái màn hình ảo theo lệnh SETDISPLAYCOUNT `n`.
@@ -120,75 +191,99 @@ pub fn set_virtual_display_count(n: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Đặt topology Extend (tương đương Win+P > Extend) mà không cần người dùng bấm phím.
+/// Đặt topology Extend (tương đương Win+P > Extend) và KIỂM CHỨNG Windows đã
+/// thật sự có >= 2 nguồn hình hoạt động. Trước đây chỉ đặt một lần rồi tin là
+/// xong: nếu lúc đó màn hình ảo chưa sẵn sàng, Windows có thể giữ Clone/nhân
+/// bản nên máy phụ nhận đúng hình máy chính (trùng màn hình) thay vì màn hình
+/// mở rộng. Giờ thử lại tối đa ~3 giây, không đạt thì báo lỗi rõ ràng.
 pub fn apply_extend_topology() -> Result<(), String> {
-    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_TOPOLOGY_EXTEND, SetDisplayConfig};
-    let code = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("SetDisplayConfig Extend lỗi (mã {code})"))
+    use windows::Win32::Devices::Display::{
+        SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SetDisplayConfig,
+    };
+    let flags = SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_SAVE_TO_DATABASE;
+    let mut last_code = 0;
+    for attempt in 0..12 {
+        last_code = unsafe { SetDisplayConfig(None, None, flags) };
+        if last_code == 0
+            && let Ok(n) = active_display_source_count()
+            && n >= 2
+        {
+            return Ok(());
+        }
+        if attempt + 1 < 12 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
+    let active = match active_display_source_count() {
+        Ok(n) => n,
+        Err(e) => return Err(format!("SetDisplayConfig Extend chưa đạt ({e})")),
+    };
+    Err(format!(
+        "SetDisplayConfig Extend chưa đạt (mã {last_code}, nguồn hình hoạt động: {active}, cần >= 2)"
+    ))
 }
 
-/// Đặt topology chỉ màn hình nội bộ (PC screen only) khi màn hình ảo vẫn còn
-/// sót sau khi ra lệnh gỡ. Không dùng Clone/Duplicate; Win+P vẫn mở bình thường
-/// và người dùng vẫn chọn Extend được ở lần kết nối sau.
-fn apply_internal_topology() -> Result<(), String> {
-    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig};
-    let code = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("SetDisplayConfig Internal lỗi (mã {code})"))
+/// Đặt topology chỉ màn hình nội bộ (PC screen only) và kiểm chứng chỉ còn 1
+/// nguồn hình hoạt động. Không dùng SETDISPLAYCOUNT 0 và không dùng
+/// Clone/Duplicate: MttVDD 26.12.3 crash khi gỡ màn hình bằng SETDISPLAYCOUNT 0
+/// (sau nhiều lần Windows tắt hẳn thiết bị, app lại rơi về chụp màn hình chính
+/// nên máy phụ thành trùng màn hình). Giữ màn hình ảo ở trạng thái gắn nhưng
+/// không hoạt động; lần kết nối sau chỉ cần bật lại Extend, không nạp lại driver.
+pub fn apply_internal_topology() -> Result<(), String> {
+    use windows::Win32::Devices::Display::{
+        SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig,
+    };
+    let flags = SDC_APPLY | SDC_TOPOLOGY_INTERNAL | SDC_SAVE_TO_DATABASE;
+    let mut last_code = 0;
+    for attempt in 0..8 {
+        last_code = unsafe { SetDisplayConfig(None, None, flags) };
+        if last_code == 0
+            && let Ok(n) = active_display_source_count()
+            && n <= 1
+        {
+            return Ok(());
+        }
+        if attempt + 1 < 8 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
     }
+    let active = match active_display_source_count() {
+        Ok(n) => n,
+        Err(e) => return Err(format!("SetDisplayConfig Internal chưa đạt ({e})")),
+    };
+    Err(format!(
+        "SetDisplayConfig Internal chưa đạt (mã {last_code}, nguồn hình hoạt động: {active}, cần 1)"
+    ))
 }
 
-/// Khôi phục máy chính về 1 màn hình (gỡ màn hình ảo MttVDD) khi dừng kết nối
-/// hoặc đóng ứng dụng. Idempotent: chỉ làm gì khi màn hình ảo từng được app bật,
-/// nên gọi nhiều lần hay gọi khi máy đã có 1 màn hình đều không đổi gì.
-/// Trả `Ok(true)` khi đã gỡ và còn 1 màn hình, `Ok(false)` khi không cần làm gì.
+/// Trả máy chính về "chỉ màn hình PC" (1 màn hình) khi dừng kết nối hoặc đóng
+/// ứng dụng. Idempotent: chỉ làm khi app từng bật màn hình ảo (hoặc còn thấy
+/// adapter MttVDD), và nếu đã chỉ 1 nguồn hình hoạt động thì không đổi gì.
+/// KHÔNG gửi SETDISPLAYCOUNT 0 vì bản MttVDD ghim (26.12.3) crash trong lúc nạp
+/// lại driver khi gỡ màn hình; Windows chỉ tự khởi động lại được 5 lần rồi tắt
+/// hẳn thiết bị. Trả `Ok(true)` khi máy đang ở 1 màn hình, `Ok(false)` khi
+/// không cần làm gì.
 pub fn restore_single_display() -> Result<bool, String> {
     let _guard = match RESTORE_LOCK.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    // Đặt cờ về chưa bật trước để lệnh gỡ bên dưới không bị coi là còn bật;
-    // nhờ vậy hai lần gọi song song chỉ một lần thực sự gỡ màn hình ảo.
-    // Ngoài cờ còn dò thẳng adapter MttVDD đang gắn: trước đây nhánh "màn hình
-    // ảo đã có sẵn" khi bắt đầu phiên không bật cờ, nên bấm Dừng cờ vẫn false
-    // và màn hình ảo/Extend không bao giờ được gỡ.
     let flagged = VIRTUAL_DISPLAY_ENABLED.swap(false, Ordering::SeqCst);
-    if !flagged && !virtual_display_attached() {
+    if !flagged && !virtual_display_present() {
         return Ok(false);
     }
-    let mut remove_err = None;
-    if let Err(e) = set_virtual_display_count(0) {
-        remove_err = Some(e);
+    if let Ok(n) = active_display_source_count()
+        && n <= 1
+    {
+        return Ok(true);
     }
-    // Chờ Windows gỡ màn hình ảo khỏi desktop (tối đa ~1,5 giây).
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    while count_attached_displays() > 1 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let mut topo_err = None;
-    // Nếu vẫn còn hơn 1 màn hình thì ép topology chỉ màn hình nội bộ.
-    if count_attached_displays() > 1 {
-        match apply_internal_topology() {
-            Ok(()) => {}
-            Err(e) => topo_err = Some(e),
-        }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while count_attached_displays() > 1 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    if count_attached_displays() <= 1 {
-        Ok(true)
-    } else if let Some(e) = topo_err.or(remove_err) {
-        Err(format!("chưa khôi phục được 1 màn hình: {e}"))
-    } else {
-        Err("chưa khôi phục được 1 màn hình: vẫn còn màn hình ảo".to_string())
+    apply_internal_topology()?;
+    match active_display_source_count() {
+        Ok(n) if n <= 1 => Ok(true),
+        Ok(n) => Err(format!(
+            "chưa khôi phục được 1 màn hình: vẫn có {n} nguồn hình hoạt động"
+        )),
+        Err(e) => Err(format!("chưa kiểm chứng được 1 màn hình: {e}")),
     }
 }
 
@@ -202,31 +297,9 @@ impl Drop for VirtualDisplaySessionGuard {
     }
 }
 
-/// Đếm số màn hình đang gắn (kể cả màn hình ảo) để tránh bật lại màn hình ảo khi đã có sẵn.
-pub fn count_attached_displays() -> u32 {
-    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
-    let mut count = 0u32;
-    let mut dev = DISPLAY_DEVICEW {
-        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    for i in 0..16u32 {
-        if unsafe { EnumDisplayDevicesW(None, i, &mut dev, 0) }.as_bool() {
-            // Chỉ tính màn hình đang gắn thật vào desktop (STATE_ATTACHED_TO_DESKTOP = 0x1),
-            // không tính thiết bị ảo đã ngắt kết nối còn sót trong danh sách.
-            if dev.StateFlags & 1 != 0 {
-                count += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    count
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{is_virtual_display_name, virtual_display_enabled_after};
+    use super::{distinct_source_count, is_virtual_display_name, virtual_display_enabled_after};
 
     #[test]
     fn virtual_display_name_matches_mttvdd_not_other_virtual_adapters() {
@@ -249,5 +322,25 @@ mod tests {
         assert!(!virtual_display_enabled_after(0, false));
         assert!(virtual_display_enabled_after(2, true));
         assert!(!virtual_display_enabled_after(2, false));
+    }
+
+    /// Đọc được DisplayConfig thật trên máy đang chạy: nguồn hình hoạt động >= 1
+    /// và `extend_topology_active` khớp đúng ngưỡng >= 2 nguồn.
+    #[test]
+    fn display_config_active_sources_is_readable() {
+        let n = super::active_display_source_count().expect("đọc được DisplayConfig");
+        assert!(n >= 1, "phải có ít nhất 1 nguồn hình, nhận {n}");
+        assert_eq!(super::extend_topology_active(), n >= 2);
+    }
+
+    /// Mở rộng = >= 2 nguồn hình; nhân bản/chỉ màn hình PC = 1 nguồn.
+    #[test]
+    fn active_source_count_distinguishes_extend_from_clone_or_single() {
+        assert_eq!(distinct_source_count(&[(0, 0, 0)]), 1);
+        // Hai target nhân bản dùng chung một nguồn: vẫn là 1 nguồn.
+        assert_eq!(distinct_source_count(&[(0, 0, 0), (0, 0, 0)]), 1);
+        assert_eq!(distinct_source_count(&[(0, 0, 0), (0, 0, 1)]), 2);
+        assert_eq!(distinct_source_count(&[(1, 0, 1), (1, 0, 2), (1, 0, 2)]), 2);
+        assert_eq!(distinct_source_count(&[]), 0);
     }
 }
