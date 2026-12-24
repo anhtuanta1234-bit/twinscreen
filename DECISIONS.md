@@ -2587,3 +2587,70 @@ gửi ↔ nhận liên tiếp (cả bấm Dừng kết nối lẫn đóng cửa 
 (e) mở Task Manager hai máy xem RAM/CPU có còn dồn một bên gây đơ không. Nếu còn lỗi, gửi
 `%TEMP%\TwinScreen-encoder.log`, `TwinScreen-decode.log`, `TwinScreen-display.log` của hai máy kèm
 mô tả mạng.
+
+## D079 — v0.2.74: giữ đủ nét con trỏ khi đổi cỡ, hết nhòe khi khung khác cỡ cửa sổ, dừng/đóng app trả máy chính về 1 màn hình
+
+**Bối cảnh:**
+1. Con trỏ truyền từ máy chính sang bị mất thanh ngang trên/dưới của con trỏ chữ I khi cửa sổ máy phụ
+   có tỉ lệ khác 1: `render_cursor_scaled` lấy mẫu nearest `(x/scale, y/scale)` nên các hàng mảnh
+   (một hàng pixel của thanh ngang) bị bỏ qua khi thu nhỏ/phóng to. Trước đó con trỏ còn bị vẽ thêm
+   nền/viền mờ thay vì dùng chính hình con trỏ của máy chính.
+2. Màn hình thỉnh thoảng nhòe, nhất là khi nhập chữ/đổi độ phân giải: khi khung nhận khác cỡ cửa sổ
+   (vd khung 1920x1088 do bộ giải mã làm tròn, cửa sổ 1920x1080), `D3D11Renderer::render_nv12`
+   dựng `ID3D11VideoProcessor` input=khung, output=cỡ cửa sổ nên GPU scale bilinear làm mờ chữ.
+3. Bấm "Dừng kết nối" hoặc đóng app ở máy chính vẫn để lại màn hình ảo MttVDD ở chế độ mở rộng,
+   máy chính không về lại 1 màn hình.
+
+**Quyết định:**
+1. **Con trỏ:** giữ nguyên ảnh BGRA gốc của máy chính (`render_cursor_on_color`/`derive_cursor_bgra`),
+   không tô viền/không vẽ lại. Trong `render_cursor_scaled` thêm `cursor_row_has_ink`,
+   `cursor_col_has_ink` và `scaled_source_index(out, src_len, dst_len, has_ink)`: mỗi hàng/cột đầu ra
+   lấy từ khoảng nguồn tương ứng, ưu tiên hàng/cột có ink (byte khác 0), nếu khoảng không chứa chỉ số
+   nguyên thì lấy chỉ số bên trái gần nhất. Hệ số 1,0 trả nguyên ảnh gốc; điểm nóng dời theo tỉ lệ.
+2. **Chống nhòe:** thêm `nv12_gpu_size_ok(src_w, src_h, out_w, out_h)`; `render_nv12` trả `Ok(false)`
+   ngay khi `(src_w, src_h) != (self.width, self.height)` hoặc cỡ lẻ, không tạo/thay đổi convert.
+   `VideoConvert` chỉ còn nhớ cỡ output (`out_w`/`out_h`). Vòng hiển thị `crates/app/src/display.rs`
+   đã xử lý `Ok(false)` bằng đường CPU: `nv12_to_bgra` → `fit_bgra`/`scale_pixels`
+   (nearest-neighbor) → `render_bgra`. Khi khung đúng cỡ cửa sổ vẫn dùng đường GPU để giữ CPU thấp.
+3. **Trả máy chính về 1 màn hình:** `driver::set_virtual_display_count` ghi cờ `VIRTUAL_DISPLAY_ENABLED`
+   (bật khi lệnh 1 thành công, tắt khi lệnh 0). `driver::restore_single_display()` idempotent:
+   chỉ làm khi cờ đang bật (có khoá `RESTORE_LOCK` để hai đường gọi không chồng nhau), gửi
+   `SETDISPLAYCOUNT 0` qua pipe MttVDD, chờ tối đa ~1,5 giây tới khi `count_attached_displays() <= 1`;
+   nếu vẫn còn hơn 1 màn hình thì gọi `SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL)`
+   (chỉ màn hình nội bộ; KHÔNG dùng Clone/Duplicate, không đổi lựa chọn Win+P nên lần sau vẫn
+   `SDC_TOPOLOGY_EXTEND` bình thường). Không `unwrap`/`expect`, thiếu pipe/driver vẫn trả lỗi an toàn.
+   Gọi ở mọi đường dừng/đóng app:
+   - `VirtualDisplaySessionGuard` đặt ở đầu `run_net_send_capture` (Drop gọi `restore_single_display`)
+     nên mọi đường thoát của phiên gửi — nút "Dừng kết nối", máy nhận gửi TSST, lỗi — đều gỡ màn hình ảo;
+   - `server::shutdown_sessions()` (đóng cửa sổ, `/api/quit`, tự cập nhật);
+   - `server::stop_both_sessions()` (đổi vai trò/phiên mới; idempotent nên không tốn thêm khi flag đã tắt);
+   - `WM_DESTROY` của cửa sổ native trong `main.rs`.
+   Chỉ gọi khi app từng bật màn hình ảo, nên máy có 2 màn hình vật lý hoặc chưa từng bật không bị đụng.
+4. Bump phiên bản 0.2.74 (`Cargo.toml`, `Cargo.lock`, `crates/app/ui/index.html`).
+
+**Hệ quả / giới hạn trung thực:** máy phát triển chỉ có 1 màn hình vật lý và không có máy thứ hai
+trong cùng mạng nên chưa kiểm chứng được con trỏ thật giữa hai máy, driver MttVDD thật, chế độ Win+P
+thật hay độ sắc nét trên video hai máy. Các test tự động chỉ kiểm phần logic thuần (ánh xạ hàng/cột
+có ink, nearest-neighbor, điều kiện cỡ GPU) và toàn bộ đường biên dịch/clippy/test.
+
+**Kiểm chứng:** test `cursor_scaled_at_unit_scale_returns_original_image`,
+`cursor_scaled_i_beam_keeps_top_and_bottom_bars` (chữ I 32x32 giữ thanh trên hàng 3 và thanh dưới
+hàng 18 ở các hệ số 0,5/0,625/0,75/0,8/1,0/1,25/1,5, điểm nóng dời đúng tỉ lệ),
+`scale_pixels_keeps_nearest_neighbor_when_frame_size_differs_from_client`,
+`nv12_gpu_size_ok_requires_same_size_as_output` (crate `platform`). Gate
+`tools/build.ps1 -Release` (fmt, clippy `-D warnings`, test, build release, check-exe) xanh trên máy
+phát triển; kiểm mã hoá tiếng Việt C1/U+FFFD không lỗi.
+
+**[CẦN NGƯỜI TEST]** trên hai máy thật (máy chính có driver MttVDD + máy phụ):
+(a) Con trỏ: rê chuột trên cả vùng chữ (Notepad/trình duyệt) để thấy chữ I ở máy phụ — phải đúng
+hình con trỏ của máy chính, đủ cả thanh ngang trên và dưới, không có viền/nền mờ, kể cả khi cửa sổ
+máy phụ đổi cỡ; thử cả con trỏ mũi tên/bàn tay.
+(b) Dừng kết nối: bấm "Dừng kết nối" ở máy chính → máy chính còn đúng 1 màn hình (Windows Settings >
+Display chỉ còn màn hình chính), không còn màn hình ảo treo. Bấm Win+P vẫn thấy lựa chọn Mở rộng
+(Extend) và kết nối lại tự chuyển Extend được. Đóng app bằng nút X, menu chuột phải "Đóng ứng dụng"
+và tự cập nhật cũng phải về 1 màn hình; kiểm tra cả khi máy nhận chủ động dừng trước.
+(c) Nhòe: chạy video ở độ phân giải khung khác cỡ cửa sổ (vd độ phân giải màn hình khác nhau giữa
+hai máy, hoặc kéo thay đổi cỡ cửa sổ hình), mở Notepad gõ chữ trên máy chính — chữ ở máy phụ phải
+sắc nét (nearest-neighbor), không bị nhòe mềm; so sánh trước/sau khi kéo cửa sổ.
+Nếu còn lỗi, gửi `%TEMP%\TwinScreen-encoder.log`, `TwinScreen-decode.log`, `TwinScreen-display.log`
+của hai máy kèm mô tả mạng, độ phân giải/tỉ lệ hiển thị của hai máy.
