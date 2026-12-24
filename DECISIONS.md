@@ -2862,3 +2862,58 @@ encoder ghi `man hinh ao: ...`, không còn lỗi driver; kiểm Windows Event L
 hình, không phải bật lại driver; kiểm tra thiết bị vẫn OK trong Device Manager.
 (d) Nếu lỗi: gửi `%TEMP%\TwinScreen-encoder.log` máy chính, log máy phụ và trạng thái
 Device Manager của `Virtual Display Driver`.
+
+## D083 — v0.2.78: bỏ `SDC_SAVE_TO_DATABASE` (Windows trả mã 87) và chờ topology ổn định; xác nhận gốc lỗi driver MttVDD
+
+**Bối cảnh:** sau khi phát hành v0.2.77, người dùng báo lỗi máy chính:
+`không mở được pipe driver MttVDD ... 0x80070002` — đúng trạng thái thiết bị
+`ROOT\DISPLAY\0001` (Virtual Display Driver) đang lỗi 43/offline, không có pipe.
+
+**Đã kiểm chứng thật trên máy dev (có dùng UAC để sửa thiết bị):**
+- Nguyên nhân offline: driver MttVDD 26.12.3 crash khi nhận `SETDISPLAYCOUNT` (cả `0` lẫn `1`):
+  gửi thử `SETDISPLAYCOUNT 1` qua pipe lúc 10:33:23 sinh đúng cặp event 10111/10120
+  (`mttvdd.dll`, WUDFUnhandledException) như trước. Tức lỗi không riêng lệnh `0`; **mọi lần
+  driver nạp lại (ReloadDriver/InitAdapter) đều crash** trên bản driver này, Windows tự bật lại
+  tối đa 5 lần rồi tắt hẳn thiết bị. Vì vậy app tuyệt đối không được gửi `SETDISPLAYCOUNT` khi
+  adapter MttVDD đã có (dù đang tắt khỏi desktop): chỉ cần `SetDisplayConfig` bật Extend/Internal.
+- Đã khôi phục thiết bị bằng `pnputil /restart-device ROOT\DISPLAY\0001` (quyền Admin): trạng
+  thái OK, pipe trở lại. Trong `vdd_settings.xml` đặt `<count>1</count>` rồi restart thiết bị
+  (không qua pipe): driver dựng sẵn adapter `\\.\DISPLAY38` (Root\MttVDD) mà không crash,
+  không có event lỗi mới. Đây là cách bật màn hình ảo an toàn cho bản driver 26.12.3.
+- Thử thật các cờ `SetDisplayConfig` trên máy:
+  - `SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_SAVE_TO_DATABASE` (0x284) → **87
+    ERROR_INVALID_PARAMETER**.
+  - `SDC_APPLY | SDC_TOPOLOGY_INTERNAL | SDC_SAVE_TO_DATABASE` (0x281) → **87**.
+  - `SDC_APPLY | SDC_TOPOLOGY_EXTEND` (0x84) → 0, cho 2 màn hình (`DISPLAY1` 1920x1080,
+    `DISPLAY38` 1920,0 1920x1080) = Extend thật.
+  - `SDC_APPLY | SDC_TOPOLOGY_INTERNAL` (0x81) → 0, sau ~2 giây còn 1 màn hình `DISPLAY1` =
+    PC screen only.
+  - Sau khi về Internal, gọi Extend một lần ngay có thể trả 0 nhưng Windows chưa kịp bật lại
+    `DISPLAY38`; gọi lại sau ít giây thì lên đủ 2 màn hình. Vì vậy vòng kiểm chứng phải kiên
+    nhẫn (20 lần × 250 ms ≈ 5 giây cho mỗi chiều) thay vì 3 giây.
+
+**Quyết định:**
+1. Bỏ hoàn toàn `SDC_SAVE_TO_DATABASE` trong `apply_extend_topology()` và
+   `apply_internal_topology()`; chỉ dùng `SDC_APPLY | SDC_TOPOLOGY_EXTEND` /
+   `SDC_APPLY | SDC_TOPOLOGY_INTERNAL`.
+2. Tăng thời gian tự kiểm chứng topology lên tối đa ~5 giây mỗi chiều (20 × 250 ms), vẫn kiểm
+   `QueryDisplayConfig` để chắc chắn Extend có >= 2 nguồn hình và Internal còn 1 nguồn.
+3. Thêm test chẩn đoán `#[ignore]` `topology_roundtrip_internal_extend_on_real_desktop` để chạy
+   thủ công trên máy có màn hình ảo (Internal → Extend → Internal kiểm bằng DisplayConfig thật).
+4. Giữ nguyên chính sách v0.2.77: không bao giờ lặng lẽ chụp màn hình chính, không gửi
+   `SETDISPLAYCOUNT 0`; chỉ gửi `SETDISPLAYCOUNT 1` khi hoàn toàn chưa thấy adapter MttVDD (máy
+   mới cài chưa từng bật). Với bản driver 26.12.3, nếu thiếu adapter nên đặt `<count>1</count>`
+   trong `C:\VirtualDisplayDriver\vdd_settings.xml` rồi restart `ROOT\DISPLAY\0001` trong
+   Device Manager (hoặc `pnputil /restart-device ROOT\DISPLAY\0001` bằng Admin) thay vì gửi
+   lệnh qua pipe.
+5. Bump phiên bản 0.2.78.
+
+**Hệ quả / giới hạn:** đã tự tay kiểm chứng Extend ↔ Internal bằng `SetDisplayConfig` thật trên
+máy có `DISPLAY38`; chưa có hai máy để kiểm luồng truyền hình thật. Lệnh `SETDISPLAYCOUNT 1` chỉ
+còn dùng cho máy chưa từng có adapter, và trên driver 26.12.3 có thể làm crash một lần trước khi
+Windows tự nạp lại với `count=1`.
+
+**[CẦN NGƯỜI TEST]** hai máy thật: cập nhật **cả hai máy** lên v0.2.78; máy chính cần
+`Virtual Display Driver` trạng thái OK (như đã sửa) và `vdd_settings.xml` có `<count>1</count>`;
+kết nối → máy chính Extend 2 màn hình, máy phụ là màn hình ảo; dừng/đóng app → chỉ 1 màn hình
+PC screen only; không phát sinh event crash `mttvdd.dll` mới; kết nối lại nhiều lần vẫn Extend.
