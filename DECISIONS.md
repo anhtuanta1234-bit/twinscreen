@@ -2782,3 +2782,83 @@ chính — cảm giác phải đều, không còn khựng nhịp ~4 lần/giây.
 (b) Con trỏ cỡ lớn 80 px/DPI 100–150%: đổi kiểu mũi tên/bàn tay/chữ I phải đúng cỡ, đúng hình.
 (c) Máy phụ đang dùng bản cũ hơn v0.2.75 vẫn nên được cập nhật để nhận TSC2 qua `port+1` (bản rất
 cũ chỉ nghe cổng hình vẫn có bản dự phòng 25 Hz + khi đổi hình).
+
+## D082 — v0.2.77: hết "máy phụ thành trùng màn hình" và trả máy chính về chỉ màn hình PC không làm crash driver màn hình ảo
+
+**Bối cảnh / yêu cầu người dùng:** sau v0.2.76 người dùng báo kết nối hai máy thì máy phụ
+không hiện màn hình mở rộng mà thành trùng màn hình; ý người dùng là khi tắt app/dừng kết nối
+thì máy chính còn đúng 1 màn hình ở chế độ chỉ màn hình PC, còn khi kết nối thành công thì máy
+phụ là màn hình mở rộng (Extend).
+
+**Bằng chứng thật trên máy chính (`%TEMP%\TwinScreen-encoder.log`, `TwinScreen-capture.log`,
+Windows Event Log, `C:\VirtualDisplayDriver\vdd_settings.xml`):**
+- Phiên v0.2.76 đầu tiên chụp màn hình ảo ở `(1920,0)` (Extend thật); từ phiên thứ hai trở đi log
+  ghi `chup man hinh chinh (khong co driver man hinh ao)` — app rơi về chụp màn hình chính nên
+  máy phụ nhận đúng ảnh máy chính (trùng màn hình).
+- Event Log `Microsoft-Windows-DriverFrameworks-UserMode` cho thấy driver `mttvdd.dll` crash
+  `c0000005` (WUDFUnhandledException) lặp lại gần như mỗi phiên, từ nhiều ngày trước; lần cuối
+  Windows báo đã hết lượt khởi động lại (id 10112) và đưa thiết bị `Virtual Display Driver` sang
+  lỗi 43 (offline), pipe `MTTVirtualDisplayPipe` biến mất.
+- `vdd_settings.xml` có `<count>0</count>` được ghi lúc 08:25:44, crash xảy ra lúc 08:25:49 —
+  đúng lúc `restore_single_display()` gửi `SETDISPLAYCOUNT 0`. Driver MttVDD 26.12.3 ghi XML rồi
+  gọi `ReloadDriver()`/`InitAdapter()` để gỡ màn hình và crash ở đó. Windows tự bật lại thiết bị
+  được vài lần nên lỗi bị che; quá 5 lần thì thiết bị tắt hẳn, từ đó app rơi về màn hình chính.
+- Ngoài ra `apply_extend_topology()` cũ chỉ gọi `SetDisplayConfig(SDC_TOPOLOGY_EXTEND)` một lần
+  rồi tin là xong, không kiểm chứng Windows đã thật sự ở Extend (>= 2 nguồn hình hoạt động) hay
+  vẫn Clone/nhân bản.
+
+**Quyết định:**
+1. **Không gửi `SETDISPLAYCOUNT 0` khi dừng/đóng app (`crates/app/src/driver.rs`):**
+   - `restore_single_display()` chỉ dùng `SetDisplayConfig(SDC_APPLY | SDC_TOPOLOGY_INTERNAL |
+     SDC_SAVE_TO_DATABASE)` để đưa máy chính về chế độ chỉ màn hình PC (PC screen only), và kiểm
+     chứng bằng `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` chỉ còn 1 nguồn hình hoạt động. Không
+     gỡ màn hình khỏi driver nên không kích hoạt đường crash của MttVDD; lần kết nối sau chỉ cần
+     bật lại Extend, không nạp lại driver. Nếu đã 1 nguồn hình thì không gọi gì thêm (idempotent).
+   - Thêm `virtual_display_present()` dò adapter MttVDD trong danh sách màn hình kể cả khi đang
+     tắt khỏi desktop (đang ở chế độ chỉ màn hình PC), để phiên sau biết driver đã bật sẵn
+     (`count >= 1`) mà không gửi `SETDISPLAYCOUNT 1` lần nữa. Chỉ gửi `SETDISPLAYCOUNT 1` khi
+     chưa từng thấy adapter MttVDD (lần đầu bật driver).
+   - Thêm `active_display_source_count()` (đếm nguồn hình duy nhất đang hoạt động qua
+     `QueryDisplayConfig`, kèm hàm thuần `distinct_source_count` để test) và
+     `extend_topology_active()` (>= 2 nguồn). Test
+     `active_source_count_distinguishes_extend_from_clone_or_single` và
+     `display_config_active_sources_is_readable` (đọc DisplayConfig thật trên máy chạy).
+2. **Kiểm chứng Extend thật (`apply_extend_topology`):** đặt `SDC_TOPOLOGY_EXTEND |
+   SDC_SAVE_TO_DATABASE` rồi kiểm `extend_topology_active()`; chưa đủ 2 nguồn thì thử lại tối đa
+   ~3 giây, không đạt trả lỗi rõ (mã SetDisplayConfig + số nguồn hiện tại) thay vì tiếp tục ở
+   Clone/nhân bản.
+3. **Không bao giờ lặng lẽ gửi màn hình chính (`crates/app/src/main.rs`):**
+   - Nếu driver màn hình ảo không bật được (chưa cài/đang lỗi 43/không mở được pipe) → trả lỗi
+     hướng dẫn bật lại `Virtual Display Driver` trong Device Manager hoặc khởi động lại máy, ghi
+     log `khong bat duoc man hinh ao: ...`; không rơi về `DxgiCapture::new()` chụp màn hình chính.
+   - Nếu không chuyển được Extend → gọi lại topology chỉ màn hình PC rồi trả lỗi hướng dẫn thử
+     Win+P > Extend; không gửi hình máy chính.
+   - Chỉ chụp màn hình ảo (`capturing_virtual = true`); vòng chụp và vòng thử lại kiểm
+     `extend_topology_active()` thay vì `count_attached_displays()` (vì màn hình ảo vẫn gắn nhưng
+     không hoạt động ở chế độ chỉ màn hình PC). Ghi log `man hinh ao: ...` đầu phiên.
+4. Bump phiên bản 0.2.77 (`Cargo.toml`, `Cargo.lock`, `crates/app/ui/index.html`).
+
+**Hệ quả / giới hạn trung thực:** máy phát triển chỉ có 1 màn hình vật lý và driver MttVDD hiện
+đang offline do lỗi 43 (cần quyền Admin để bật lại, công cụ hiện tại không nâng quyền được), nên
+không tự kiểm chứng được luồng Extend → chỉ màn hình PC → Extend trên hai máy/driver thật. Các
+test tự động chỉ kiểm logic đếm nguồn hình, đọc DisplayConfig thật trên desktop hiện tại, các
+test cũ và toàn bộ gate. Việc giữ màn hình ảo ở trạng thái gắn nhưng không hoạt động thay cho gỡ
+hẳn là đánh đổi có chủ đích để tránh crash driver đã được chứng minh trong Event Log.
+
+**Lưu ý cho máy đang bị lỗi 43:** một lần mở Device Manager → Display adapters → chuột phải
+`Virtual Display Driver` → Enable device (hoặc Disable rồi Enable, hoặc khởi động lại máy) để
+Windows bật lại thiết bị; sau đó bản v0.2.77 sẽ không gửi `SETDISPLAYCOUNT 0` nên không tái kích
+hoạt crash nữa.
+
+**[CẦN NGƯỜI TEST]** trên hai máy thật, cập nhật **cả hai máy** lên v0.2.77:
+(a) Sau khi bật lại thiết bị MttVDD (hoặc khởi động lại máy), kết nối: trên máy chính Windows
+Settings > Display phải thấy 2 màn hình ở chế độ **Extend** (màn hình ảo là màn hình mở rộng, không
+phải Duplicate); máy phụ hiển thị màn hình ảo khác màn hình chính (kéo một cửa sổ sang màn hình ảo
+thì chỉ thấy ở máy phụ).
+(b) Bấm Dừng kết nối/đóng app: máy chính về đúng 1 màn hình ở chế độ **PC screen only**; log
+encoder ghi `man hinh ao: ...`, không còn lỗi driver; kiểm Windows Event Log không còn crash
+`mttvdd.dll` mới.
+(c) Kết nối lại 3–5 lần liên tiếp: lần nào cũng vào Extend, không lần nào máy phụ thành trùng màn
+hình, không phải bật lại driver; kiểm tra thiết bị vẫn OK trong Device Manager.
+(d) Nếu lỗi: gửi `%TEMP%\TwinScreen-encoder.log` máy chính, log máy phụ và trạng thái
+Device Manager của `Virtual Display Driver`.
