@@ -78,15 +78,15 @@ pub struct D3D11Renderer {
 }
 
 /// Trạng thái `ID3D11VideoProcessor` đang dùng: texture NV12 đầu vào, bộ xử lý
-/// video và hai view. Đổi cỡ khung/cửa sổ thì dựng lại toàn bộ.
+/// video và hai view. Vì đường GPU chỉ được dùng khi khung nhận == cỡ cửa
+/// sổ (xem `nv12_gpu_size_ok`), cỡ input == cỡ output nên chỉ cần nhớ cỡ
+/// output. Đổi cỡ khung/cửa sổ thì dựng lại toàn bộ.
 struct VideoConvert {
     vctx: ID3D11VideoContext,
     input_tex: ID3D11Texture2D,
     processor: ID3D11VideoProcessor,
     in_view: ID3D11VideoProcessorInputView,
     out_view: ID3D11VideoProcessorOutputView,
-    input_w: u32,
-    input_h: u32,
     out_w: u32,
     out_h: u32,
 }
@@ -243,11 +243,17 @@ fn build_convert(
         processor,
         in_view,
         out_view,
-        input_w: in_w,
-        input_h: in_h,
         out_w,
         out_h,
     })
+}
+
+/// Đường GPU cho khung NV12 chỉ hợp lệ khi khung nhận đúng cỡ cửa sổ
+/// (`out_w`/`out_h`). Khi hai cỡ khác, `ID3D11VideoProcessor` phải scale khung
+/// input sang output, và scale của video processor là bilinear nên hình bị
+/// mờ; người gọi phải quay về đường CPU (nearest-neighbor) để sắc nét.
+fn nv12_gpu_size_ok(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> bool {
+    src_w == out_w && src_h == out_h
 }
 
 impl D3D11Renderer {
@@ -399,12 +405,19 @@ impl D3D11Renderer {
         self.blit_and_present()
     }
 
-    /// Đổi màu NV12 -> BGRA và scale (nếu cần) trên GPU rồi Present. Nhờ vậy máy
-    /// nhận không còn cấp phát 8,3 MB và chạy vòng lặp điểm ảnh trên CPU mỗi
-    /// khung. Trả `Ok(false)` khi dữ liệu/cỡ không hợp lệ hoặc driver thiếu video
+    /// Đổi màu NV12 -> BGRA trên GPU rồi Present (chỉ khi khung nhận đúng
+    /// cỡ cửa sổ, không scale). Nhờ vậy máy nhận không còn cấp phát 8,3 MB và
+    /// chạy vòng lặp điểm ảnh trên CPU mỗi khung. Trả `Ok(false)` khi dữ liệu,
+    /// cỡ không hợp lệ (kể cả cỡ khác cửa sổ) hoặc driver thiếu video
     /// processor — người gọi dùng lại đường CPU, không vẽ khung rác.
     pub fn render_nv12(&mut self, nv12: &[u8], src_w: u32, src_h: u32) -> BackendResult<bool> {
         if src_w < 2 || src_h < 2 || !src_w.is_multiple_of(2) || !src_h.is_multiple_of(2) {
+            return Ok(false);
+        }
+        // Khung nhận phải cùng cỡ cửa sổ: nếu khác, video processor sẽ scale
+        // (bilinear) nên hình bị mờ. Trả `Ok(false)` để người gọi dùng lại
+        // đường CPU (nearest-neighbor) thay vì vẽ khung mờ.
+        if !nv12_gpu_size_ok(src_w, src_h, self.width, self.height) {
             return Ok(false);
         }
         // NV12: mặt Y đủ khung + mặt UV nửa khung.
@@ -412,13 +425,10 @@ impl D3D11Renderer {
         if nv12.len() < need || self.conv_broken {
             return Ok(false);
         }
+        // Đầu check trên đã yêu cầu khung nhận == cỡ cửa sổ, nên chỉ cần
+        // kiểm tra bộ đổi màu còn dùng đúng cỡ hiện tại của renderer.
         let stale = match &self.conv {
-            Some(c) => {
-                c.input_w != src_w
-                    || c.input_h != src_h
-                    || c.out_w != self.width
-                    || c.out_h != self.height
-            }
+            Some(c) => c.out_w != self.width || c.out_h != self.height,
             None => true,
         };
         if stale {
@@ -607,6 +617,21 @@ mod tests {
         let vs = present_attempts(false);
         assert_eq!(vs[0], (1, 0));
         assert_eq!(vs[1], (0, DXGI_PRESENT_ALLOW_TEARING.0));
+    }
+
+    /// Đường GPU NV12 chỉ dùng khi khung nhận đúng cỡ cửa sổ (không scale).
+    /// Cỡ khác (vd khung 1920x1088, cửa sổ 1920x1080) phải quay về CPU
+    /// nearest-neighbor để không bị video processor scale theo bilinear.
+    #[test]
+    fn nv12_gpu_size_ok_requires_same_size_as_output() {
+        // Cùng cỡ: GPU được dùng.
+        assert!(nv12_gpu_size_ok(1920, 1080, 1920, 1080));
+        // Khác chiều cao (1088 vs 1080): không được dùng GPU.
+        assert!(!nv12_gpu_size_ok(1920, 1088, 1920, 1080));
+        // Khác chiều rộng: không được dùng GPU.
+        assert!(!nv12_gpu_size_ok(1280, 720, 1920, 1080));
+        // Cả hai khác: không được dùng GPU.
+        assert!(!nv12_gpu_size_ok(1280, 720, 1920, 1080));
     }
 
     /// Đường GPU NV12 -> BGRA phải chạy thật trên máy này và cho màu đúng: Y=235,

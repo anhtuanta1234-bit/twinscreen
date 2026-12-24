@@ -1121,9 +1121,70 @@ impl Drop for NativeCursor {
     }
 }
 
-/// Đổi cỡ ảnh con trỏ GỐC của máy chính theo `scale` (lấy mẫu điểm gần nhất,
-/// giữ nguyên màu/alpha, không tô viền, không vẽ lại). Hệ số 1,0 trả lại ảnh
-/// giống từng điểm ảnh. Điểm nóng dời theo đúng tỉ lệ. Trả
+/// Trả bảng báo hiệu hàng có ink (bất kỳ byte nào khác 0 trong pixel).
+fn cursor_row_has_ink(shape: &CursorShape) -> Vec<bool> {
+    let sw = shape.w.max(1) as usize;
+    let sh = shape.h.max(1) as usize;
+    (0..sh)
+        .map(|y| {
+            (0..sw).any(|x| {
+                shape
+                    .bgra
+                    .get(((y * sw + x) * 4)..((y * sw + x) * 4 + 4))
+                    .is_some_and(|px| px.iter().any(|&b| b != 0))
+            })
+        })
+        .collect()
+}
+
+/// Trả bảng báo hiệu cột có ink (bất kỳ byte nào khác 0 trong pixel).
+fn cursor_col_has_ink(shape: &CursorShape) -> Vec<bool> {
+    let sw = shape.w.max(1) as usize;
+    let sh = shape.h.max(1) as usize;
+    (0..sw)
+        .map(|x| {
+            (0..sh).any(|y| {
+                shape
+                    .bgra
+                    .get(((y * sw + x) * 4)..((y * sw + x) * 4 + 4))
+                    .is_some_and(|px| px.iter().any(|&b| b != 0))
+            })
+        })
+        .collect()
+}
+
+/// Chọn chỉ số nguồn cho chỉ số đầu ra `out` khi ảnh có `src_len` chỉ số
+/// và đầu ra có `dst_len` chỉ số. Khoảng nguồn của đầu ra `out` là
+/// `[out * src_len/dst_len, (out + 1) * src_len/dst_len)`. Chọn chỉ số nằm
+/// trong khoảng có ink nếu có; nếu không, chọn chỉ số gần nhất bên trái.
+fn scaled_source_index(out: u32, src_len: u32, dst_len: u32, has_ink: &[bool]) -> u32 {
+    let src_len = src_len.max(1);
+    let dst_len = dst_len.max(1);
+    let ratio = src_len as f32 / dst_len as f32;
+    let lo = out as f32 * ratio;
+    let hi = (out as f32 + 1.0) * ratio;
+    let first = (lo.ceil() as i64).max(0);
+    let last = (hi.ceil() as i64) - 1;
+    if first > last || first >= src_len as i64 || last < 0 {
+        // Khoảng không chứa chỉ số nguyên: lấy chỉ số gần nhất bên trái.
+        let r = (lo.floor() as i64).max(0);
+        return r.min(src_len as i64 - 1) as u32;
+    }
+    let first = first.min(src_len as i64 - 1);
+    let last = last.min(src_len as i64 - 1);
+    for r in first..=last {
+        if has_ink.get(r as usize).is_some_and(|&has| has) {
+            return r as u32;
+        }
+    }
+    first as u32
+}
+
+/// Đổi cỡ ảnh con trỏ GỐC của máy chính theo `scale` (lấy mẫu điểm gần
+/// nhất, giữ nguyên màu/alpha, không tô viền, không vẽ lại). Hệ số 1,0 trả
+/// lại ảnh giống từng điểm ảnh. Điểm nóng dời theo đúng tỉ lệ. Khi phóng/thu
+/// nhỏ, mỗi hàng/cột đầu ra lấy từ khoảng nguồn của nó (ưu tiên hàng/cột
+/// có ink) để các hàng mỏng (nền đĩa chữ I) không bị lãng. Trả
 /// `(bgra, w, h, hotspot_x, hotspot_y)`.
 fn render_cursor_scaled(shape: &CursorShape, scale: f32) -> (Vec<u8>, u32, u32, u32, u32) {
     let scale = scale.clamp(0.05, 8.0);
@@ -1143,11 +1204,15 @@ fn render_cursor_scaled(shape: &CursorShape, scale: f32) -> (Vec<u8>, u32, u32, 
             shape.hy.clamp(0, sh as i32 - 1) as u32,
         );
     }
+    let row_has_ink = cursor_row_has_ink(shape);
+    let col_has_ink = cursor_col_has_ink(shape);
     let mut bgra = vec![0u8; (iw as usize) * (ih as usize) * 4];
     for y in 0..ih {
-        let sy = ((y as f32 / scale) as u32).min(sh - 1);
+        // Hàng đầu ra `y` lấy hàng nguồn nằm trong khoảng nguồn của `y`;
+        // ưu tiên hàng có ink để các hàng mỏng (nền đĩa chữ I) không bị lãng.
+        let sy = scaled_source_index(y, sh, ih, &row_has_ink);
         for x in 0..iw {
-            let sx = ((x as f32 / scale) as u32).min(sw - 1);
+            let sx = scaled_source_index(x, sw, iw, &col_has_ink);
             let si = ((sy * sw + sx) * 4) as usize;
             let di = ((y * iw + x) * 4) as usize;
             if let Some(px) = shape.bgra.get(si..si + 4) {
@@ -2128,5 +2193,135 @@ mod tests {
             r >= 200 && b <= 40 && g <= 40,
             "phần đục phải giữ màu đỏ gốc của con trỏ, nhận được B={b} G={g} R={r}"
         );
+    }
+
+    /// Phương án CPU khi khung nhận khác cỡ cửa sổ: `scale_pixels` phải dùng
+    /// nearest-neighbor (mỗi điểm ảnh ra là điểm ảnh nguồn gần nhất), không
+    /// bilinear, để hình không bị mờ khi máy chính đổi độ phân giải.
+    #[test]
+    fn scale_pixels_keeps_nearest_neighbor_when_frame_size_differs_from_client() {
+        // Nguồn 2x2, mỗi pixel mang mã = index (B = index).
+        let mut src = Vec::new();
+        for y in 0..2u32 {
+            for x in 0..2u32 {
+                let c = (y * 2 + x) as u8;
+                src.extend([c, c, c, 255]);
+            }
+        }
+        // Đích 4x2: sx = x*2/4 = x/2 (0,0,1,1), mỗi hàng dùng đúng hàng nguồn.
+        let out = scale_pixels(&src, 2, 2, 4, 2);
+        assert_eq!(out.len(), 4 * 2 * 4);
+        for y in 0..2usize {
+            for x in 0..4usize {
+                let sx = x * 2 / 4;
+                let si = (y * 2 + sx) * 4;
+                let di = (y * 4 + x) * 4;
+                assert_eq!(&out[di..di + 4], &src[si..si + 4]);
+            }
+        }
+    }
+
+    /// Hình 32x32 mô phỏng chữ I của máy chính: hàng 3 và hàng 18 có chấm
+    /// trắng x 7..15, cột 11 có mực y 4..17, phần còn lại trong suốt.
+    fn i_beam_shape() -> CursorShape {
+        let (w, h) = (32u32, 32u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let in_top_bar = y == 3 && (7..=15).contains(&x);
+                let in_bottom_bar = y == 18 && (7..=15).contains(&x);
+                let in_stem = x == 11 && (4..=17).contains(&y);
+                if in_top_bar || in_bottom_bar || in_stem {
+                    let p = ((y * w + x) * 4) as usize;
+                    bgra[p] = 255;
+                    bgra[p + 1] = 255;
+                    bgra[p + 2] = 255;
+                    bgra[p + 3] = 255;
+                }
+            }
+        }
+        CursorShape {
+            w,
+            h,
+            hx: 16,
+            hy: 16,
+            bgra,
+        }
+    }
+
+    /// Hệ số 1,0 trả lại ảnh gốc, điểm nóng giữ nguyên.
+    #[test]
+    fn cursor_scaled_at_unit_scale_returns_original_image() {
+        let shape = i_beam_shape();
+        let (bgra, w, h, hx, hy) = render_cursor_scaled(&shape, 1.0);
+        assert_eq!((w, h), (32, 32), "hệ số 1,0 phải giữ đúng cỡ gốc");
+        assert_eq!((hx, hy), (16, 16), "điểm nóng giữ nguyên");
+        assert_eq!(bgra, shape.bgra, "hệ số 1,0 phải trả lại ảnh gốc");
+    }
+
+    /// Với mỗi hệ số cho phép, ảnh quy về cỡ mới vẫn chứa pixel trắng của
+    /// hàng trên (dòng 3) và hàng dưới (dòng 18) của chữ I, và điểm nóng
+    /// dời theo tỉ lệ.
+    #[test]
+    fn cursor_scaled_i_beam_keeps_top_and_bottom_bars() {
+        for &scale in &[0.5f32, 0.625, 0.75, 0.8, 1.0, 1.25, 1.5] {
+            let shape = i_beam_shape();
+            let (bgra, w, h, hx, hy) = render_cursor_scaled(&shape, scale);
+            assert!(w > 0 && h > 0, "scale {scale}: cỡ đầu ra phải dương");
+            let row_has_ink = cursor_row_has_ink(&shape);
+            let col_has_ink = cursor_col_has_ink(&shape);
+            // Hàng trên (nguyên dòng 3) và hàng dưới (nguyên dòng 18) phải
+            // được chọn bởi ít nhất một hàng đầu ra.
+            let top_row_used = (0..h).any(|y| scaled_source_index(y, 32, h, &row_has_ink) == 3);
+            let bottom_row_used = (0..h).any(|y| scaled_source_index(y, 32, h, &row_has_ink) == 18);
+            assert!(
+                top_row_used,
+                "scale {scale}: hàng trên (dòng 3) của chữ I bị mất"
+            );
+            assert!(
+                bottom_row_used,
+                "scale {scale}: hàng dưới (dòng 18) của chữ I bị mất"
+            );
+            // Ít nhất một pixel đầu ra lấy màu hàng trên (dòng 3) và cột
+            // trong khoảng 7..15, tương tự hàng dưới.
+            let mut top_bar_pixel = false;
+            let mut bottom_bar_pixel = false;
+            for y in 0..h {
+                for x in 0..w {
+                    let sy = scaled_source_index(y, 32, h, &row_has_ink);
+                    let sx = scaled_source_index(x, 32, w, &col_has_ink);
+                    if (sy == 3 || sy == 18) && (7..=15).contains(&sx) {
+                        let i = ((y * w + x) * 4) as usize;
+                        if bgra[i] == 255
+                            && bgra[i + 1] == 255
+                            && bgra[i + 2] == 255
+                            && bgra[i + 3] == 255
+                        {
+                            if sy == 3 {
+                                top_bar_pixel = true;
+                            } else {
+                                bottom_bar_pixel = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                top_bar_pixel,
+                "scale {scale}: không còn pixel trắng của hàng trên (top bar)"
+            );
+            assert!(
+                bottom_bar_pixel,
+                "scale {scale}: không còn pixel trắng của hàng dưới (bottom bar)"
+            );
+            // Điểm nóng dời theo tỉ lệ.
+            let expected_hx = ((16.0 * scale).round() as i32).clamp(0, w as i32 - 1) as u32;
+            let expected_hy = ((16.0 * scale).round() as i32).clamp(0, h as i32 - 1) as u32;
+            assert_eq!(
+                (hx, hy),
+                (expected_hx, expected_hy),
+                "scale {scale}: điểm nóng"
+            );
+        }
     }
 }
