@@ -2654,3 +2654,80 @@ hai máy, hoặc kéo thay đổi cỡ cửa sổ hình), mở Notepad gõ chữ
 sắc nét (nearest-neighbor), không bị nhòe mềm; so sánh trước/sau khi kéo cửa sổ.
 Nếu còn lỗi, gửi `%TEMP%\TwinScreen-encoder.log`, `TwinScreen-decode.log`, `TwinScreen-display.log`
 của hai máy kèm mô tả mạng, độ phân giải/tỉ lệ hiển thị của hai máy.
+
+## D080 — v0.2.75: hết vỡ/nhiễu/nhòe do điều tiết sai, con trỏ đúng cỡ máy chính, dừng kết nối gỡ hẳn Extend, giảm bão IDR
+
+**Bối cảnh / yêu cầu người dùng:** sau v0.2.74 vẫn còn 4 lỗi: (1) "vẫn bị vỡ màn hình bị nhiễu
+màn chưa nét", mở trình duyệt full màn còn giật; (2) "kích thước chuột kh giống với kích thước
+chuột ở máy chính, bắt buộc lấy đúng từ máy chính"; (3) "bấm tắt vẫn kh tắt mở rộng đi"; (4)
+"kéo qua lại vẫn chưa được mượt". Yêu cầu đọc log thật trước khi sửa.
+
+**Bằng chứng trong log thật (`%TEMP%\TwinScreen-encoder.log`, phiên v0.2.74):**
+- Máy nhận phản hồi `mat_goi=0‰ hang_doi=0 bo=0-14 ghep=7-13 giai_ma=7-14 ve=7-15 fps~27-38`,
+  nhưng bộ điều tiết vẫn hạ `bitrate=2000 kbps fps=30` rồi chỉ nâng nhẹ 2160/2332/2519 lại bị cắt
+  về 2000: hình 1080p ở 2 Mbps là nguyên nhân trực tiếp của vỡ khối/nhiễu/nhòe.
+- Trong `AdaptiveController::on_feedback_rate`, `queue_drops > 0` và `whole_frame_loss` đều kích
+  hoạt đường hạ bitrate dù mất gói 0‰. `whole_frame_loss` lại so `fb.frames_ok` (cửa sổ 250 ms của
+  máy nhận) với `interval_ms` của máy gửi, trong khi inbox chỉ giữ phản hồi mới nhất nên khi vòng
+  gửi bận thì cửa sổ bị lệch và báo mất cả khung oan.
+- Máy nhận đặt `need_keyframe` mỗi lần tràn hàng đợi giải mã, gửi TKRQ tối đa 1 lần/giây, máy gửi
+  lại phát IDR định kỳ mỗi 60 khung (~1 giây): IDR 1080p gần như mỗi giây tạo cụm gói lớn, gây
+  tràn hàng đợi/nghẽn WiFi rồi lặp lại vòng tràn → xin IDR.
+- Cursor: nhánh `extract_cursor_direct` trả thẳng bitmap gốc 32x32 của `HCURSOR` (có alpha) và bỏ
+  qua `cursor_display_size()`. Máy dev đặt `CursorBaseSize=80` (cỡ lớn) nhưng máy phụ chỉ nhận
+  32x32 nên con trỏ bé hơn hẳn máy chính.
+- Restore: nhánh `count_attached_displays() >= 2` khi bắt đầu phiên không gọi
+  `set_virtual_display_count(1)` nên cờ `VIRTUAL_DISPLAY_ENABLED` vẫn false; khi bấm Dừng,
+  `restore_single_display()` thoát ngay ở `if !VIRTUAL_DISPLAY_ENABLED` nên không gỡ màn hình ảo
+  và không trả topology về 1 màn hình.
+
+**Quyết định:**
+1. **Bộ điều tiết (`crates/netcore/src/feedback.rs`):**
+   - Tách hẳn tràn hàng đợi giải mã khỏi mất gói mạng: `queue_drops`/`queue_len` chỉ hạ FPS (tối đa
+     về sàn 30 fps), KHÔNG bao giờ hạ bitrate. Tràn đơn lẻ bị bỏ qua; lặp lại ≥2 phản hồi hoặc
+     tràn nặng (≥4 khung/cửa sổ) mới hạ FPS.
+   - Mất gói thật (mảnh ≥20‰ hoặc mất cả khung ≥ ~1/3 số khung gửi) mới hạ bitrate+fps; mất gói
+     nặng (≥80‰ hoặc nhận dưới 50% khung) hạ ngay, nhẹ phải lặp lại ≥2 phản hồi.
+   - Sàn thường nâng lên 55% mức người dùng chọn (tối thiểu 3,5 Mbps): 4→3,5 / 8→4,4 / 16→8,8 /
+     28→15,4 Mbps để 1080p không nhòe; chỉ khi mất gói RẤT nặng thật sự mới được tụt xuống sàn khẩn
+     cấp 25% (tối thiểu 1,5 Mbps) để giữ đường thoát cho chuột/phím.
+   - Thêm test `decoder_queue_pressure_never_blurs_bitrate` và cập nhật test sàn/mất gói.
+2. **Hàng đợi phản hồi (`crates/app/src/main.rs`):** `feedback_inbox` thành `VecDeque` các bộ
+   `(RecvFeedback, thời điểm tới, số khung đã gửi lúc tới)`; ack thread chụp `sent_frames` khi gói
+   TSFB tới, vòng gửi xử lý lần lượt từng phản hồi với đúng khoảng thời gian của nó — hết lệch
+   cửa sổ do ghi đè.
+3. **Giảm bão IDR:** IDR định kỳ đổi từ mỗi 60 khung sang mỗi 3 giây (theo thời gian, không phụ
+   thuộc fps); TKRQ ở cả máy nhận và máy gửi giới hạn 1 lần/2 giây; `AU_QUEUE_MAX` 2→3 để hấp thụ
+   cụm khung dồn ngắn trước khi phải bỏ khung và xin IDR. Cùng với bitrate không bị kéo về 2 Mbps,
+   khung hình đều hơn và chuột kéo đỡ khựng.
+4. **Cỡ con trỏ đúng máy chính (`crates/app/src/main.rs`):** `extract_cursor_image` luôn tính
+   `cursor_display_size()`; ảnh `extract_cursor_direct` chỉ dùng khi kích thước đã đúng cỡ hiển
+   thị, còn lại đi đường `DrawIconEx` vẽ đúng cỡ (giữ màu/alpha) với điểm nóng nhân theo tỉ lệ.
+   `cursor_display_size` tách hàm thuần `cursor_size_from(base_reg, sm_cx, dpi)`: có
+   `CursorBaseSize` thì nhân DPI/96, thiếu khoá thì dùng thẳng `SM_CXCURSOR` (không nhân DPI hai
+   lần). Test `cursor_size_matches_main_display_size_settings` (80@96dpi→80, 80@144dpi→120,
+   32@120dpi→40, thiếu khoá giữ nguyên, giá trị rác bị bỏ).
+5. **Dừng kết nối gỡ hẳn Extend (`crates/app/src/driver.rs`, `main.rs`):**
+   - Thêm `is_virtual_display_name` (khớp "MttVDD"/"Virtual Display Driver", không khớp adapter ảo
+     của app khác như MuMu), `virtual_display_attached()` dò adapter MttVDD đang gắn desktop, và
+     `mark_virtual_display_present()`.
+   - `restore_single_display()` làm khi cờ bật HOẶC `virtual_display_attached()`: gửi
+     `SETDISPLAYCOUNT 0`, chờ gỡ, nếu vẫn >1 màn hình thì ép topology Internal; nhánh "màn hình ảo
+     đã có sẵn" khi bắt đầu phiên gọi `mark_virtual_display_present()`. Test
+     `virtual_display_name_matches_mttvdd_not_other_virtual_adapters`.
+6. Bump phiên bản 0.2.75 (`Cargo.toml`, `Cargo.lock`, `crates/app/ui/index.html`).
+
+**Hệ quả / giới hạn trung thực:** máy phát triển chỉ có 1 màn hình vật lý, không có máy thứ hai
+trong cùng mạng nên không đo được độ nét/độ mượt/cỡ con trỏ thật giữa hai máy; các test chỉ kiểm
+logic thuần và toàn bộ đường biên dịch/clippy/test/gate.
+
+**[CẦN NGƯỜI TEST]** trên hai máy thật (máy chính có driver MttVDD + máy phụ):
+(a) Hình ảnh: mở trình duyệt full màn, xem chữ/nền — phải nét, không vỡ khối/nhiễu; xem
+`TwinScreen-encoder.log` không còn tụt về 2000 kbps khi `mat_goi=0‰`.
+(b) Cỡ con trỏ: đặt cỡ con trỏ Windows ở máy chính (mặc định và cỡ lớn 80px, thử 100%/150% DPI),
+so cỡ con trỏ trên máy phụ — phải bằng đúng máy chính (log display ghi `shape WxH` đúng cỡ); thử
+mũi tên/bàn tay/chữ I.
+(c) Dừng kết nối và đóng app: máy chính phải về 1 màn hình, màn hình ảo MttVDD biến mất khỏi
+Windows Settings, không còn treo Extend; thử cả khi màn hình ảo đã bật sẵn từ phiên trước.
+(d) Kéo chuột qua lại/kéo cửa sổ: chuyển động phải mượt, không khựng; nếu còn, gửi log cả hai máy
+(`TwinScreen-encoder.log`, `-decode.log`, `-display.log`) kèm cấu hình mạng/DPI/độ phân giải.
