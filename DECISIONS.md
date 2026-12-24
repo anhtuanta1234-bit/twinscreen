@@ -2731,3 +2731,54 @@ mũi tên/bàn tay/chữ I.
 Windows Settings, không còn treo Extend; thử cả khi màn hình ảo đã bật sẵn từ phiên trước.
 (d) Kéo chuột qua lại/kéo cửa sổ: chuyển động phải mượt, không khựng; nếu còn, gửi log cả hai máy
 (`TwinScreen-encoder.log`, `-decode.log`, `-display.log`) kèm cấu hình mạng/DPI/độ phân giải.
+
+## D081 — v0.2.76: hết chuột cực kì giật/lag do bão gói hình con trỏ 80 px và gói vị trí nhân ba
+
+**Bối cảnh / yêu cầu người dùng:** sau v0.2.75 người dùng báo "có vấn đề là chuột cực kì giật và
+lag". Log thật phiên v0.2.75 (`%TEMP%\\TwinScreen-encoder.log`, mốc "TwinScreen v0.2.75") vẫn êm
+`mat_goi=0‰`, không tràn hàng đợi ở phần lớn thời gian, nhưng chính **v0.2.75 mới đổi cỡ con trỏ từ
+32×32 lên đúng cỡ máy chính (80×80)** — làm lộ ra lỗi đường truyền con trỏ có sẵn từ trước.
+
+**Nguyên nhân gốc (đọc code đường gửi con trỏ `spawn_cursor_sender` /
+`spawn_cursor_shape_worker` / `send_cursor_shape`):**
+1. **Hình con trỏ gửi lại 4 lần/giây, mỗi lần qua HAI cổng.** `spawn_cursor_shape_worker` hết
+   `recv_timeout(250 ms)` là gửi lại toàn bộ hình con trỏ dù không đổi. `refresh targets` gồm cả
+   cổng con trỏ riêng (`port+1`) lẫn cổng hình (`port`). Ở 32×32 (4 KB) đây là ~8 mảnh × 2 cổng ×
+   4/s ≈ 64 KB/s (còn chịu được); ở 80×80 (25,6 KB, 26 mảnh 1 KB) thành **~52 gói × 4/s ≈ 210 KB/s
+   (≈1,7 Mbps gói 1 KB dồn cục) bắn vào đúng cổng con trỏ `port+1` và cổng hình mỗi 250 ms**. Cụm
+   gói này làm đầy đệm nhận `port+1` (gói vị trí TSC1 25 byte bị xếp sau), đè lên gói video, và cứ
+   250 ms lại gây một nhịp khựng — cảm giác chuột giật/lag.
+2. **Gói vị trí TSC1 gửi 3 bản cho mỗi mẫu đổi vị trí:** 2 bản trùng trên `port+1` + 1 bản sang
+   cổng hình, lấy mẫu 2 ms (500 Hz) khi rê nhanh → 1.500 gói nhỏ/giây. Bản trùng cùng số thứ tự bị
+   máy nhận bỏ, còn bản sang cổng hình không cần cho bản nhận có `port+1` (từ v0.2.51) nhưng vẫn
+   chiếm airtime WiFi/CPU nhận, làm gói con trỏ thật trễ hơn lúc video đang 45–55 fps.
+
+**Quyết định:**
+1. **Gửi hình con trỏ đúng kênh, thưa lại (`crates/app/src/main.rs`):**
+   - Khi có cổng con trỏ riêng (`port+1`): `spawn_cursor_sender` dựng **socket riêng** cho luồng
+     hình con trỏ và **chỉ gửi TSC2 tới `port+1`** (không gửi trùng sang cổng hình, không dùng
+     chung socket với video). Chỉ còn fallback socket hình khi không có `port+1` (bản rất cũ).
+   - Thời gian gửi lại hình con trỏ đổi từ **250 ms → 2000 ms** (chỉ còn ~0,1 Mbps trung bình, đủ
+     phòng mất mảnh UDP); gửi ngay khi con trỏ đổi hình.
+   - `send_cursor_shape` giãn **1 ms giữa các mảnh** khi hình > 8 mảnh (80×80 ≈ 26 mảnh ≈ 26 ms cho
+     lần đổi hình) để không tạo cú sốc gói trên WiFi/cổng con trỏ.
+   - Thêm test `cursor_shape_80px_reassembles_from_port_one_datagrams`: gửi hình 80×80 qua UDP
+     localhost, ráp đủ 26 mảnh, kiểm nguyên byte BGRA + điểm nóng + cỡ.
+2. **Giảm gói vị trí TSC1 thừa (`spawn_cursor_sender`):**
+   - Trên cổng riêng chỉ gửi **1 bản** mỗi lần đổi vị trí/keepalive (mất 1 bản thì bản kế tiếp tới
+     sau 2 ms, lúc đứng yên keepalive 40 ms bù) — không gửi 2 bản trùng.
+   - Bản dự phòng sang cổng hình chỉ gửi lúc keepalive (40 ms) hoặc khi ẩn/hiện/đổi hình, không
+     gửi mỗi mẫu 2 ms. Tổng gói con trỏ khi rê nhanh giảm từ ~1.500 xuống ~500 gói nhỏ/giây.
+3. Bump phiên bản 0.2.76 (`Cargo.toml`, `Cargo.lock`, `crates/app/ui/index.html`).
+
+**Hệ quả / giới hạn trung thực:** đây là sửa lỗi đường truyền con trỏ đọc trực tiếp từ code và log;
+máy phát triển không có hai máy trong mạng thật nên không tự đo được cảm giác chuột. Nếu còn
+giật/lag sau v0.2.76, cần log cả hai máy để phân biệt tiếp giữa WiFi trễ/CPU máy nhận và đường
+điều khiển.
+
+**[CẦN NGƯỜI TEST]** trên hai máy thật, cập nhật **cả hai máy** lên v0.2.76:
+(a) Rê chuột qua lại liên tục ở máy chính (xem con trỏ máy phụ) và điều khiển từ máy phụ sang máy
+chính — cảm giác phải đều, không còn khựng nhịp ~4 lần/giây.
+(b) Con trỏ cỡ lớn 80 px/DPI 100–150%: đổi kiểu mũi tên/bàn tay/chữ I phải đúng cỡ, đúng hình.
+(c) Máy phụ đang dùng bản cũ hơn v0.2.75 vẫn nên được cập nhật để nhận TSC2 qua `port+1` (bản rất
+cũ chỉ nghe cổng hình vẫn có bản dự phòng 25 Hz + khi đổi hình).

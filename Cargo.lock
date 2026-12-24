@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-app"
-version = "0.2.75"
+version = "0.2.76"
 dependencies = [
  "serde_json",
  "sha2 0.11.3",
@@ -2785,18 +2785,18 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-discovery"
-version = "0.2.75"
+version = "0.2.76"
 
 [[package]]
 name = "twinscreen-netcore"
-version = "0.2.75"
+version = "0.2.76"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "twinscreen-platform"
-version = "0.2.75"
+version = "0.2.76"
 dependencies = [
  "openh264",
  "thiserror 2.0.21",
@@ -2805,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-proto"
-version = "0.2.75"
+version = "0.2.76"
 dependencies = [
  "proptest",
  "reed-solomon-erasure",
@@ -2814,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-secure"
-version = "0.2.75"
+version = "0.2.76"
 dependencies = [
  "aes-gcm",
  "hkdf 0.13.0",
@@ -2826,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "twinscreen-ui"
-version = "0.2.75"
+version = "0.2.76"
 
 [[package]]
 name = "typenum"
