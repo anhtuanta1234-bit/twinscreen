@@ -195,14 +195,15 @@ pub fn set_virtual_display_count(n: u32) -> Result<(), String> {
 /// thật sự có >= 2 nguồn hình hoạt động. Trước đây chỉ đặt một lần rồi tin là
 /// xong: nếu lúc đó màn hình ảo chưa sẵn sàng, Windows có thể giữ Clone/nhân
 /// bản nên máy phụ nhận đúng hình máy chính (trùng màn hình) thay vì màn hình
-/// mở rộng. Giờ thử lại tối đa ~3 giây, không đạt thì báo lỗi rõ ràng.
+/// mở rộng. Giờ thử lại tối đa ~5 giây, không đạt thì báo lỗi rõ ràng.
+/// KHÔNG dùng SDC_SAVE_TO_DATABASE: Windows trả ERROR_INVALID_PARAMETER (87)
+/// khi ghép cờ này với SDC_TOPOLOGY_* (đã thử thật trên máy dev), khiến app
+/// tưởng không Extend được.
 pub fn apply_extend_topology() -> Result<(), String> {
-    use windows::Win32::Devices::Display::{
-        SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SetDisplayConfig,
-    };
-    let flags = SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_SAVE_TO_DATABASE;
+    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_TOPOLOGY_EXTEND, SetDisplayConfig};
+    let flags = SDC_APPLY | SDC_TOPOLOGY_EXTEND;
     let mut last_code = 0;
-    for attempt in 0..12 {
+    for attempt in 0..20 {
         last_code = unsafe { SetDisplayConfig(None, None, flags) };
         if last_code == 0
             && let Ok(n) = active_display_source_count()
@@ -210,7 +211,7 @@ pub fn apply_extend_topology() -> Result<(), String> {
         {
             return Ok(());
         }
-        if attempt + 1 < 12 {
+        if attempt + 1 < 20 {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
@@ -230,12 +231,10 @@ pub fn apply_extend_topology() -> Result<(), String> {
 /// nên máy phụ thành trùng màn hình). Giữ màn hình ảo ở trạng thái gắn nhưng
 /// không hoạt động; lần kết nối sau chỉ cần bật lại Extend, không nạp lại driver.
 pub fn apply_internal_topology() -> Result<(), String> {
-    use windows::Win32::Devices::Display::{
-        SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig,
-    };
-    let flags = SDC_APPLY | SDC_TOPOLOGY_INTERNAL | SDC_SAVE_TO_DATABASE;
+    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig};
+    let flags = SDC_APPLY | SDC_TOPOLOGY_INTERNAL;
     let mut last_code = 0;
-    for attempt in 0..8 {
+    for attempt in 0..20 {
         last_code = unsafe { SetDisplayConfig(None, None, flags) };
         if last_code == 0
             && let Ok(n) = active_display_source_count()
@@ -243,8 +242,8 @@ pub fn apply_internal_topology() -> Result<(), String> {
         {
             return Ok(());
         }
-        if attempt + 1 < 8 {
-            std::thread::sleep(Duration::from_millis(150));
+        if attempt + 1 < 20 {
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
     let active = match active_display_source_count() {
@@ -331,6 +330,19 @@ mod tests {
         let n = super::active_display_source_count().expect("đọc được DisplayConfig");
         assert!(n >= 1, "phải có ít nhất 1 nguồn hình, nhận {n}");
         assert_eq!(super::extend_topology_active(), n >= 2);
+    }
+
+    /// Chẩn đoán thủ công trên máy có màn hình ảo đang bật (không chạy trong gate):
+    /// đặt Internal rồi Extend và kiểm chứng cả hai chiều bằng DisplayConfig thật.
+    #[test]
+    #[ignore = "đổi topology màn hình thật, chỉ chạy thủ công trên máy có màn hình ảo"]
+    fn topology_roundtrip_internal_extend_on_real_desktop() {
+        super::apply_internal_topology().expect("Internal phải đạt");
+        assert!(matches!(super::active_display_source_count(), Ok(n) if n <= 1));
+        super::apply_extend_topology().expect("Extend phải đạt");
+        assert!(super::extend_topology_active());
+        super::apply_internal_topology().expect("Internal lần cuối phải đạt");
+        assert!(matches!(super::active_display_source_count(), Ok(n) if n <= 1));
     }
 
     /// Mở rộng = >= 2 nguồn hình; nhân bản/chỉ màn hình PC = 1 nguồn.
