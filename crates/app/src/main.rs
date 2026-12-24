@@ -2420,14 +2420,22 @@ fn send_cursor_shape(sock: &UdpSocket, targets: &[String], shape_id: u32, img: &
         for t in targets {
             let _ = sock.send_to(&sp, t);
         }
+        // Con trỏ 80 px (hoặc lớn hơn ở DPI cao) là ~26 mảnh 1 KB: gửi dồn một
+        // hơi thành cụm gói làm nghẽn WiFi/cổng con trỏ đúng lúc người dùng
+        // đang kéo chuột. Giãn 1 ms mỗi mảnh (tối đa ~26–50 ms cho lần đổi hình)
+        // để cụm gói không còn là cú sốc.
+        if count > 8 && idx + 1 < count {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
 /// Luồng trích + gửi hình con trỏ. Trước đây việc này chạy ngay trong vòng lấy
 /// mẫu vị trí: mỗi lần con trỏ đổi hình (mũi tên ↔ I-beam ↔ mũi tên kéo cửa
-/// sổ) GDI mất vài ms làm vị trí đứng hình một nhịp; cứ 800 ms lại gửi lại
-/// hàng chục mảnh TSC2 cũng chặn đúng vòng đó. Giờ luồng này lo hết, vòng kia
-/// chỉ gửi đúng một gói 21 byte. Gửi lại mỗi 250 ms phòng mất mảnh UDP.
+/// sổ) GDI mất vài ms làm vị trí đứng hình một nhịp. Giờ luồng này lo hết,
+/// vòng kia chỉ gửi đúng một gói 25 byte. Gửi lại mỗi 2 giây phòng mất mảnh
+/// UDP — trước đây gửi lại mỗi 250 ms, con trỏ 80×80 là ~26 mảnh × 2 cổng ×
+/// 4 lần/giây (~1,6 Mbps gói 1 KB dồn cục) làm nghẽn WiFi và con trỏ giật.
 fn spawn_cursor_shape_worker(
     sock: UdpSocket,
     targets: Vec<String>,
@@ -2435,10 +2443,11 @@ fn spawn_cursor_shape_worker(
     let (tx, rx) = std::sync::mpsc::channel::<(u32, usize)>();
     std::thread::spawn(move || {
         use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HCURSOR, HICON};
+        let _timer = TimerGuard::new();
         let mut latest: Option<(u32, CursorImage)> = None;
         loop {
             let job = if latest.is_some() {
-                match rx.recv_timeout(Duration::from_millis(250)) {
+                match rx.recv_timeout(Duration::from_millis(2000)) {
                     Ok(j) => Some(j),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2502,10 +2511,19 @@ fn spawn_cursor_sender(
             None
         };
         // Trích/gửi hình con trỏ ở luồng riêng để không chặn việc lấy mẫu vị trí.
-        let shape_tx = sock
-            .try_clone()
-            .ok()
-            .map(|s| spawn_cursor_shape_worker(s, targets.clone()));
+        // Khi có cổng con trỏ riêng (port+1): gửi hình bằng socket riêng, chỉ tới
+        // port+1 — không bắn mảnh TSC2 vào cổng hình (đè lên gói video) và không
+        // gửi trùng sang cả hai cổng. Bản nhận từ v0.2.51+ đều nghe TSC2 ở port+1.
+        let shape_tx = if dedicated.is_some() {
+            UdpSocket::bind("0.0.0.0:0")
+                .ok()
+                .inspect(set_send_buffer)
+                .map(|s| spawn_cursor_shape_worker(s, vec![cursor_target.clone()]))
+        } else {
+            sock.try_clone()
+                .ok()
+                .map(|s| spawn_cursor_shape_worker(s, targets.clone()))
+        };
         // Hệ số phóng con trỏ của máy chính (DPI/96): gửi kèm để máy phụ vẽ con
         // trỏ to đúng như đang thấy ở máy chính, kể cả khi hai máy khác tỉ lệ DPI.
         let cursor_scale = {
@@ -2623,6 +2641,10 @@ fn spawn_cursor_sender(
             // đến lần nhích kế tiếp. Gửi tới cả cổng con trỏ riêng lẫn cổng
             // hình để bản nhận cũ (chỉ nghe cổng hình) vẫn chạy được.
             let keepalive = last_send_at.elapsed() >= Duration::from_millis(40);
+            let vis_or_shape_changed = match &last {
+                Some((_, _, lv, ls)) => *lv != vis || *ls != shape_id,
+                None => true,
+            };
             if changed || keepalive {
                 seq = seq.wrapping_add(1);
                 let mut cp = [0u8; 25];
@@ -2634,13 +2656,20 @@ fn spawn_cursor_sender(
                 cp[17..21].copy_from_slice(&cursor_scale.to_le_bytes());
                 cp[21..25].copy_from_slice(&seq.to_le_bytes());
                 if let Some(d) = &dedicated {
-                    // Gửi 2 bản liền nhau trên cổng con trỏ riêng: WiFi hay làm
-                    // mất 1 gói nhỏ, mất gói vị trí làm con trỏ khựng một nhịp.
-                    // Bản trùng cùng số thứ tự bị máy nhận lọc bỏ nên không nhảy.
+                    // Cổng con trỏ riêng: mỗi vị trí gửi đúng 1 bản (trước đây
+                    // gửi 2 bản + 1 bản sang cổng hình = 1.500 gói nhỏ/giây khi
+                    // rê nhanh, chiếm airtime WiFi và làm chính gói con trỏ trễ).
+                    // Mất 1 bản thì bản kế tiếp tới sau 2 ms, lúc đứng yên có
+                    // keepalive 40 ms bù.
                     let _ = d.send_to(&cp, &cursor_target);
-                    let _ = d.send_to(&cp, &cursor_target);
+                    // Bản dự phòng cho bản nhận rất cũ chỉ nghe cổng hình: chỉ gửi
+                    // lúc keepalive hoặc khi ẩn/hiện/đổi hình, không gửi mỗi mẫu.
+                    if keepalive || vis_or_shape_changed {
+                        let _ = sock.send_to(&cp, &target);
+                    }
+                } else {
+                    let _ = sock.send_to(&cp, &target);
                 }
-                let _ = sock.send_to(&cp, &target);
                 last = Some(cur);
                 last_send_at = std::time::Instant::now();
             }
@@ -4021,6 +4050,57 @@ mod link_tests {
         assert!(got.2);
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = thread.join();
+    }
+
+    /// Hình con trỏ 80 px (26 mảnh 1 KB) gửi qua cổng con trỏ phải ráp đủ và
+    /// giữ nguyên từng byte BGRA/điểm nóng — đây là hình gửi mỗi lần đổi kiểu
+    /// con trỏ, không được làm rơi mảnh hay đổi cỡ.
+    #[test]
+    fn cursor_shape_80px_reassembles_from_port_one_datagrams() {
+        let recv = UdpSocket::bind(("127.0.0.1", 0)).expect("bind cổng nhận thử");
+        recv.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("đặt hạn nhận");
+        let port = recv.local_addr().expect("địa chỉ nhận").port();
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("bind cổng gửi thử");
+        let img = CursorImage {
+            w: 80,
+            h: 80,
+            hx: 4,
+            hy: 5,
+            bgra: (0..80u32 * 80 * 4).map(|i| (i % 251) as u8).collect(),
+        };
+        send_cursor_shape(&sender, &[format!("127.0.0.1:{port}")], 77, &img);
+        let state: display::CursorState = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let shapes: display::CursorShapes =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let gate = CursorSeqGate::default();
+        let mut frags = ShapeFrags::new();
+        let mut buf = [0u8; 2048];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline
+            && shapes.lock().map(|m| !m.contains_key(&77)).unwrap_or(true)
+        {
+            match recv.recv(&mut buf) {
+                Ok(n) => {
+                    assert!(consume_cursor_datagram(
+                        &buf[..n],
+                        &state,
+                        &shapes,
+                        &mut frags,
+                        &gate
+                    ));
+                }
+                Err(_) => break,
+            }
+        }
+        let got = shapes
+            .lock()
+            .expect("khoá bảng hình")
+            .get(&77)
+            .cloned()
+            .expect("phải ráp đủ hình con trỏ 80x80");
+        assert_eq!((got.w, got.h, got.hx, got.hy), (80, 80, 4, 5));
+        assert_eq!(got.bgra.as_slice(), img.bgra.as_slice());
     }
 
     /// Mở/đóng phiên nghe hai lần liên tiếp: lần sau phải bind được cổng và thoát
