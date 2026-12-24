@@ -1399,7 +1399,7 @@ pub(crate) fn run_net_recv_on_socket(
     // cụm khung tới dồn dập nhưng không giữ khung cũ quá lâu làm tăng độ trễ
     // hiển thị; bộ giải mã GPU 1080p chỉ ~1,5 ms/khung nên hàng đợi luôn được
     // rút cạn ngay. (3 khung trước đây cho độ trễ hàng đợi tới 50 ms.)
-    const AU_QUEUE_MAX: usize = 2;
+    const AU_QUEUE_MAX: usize = 3;
     while deadline.is_none_or(|d| std::time::Instant::now() < d) {
         if display.closed.load(Ordering::Relaxed) {
             ended_reason = "đã đóng cửa sổ hình";
@@ -1505,11 +1505,11 @@ pub(crate) fn run_net_recv_on_socket(
                 prev_queue_drops = queue_drops;
             }
         }
-        // Hàng đợi giải mã tràn: xin máy chính phát IDR, tối đa 1 lần/giây.
-        // Không xin dồn dập 4 lần/giây như trước (gây bão IDR làm nghẽn thêm).
+        // Hàng đợi giải mã tràn: xin máy chính phát IDR, tối đa 1 lần/2 giây.
+        // Không xin dồn dập (gây bão IDR làm nghẽn thêm rồi lại tràn vòng lặp).
         if need_keyframe.load(Ordering::Relaxed)
             && let Some(p) = peer
-            && last_kf_request.elapsed() >= Duration::from_secs(1)
+            && last_kf_request.elapsed() >= Duration::from_secs(2)
         {
             let _ = sock.send_to(b"TKRQ", p);
             last_kf_request = std::time::Instant::now();
@@ -1913,15 +1913,24 @@ fn reg_dword_hkcu(subkey: &str, value: &str) -> Option<u32> {
 /// trỏ hệ thống theo `Control Panel\Cursors\CursorBaseSize` và tỉ lệ DPI, trong
 /// khi bitmap gốc `GetCursorInfo` vẫn chỉ 32×32. Bỏ qua giá trị vô lý; thiếu thì
 /// quay về `SM_CXCURSOR`.
-fn cursor_display_size() -> u32 {
-    let base = reg_dword_hkcu("Control Panel\\Cursors", "CursorBaseSize")
-        .filter(|v| (8..=512).contains(v))
-        .unwrap_or_else(|| unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(8) as u32);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+fn cursor_size_from(base_reg: Option<u32>, sm_cx: u32, dpi: u32) -> u32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
-    ((base as f64) * (dpi as f64) / 96.0)
-        .round()
-        .clamp(8.0, 512.0) as u32
+    match base_reg.filter(|v| (8..=512).contains(v)) {
+        // CursorBaseSize là cỡ logic; Windows phóng thêm theo DPI.
+        Some(base) => ((base as f64) * (dpi as f64) / 96.0)
+            .round()
+            .clamp(8.0, 512.0) as u32,
+        // Thiếu khoá: SM_CXCURSOR đã là pixel vật lý theo DPI hiện hành, không
+        // nhân DPI thêm lần nữa.
+        None => sm_cx.clamp(8, 512),
+    }
+}
+
+fn cursor_display_size() -> u32 {
+    let base = reg_dword_hkcu("Control Panel\\Cursors", "CursorBaseSize");
+    let sm_cx = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(8) as u32;
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    cursor_size_from(base, sm_cx, dpi)
 }
 
 /// Vẽ `HCURSOR` lên nền đặc `(B,G,R)` ở đúng cỡ hiển thị, trả ảnh BGRA
@@ -2343,6 +2352,7 @@ fn extract_cursor_image(
     }
     let hx = info.xHotspot;
     let hy = info.yHotspot;
+    let size = cursor_display_size();
     let direct =
         extract_cursor_direct(&info, raw_w, raw_h).filter(|(_, dw, dh)| *dw > 0 && *dh > 0);
     if !info.hbmMask.is_invalid() {
@@ -2352,20 +2362,28 @@ fn extract_cursor_image(
         let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(info.hbmColor) };
     }
     if let Some((bgra, dw, dh)) = direct {
-        let _ = unsafe { DestroyIcon(icon) };
-        return Some(CursorImage {
-            w: dw as u16,
-            h: dh as u16,
-            hx: hx.min(dw - 1) as u16,
-            hy: hy.min(dh - 1) as u16,
-            bgra,
-        });
+        // Ảnh gốc thường chỉ 32×32 bất kể Windows đang phóng con trỏ lớn
+        // (CursorBaseSize/DPI). Trước đây trả thẳng ảnh gốc nên máy phụ hiện
+        // con trỏ bé tí, không giống máy chính. Chỉ dùng ảnh gốc khi cỡ đã
+        // đúng cỡ hiển thị; còn lại để đường DrawIconEx bên dưới vẽ đúng cỡ
+        // (giữ nguyên màu/alpha, suy từ nền đen/trắng).
+        if dw == size && dh == size {
+            let _ = unsafe { DestroyIcon(icon) };
+            return Some(CursorImage {
+                w: dw as u16,
+                h: dh as u16,
+                hx: hx.min(dw - 1) as u16,
+                hy: hy.min(dh - 1) as u16,
+                bgra,
+            });
+        }
+        raw_w = raw_w.max(dw);
+        raw_h = raw_h.max(dh);
     }
     if raw_w == 0 || raw_h == 0 {
         raw_w = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(1) as u32;
         raw_h = unsafe { GetSystemMetrics(SM_CYCURSOR) }.max(1) as u32;
     }
-    let size = cursor_display_size();
     let black = render_cursor_on_color(hcursor, size, [0, 0, 0]);
     let white = render_cursor_on_color(hcursor, size, [255, 255, 255]);
     let _ = unsafe { DestroyIcon(icon) };
@@ -2802,11 +2820,19 @@ pub(crate) fn run_net_send_capture(
     // đúng chỗ đang tắc thay vì luôn đổ lỗi "kiểm tra IP/cổng/PIN/tường lửa".
     let tkrq_peer: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
-    // Phản hồi mới nhất từ máy nhận: (số thứ tự, số liệu). Vòng gửi đọc số thứ tự
-    // để chỉ xử lý mỗi phản hồi đúng một lần.
+    // Hàng đợi phản hồi từ máy nhận: (số liệu, lúc tới, số khung đã gửi lúc tới).
+    // Trước đây chỉ giữ phản hồi MỚI NHẤT nên khi vòng gửi bận, phản hồi bị ghi
+    // đè làm `interval_ms` dài hơn cửa sổ 250 ms của `frames_ok` -> tưởng mất
+    // cả khung oan và hạ bitrate về sàn dù mạng êm. Giờ xử lý lần lượt từng
+    // phản hồi, mỗi cái đúng khoảng thời gian của chính nó.
     let feedback_inbox: std::sync::Arc<
-        std::sync::Mutex<(u64, Option<twinscreen_netcore::RecvFeedback>)>,
-    > = std::sync::Arc::new(std::sync::Mutex::new((0, None)));
+        std::sync::Mutex<
+            std::collections::VecDeque<(twinscreen_netcore::RecvFeedback, std::time::Instant, u32)>,
+        >,
+    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    // Số khung đã gửi thật (đếm ở luồng gửi mạng) — ack thread chụp lại kèm
+    // phản hồi để tính đúng tốc độ gửi trong cửa sổ phản hồi.
+    let sent_frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     // Máy nhận đã gửi "TSST" (đóng cửa sổ hình hoặc bấm Dừng): dừng phiên gửi
     // ngay thay vì tiếp tục chụp/nén/gửi vào khoảng không.
     let peer_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2816,12 +2842,14 @@ pub(crate) fn run_net_send_capture(
         let tkrq_peer = std::sync::Arc::clone(&tkrq_peer);
         let feedback_inbox = std::sync::Arc::clone(&feedback_inbox);
         let peer_stopped = std::sync::Arc::clone(&peer_stopped);
+        let sent_frames = std::sync::Arc::clone(&sent_frames);
         if let Ok(ack_sock) = sock.try_clone() {
             std::thread::spawn(move || {
                 let _timer = TimerGuard::new();
                 let _ = ack_sock.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut buf = [0u8; 32];
-                // TKRQ tối đa 1 lần/giây kể cả khi máy nhận bản cũ gửi dồn dập.
+                // TKRQ tối đa 1 lần/2 giây kể cả khi máy nhận bản cũ gửi dồn dập:
+                // IDR 1080p là cụm gói lớn, xin dày gây bão gói làm nghẽn thêm.
                 let mut last_tkrq: Option<std::time::Instant> = None;
                 let mut last_fb_log = std::time::Instant::now() - Duration::from_secs(5);
                 while !cancel_ack.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2847,7 +2875,7 @@ pub(crate) fn run_net_send_capture(
                                 *p = Some(addr);
                             }
                             let accept =
-                                last_tkrq.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                                last_tkrq.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
                             if accept {
                                 last_tkrq = Some(std::time::Instant::now());
                                 force_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2856,9 +2884,13 @@ pub(crate) fn run_net_send_capture(
                         }
                         Ok((n, addr)) if n >= 4 && &buf[..4] == b"TSFB" => {
                             if let Some(fb) = twinscreen_netcore::decode_feedback(&buf[..n]) {
+                                let sent_now =
+                                    sent_frames.load(std::sync::atomic::Ordering::Relaxed);
                                 if let Ok(mut g) = feedback_inbox.lock() {
-                                    let seq = g.0.wrapping_add(1);
-                                    *g = (seq, Some(fb));
+                                    if g.len() >= 32 {
+                                        g.pop_front();
+                                    }
+                                    g.push_back((fb, std::time::Instant::now(), sent_now));
                                 }
                                 if last_fb_log.elapsed() >= Duration::from_secs(2) {
                                     last_fb_log = std::time::Instant::now();
@@ -2887,6 +2919,10 @@ pub(crate) fn run_net_send_capture(
     }
     // Bật màn hình ảo ở máy gửi để Win+P Extend trỏ vào đó, rồi chụp đầu ra cuối (màn hình ảo).
     let (driver_note, driver_ready) = if driver::count_attached_displays() >= 2 {
+        // Màn hình ảo có thể còn sót từ phiên trước (app bị tắt đột ngột):
+        // đánh dấu đang bật để lần Dừng/đóng app này chắc chắn gỡ nó và trả
+        // máy chính về 1 màn hình thay vì giữ nguyên Extend.
+        driver::mark_virtual_display_present();
         match driver::apply_extend_topology() {
             Ok(()) => ("màn hình ảo đã có sẵn + đã chuyển Extend".to_string(), true),
             Err(e) => (
@@ -2977,7 +3013,6 @@ pub(crate) fn run_net_send_capture(
     // nằm trong hàng đợi nội bộ của HwEncodeWorker tới hết vòng chụp kế tiếp
     // mới được gửi — cộng thêm 0–16 ms độ trễ cho mọi khung.
     let (pkt_q_tx, pkt_q_rx) = std::sync::mpsc::sync_channel::<EncodedPacket>(4);
-    let sent_frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let sent_packets = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let send_error: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -3102,7 +3137,6 @@ pub(crate) fn run_net_send_capture(
     let mut controller = twinscreen_netcore::AdaptiveController::new(
         twinscreen_netcore::AdaptiveConfig::for_quality(bitrate_bps, fps.max(1)),
     );
-    let mut last_feedback_seq: u64 = 0;
     let mut last_feedback_apply: Option<std::time::Instant> = None;
     // Số khung đã gửi thật tại lần phản hồi trước, để tính tốc độ gửi thực và
     // phát hiện khung mất sạch (không mảnh nào tới máy nhận).
@@ -3122,6 +3156,10 @@ pub(crate) fn run_net_send_capture(
     let mut win_captured: u32 = 0;
     let mut solid_sent = false;
     let mut no_ack_logged = false;
+    // IDR định kỳ mỗi 3 giây (thay vì 60 khung ~1 giây): keyframe 1080p là cụm
+    // gói lớn dễ gây tràn hàng đợi/nghẽn WiFi; 3 giây vẫn đủ lành chuỗi tham
+    // chiếu khi lỡ mất gói, còn TKRQ xử lý trường hợp hỏng hình ngay.
+    let mut last_keyframe_at = std::time::Instant::now() - Duration::from_secs(4);
     let send_started_at = std::time::Instant::now();
     while sent_count() < max_frames
         && !cancel.load(std::sync::atomic::Ordering::Relaxed)
@@ -3133,26 +3171,22 @@ pub(crate) fn run_net_send_capture(
         {
             return Err(e.clone());
         }
-        // Xử lý phản hồi mới nhất từ máy nhận (chỉ một lần cho mỗi phản hồi).
-        {
-            let incoming = feedback_inbox
+        // Xử lý lần lượt mọi phản hồi mới từ máy nhận (mỗi cái đúng cửa sổ
+        // thời gian của nó, không bị ghi đè khi vòng gửi bận).
+        let incoming: Vec<(twinscreen_netcore::RecvFeedback, std::time::Instant, u32)> =
+            feedback_inbox
                 .lock()
-                .ok()
-                .and_then(|g| if g.0 != last_feedback_seq { g.1 } else { None });
-            let seq_now = feedback_inbox.lock().map(|g| g.0).unwrap_or(0);
-            if incoming.is_some() {
-                last_feedback_seq = seq_now;
-            }
-            if let Some(fb) = incoming {
-                let now = std::time::Instant::now();
+                .map(|mut g| g.drain(..).collect())
+                .unwrap_or_default();
+        for (fb, arrived, sent_at_arrival) in incoming {
+            {
                 let had_prev = last_feedback_apply.is_some();
                 let interval_ms = last_feedback_apply
-                    .map(|t| now.duration_since(t).as_millis().clamp(1, 60_000) as u32)
+                    .map(|t| arrived.duration_since(t).as_millis().clamp(1, 60_000) as u32)
                     .unwrap_or(500);
-                last_feedback_apply = Some(now);
-                let sent_now = sent_frames.load(std::sync::atomic::Ordering::Relaxed);
-                let sent_delta = sent_now.saturating_sub(last_feedback_sent);
-                last_feedback_sent = sent_now;
+                last_feedback_apply = Some(arrived);
+                let sent_delta = sent_at_arrival.saturating_sub(last_feedback_sent);
+                last_feedback_sent = sent_at_arrival;
                 let sent_fps = had_prev.then(|| sent_delta as f32 * 1000.0 / interval_ms as f32);
                 let d = controller.on_feedback_rate(&fb, interval_ms, sent_fps);
                 if d.bitrate_changed {
@@ -3384,10 +3418,9 @@ pub(crate) fn run_net_send_capture(
             width: w,
             height: h,
             timestamp_100ns: 0,
-            // Keyframe mỗi 1 giây (60 khung @60fps): mất gói hay hình rác chỉ kéo dài
-            // tối đa ~1 giây thay vì 2 giây; máy nhận xin IDR gấp (TKRQ) thì phát ngay.
+            // IDR định kỳ 3 giây/lần; máy nhận xin IDR gấp (TKRQ) thì phát ngay.
             keyframe: force_keyframe.swap(false, std::sync::atomic::Ordering::Relaxed)
-                || sent_count().is_multiple_of(60),
+                || last_keyframe_at.elapsed() >= Duration::from_secs(3),
         };
         if hw_encoder.as_ref().is_some_and(|worker| !worker.alive()) {
             // Luồng nén phần cứng đã thoát (panic): khởi tạo lại cả hai bộ
@@ -3398,6 +3431,9 @@ pub(crate) fn run_net_send_capture(
             encoder = new_soft;
             nv12_buf = nv12;
             continue;
+        }
+        if meta.keyframe {
+            last_keyframe_at = std::time::Instant::now();
         }
         if let Some(worker) = &mut hw_encoder {
             // Chỉ đưa khung mới nhất vào bộ nén; khung đang chờ bị thay thế nếu
@@ -4260,5 +4296,22 @@ mod cursor_color_tests {
         assert_eq!(scale_hotspot(16, 32, 80), 40);
         assert_eq!(scale_hotspot(31, 32, 80), 78);
         assert_eq!(scale_hotspot(999, 32, 80), 79);
+    }
+
+    #[test]
+    fn cursor_size_matches_main_display_size_settings() {
+        use super::cursor_size_from;
+        // Windows 11 CursorBaseSize=80 (cữ lớn) ở 100% DPI -> đúng 80 px, không
+        // phải ảnh gốc 32 px.
+        assert_eq!(cursor_size_from(Some(80), 32, 96), 80);
+        // Cùng cỡ nhưng màn hình 150% -> 120 px.
+        assert_eq!(cursor_size_from(Some(80), 32, 144), 120);
+        // Cỡ mặc định 32 ở 125% -> 40 px.
+        assert_eq!(cursor_size_from(Some(32), 32, 120), 40);
+        // Thiếu khoá registry: SM_CXCURSOR đã là pixel vật lý, không nhân DPI nữa.
+        assert_eq!(cursor_size_from(None, 48, 144), 48);
+        // Giá trị rác bị bỏ qua, quay về SM_CXCURSOR.
+        assert_eq!(cursor_size_from(Some(0), 32, 144), 32);
+        assert_eq!(cursor_size_from(Some(9999), 40, 144), 40);
     }
 }

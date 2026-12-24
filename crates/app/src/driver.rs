@@ -31,6 +31,47 @@ fn virtual_display_enabled_after(n: u32, current: bool) -> bool {
     }
 }
 
+/// Nhận diện tên/ID thiết bị màn hình ảo MttVDD (Virtual Display Driver).
+/// Hàm thuần để test: tên adapter do driver MttVDD đăng ký là
+/// "Virtual Display Driver" (ID có thể chứa `MttVDD`), tránh nhận nhầm các
+/// adapter ảo khác của ứng dụng khác (vd MuMuPlayer).
+fn is_virtual_display_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.contains("mttvdd") || l.contains("virtual display driver")
+}
+
+/// Có adapter màn hình ảo MttVDD đang GẮN vào desktop ngay lúc này không
+/// (kể cả khi ứng dụng vừa khởi động lại và chưa kịp bật nó trong phiên này).
+pub fn virtual_display_attached() -> bool {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    let mut dev = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    for i in 0..32u32 {
+        if !unsafe { EnumDisplayDevicesW(None, i, &mut dev, 0) }.as_bool() {
+            break;
+        }
+        if dev.StateFlags & 1 == 0 {
+            continue;
+        }
+        let string = String::from_utf16_lossy(&dev.DeviceString);
+        let id = String::from_utf16_lossy(&dev.DeviceID);
+        if is_virtual_display_name(&string) || is_virtual_display_name(&id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Đánh dấu màn hình ảo đang bật khi phát hiện nó đã gắn sẵn (vd. phiên
+/// trước bị tắt đột ngột): để lần dừng/đóng app sau chắc chắn gọi gỡ.
+pub fn mark_virtual_display_present() {
+    if virtual_display_attached() {
+        VIRTUAL_DISPLAY_ENABLED.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Ghi lại trạng thái màn hình ảo theo lệnh SETDISPLAYCOUNT `n`.
 fn note_virtual_display_count(n: u32) {
     let current = VIRTUAL_DISPLAY_ENABLED.load(Ordering::Relaxed);
@@ -114,7 +155,11 @@ pub fn restore_single_display() -> Result<bool, String> {
     };
     // Đặt cờ về chưa bật trước để lệnh gỡ bên dưới không bị coi là còn bật;
     // nhờ vậy hai lần gọi song song chỉ một lần thực sự gỡ màn hình ảo.
-    if !VIRTUAL_DISPLAY_ENABLED.swap(false, Ordering::SeqCst) {
+    // Ngoài cờ còn dò thẳng adapter MttVDD đang gắn: trước đây nhánh "màn hình
+    // ảo đã có sẵn" khi bắt đầu phiên không bật cờ, nên bấm Dừng cờ vẫn false
+    // và màn hình ảo/Extend không bao giờ được gỡ.
+    let flagged = VIRTUAL_DISPLAY_ENABLED.swap(false, Ordering::SeqCst);
+    if !flagged && !virtual_display_attached() {
         return Ok(false);
     }
     let mut remove_err = None;
@@ -181,7 +226,18 @@ pub fn count_attached_displays() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::virtual_display_enabled_after;
+    use super::{is_virtual_display_name, virtual_display_enabled_after};
+
+    #[test]
+    fn virtual_display_name_matches_mttvdd_not_other_virtual_adapters() {
+        assert!(is_virtual_display_name("Virtual Display Driver"));
+        assert!(is_virtual_display_name("Root\\MttVDD"));
+        assert!(is_virtual_display_name("MTTVDD"));
+        assert!(!is_virtual_display_name(
+            "MuMuPlayer Virtual Display Adapter"
+        ));
+        assert!(!is_virtual_display_name("Intel(R) Iris(R) Xe Graphics"));
+    }
 
     /// Lệnh SETDISPLAYCOUNT 1 bật cờ, 0 tắt cờ (để lần dừng sau biết cần gỡ),
     /// giá trị khác giữ nguyên trạng thái.
