@@ -94,6 +94,25 @@ fn push_bounded_au<T>(q: &mut std::collections::VecDeque<T>, item: T, max: usize
     dropped
 }
 
+/// Giữ bản sao khung hình MỚI NHẤT đã gửi để phát lại khi màn hình đứng yên.
+/// Phải cập nhật ở mọi khung thật (không phải chỉ mỗi 2 giây): trước đây
+/// `last_nv12` chỉ được chụp lại khi đã quá 2 giây từ khung trước, mà lúc
+/// đang gửi liên tục thì khoảng cách giữa hai khung chỉ ~16 ms, nên nó đứng
+/// yên ở khung ĐẦU TIÊN của phiên (thường là khung đen lúc màn hình ảo vừa
+/// bật Extend). Khi chuột rời màn hình ảo, desktop đứng yên và máy chính phát
+/// lại đúng khung đen cũ đó mỗi 2 giây → máy phụ tối/đen cho tới khi chuột
+/// quay lại màn hình mở rộng làm có khung mới. Tái dùng dung lượng Vec để
+/// không phải cấp phát lại mỗi khung.
+fn remember_last_frame(slot: &mut Option<Vec<u8>>, nv12: &[u8]) {
+    match slot {
+        Some(prev) => {
+            prev.clear();
+            prev.extend_from_slice(nv12);
+        }
+        None => *slot = Some(nv12.to_vec()),
+    }
+}
+
 fn result_store() -> &'static Mutex<String> {
     RESULT_TEXT.get_or_init(|| Mutex::new(String::new()))
 }
@@ -3289,6 +3308,7 @@ pub(crate) fn run_net_send_capture(
                             h = nh_out;
                             last_nv12 = None;
                             nv12_buf.clear();
+                            solid_sent = false;
                         }
                     }
                     let (nox, noy) = c.origin();
@@ -3368,7 +3388,12 @@ pub(crate) fn run_net_send_capture(
                     (None, _) => Err("TS-CAP-008 capture vừa mất".to_string()),
                 };
                 match read {
-                    Ok(v) => v,
+                    Ok(v) => {
+                        // Đã có khung thật: nếu lần sau mất capture quá 8 giây
+                        // thì lại được phép phát khung nền tạm.
+                        solid_sent = false;
+                        v
+                    }
                     Err(e) => {
                         // Thiết bị D3D bị gỡ/đặt lại giữa chừng: tạo lại capture
                         // thay vì kết thúc cả phiên.
@@ -3418,11 +3443,10 @@ pub(crate) fn run_net_send_capture(
                 }
             }
         };
-        // Chỉ giữ bản sao khung tĩnh tối đa mỗi 2 giây (để phát lại khi màn hình
-        // đứng yên): tránh sao chép ~3MB cho từng khung hình 60fps.
-        if last_nv12.is_none() || last_sent_at.elapsed() >= Duration::from_secs(2) {
-            last_nv12 = Some(nv12.clone());
-        }
+        // Luôn giữ bản sao khung thật GẦN NHẤT (xem `remember_last_frame`):
+        // khung phát lại lúc màn hình đứng yên phải đúng là khung vừa gửi,
+        // không được là khung đen cũ từ đầu phiên.
+        remember_last_frame(&mut last_nv12, &nv12);
         last_sent_at = std::time::Instant::now();
         let meta = FrameMeta {
             cursor_x: 0,
@@ -4105,6 +4129,27 @@ mod link_tests {
                 "vòng {round} thoát quá chậm"
             );
         }
+    }
+
+    #[test]
+    fn remember_last_frame_replaces_stale_frame_every_time() {
+        // Khung đầu tiên (đen) rồi khung sáng tới ngay sau đó (chưa tới 2 giây):
+        // bản lưu phải là khung sáng mới nhất, không kẹt ở khung đen đầu phiên.
+        let mut slot = None;
+        remember_last_frame(&mut slot, &[0u8; 16]);
+        assert_eq!(slot.as_deref(), Some(&[0u8; 16][..]));
+        remember_last_frame(&mut slot, &[200u8; 16]);
+        assert_eq!(slot.as_deref(), Some(&[200u8; 16][..]));
+        // Giữ bản sao độc lập với bộ đệm nguồn bị ghi đè sau đó.
+        let mut src = vec![7u8; 16];
+        remember_last_frame(&mut slot, &src);
+        src.fill(1);
+        assert_eq!(slot.as_deref(), Some(&[7u8; 16][..]));
+        // Cùng dung lượng thì tái dùng bộ đệm cũ.
+        let cap_before = slot.as_ref().map(Vec::capacity).unwrap_or(0);
+        remember_last_frame(&mut slot, &[9u8; 16]);
+        assert_eq!(slot.as_deref(), Some(&[9u8; 16][..]));
+        assert_eq!(slot.as_ref().map(Vec::capacity), Some(cap_before));
     }
 
     #[test]
