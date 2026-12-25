@@ -3,8 +3,9 @@
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -13,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Interface;
 
-use crate::pipeline::Nv12Reader;
+use crate::pipeline::{BgraToNv12Gpu, Nv12Reader};
 use crate::traits::{
     BackendError, BackendResult, CaptureBackend, FrameMeta, FramePayload, VideoFrame,
 };
@@ -60,6 +61,10 @@ pub struct DxgiCapture {
     origin_x: i32,
     origin_y: i32,
     nv12_reader: Nv12Reader,
+    /// Đường GPU BGRA -> NV12 (+scale) cho máy chính. `None` khi chưa dựng;
+    /// `nv12_gpu_broken` bật khi driver không nhận để khỏi thử lại mỗi khung.
+    nv12_gpu: Option<BgraToNv12Gpu>,
+    nv12_gpu_broken: bool,
     /// Texture đích dùng lại giữa các khung: trước đây mỗi khung lại gọi
     /// `CreateTexture2D` (cấp phát GPU mới) rồi mới copy, tốn thêm thời gian
     /// và tạo rác GPU đều đặn. `(texture, (rộng, cao, định dạng))`.
@@ -198,6 +203,8 @@ impl DxgiCapture {
             origin_x,
             origin_y,
             nv12_reader: Nv12Reader::new(),
+            nv12_gpu: None,
+            nv12_gpu_broken: false,
             owned: None,
         })
     }
@@ -213,6 +220,69 @@ impl DxgiCapture {
             .read_into(&self.device, &self.context, texture, out)
     }
 
+    /// Thử đọc texture GPU sang NV12 (và scale nếu `out_w/out_h` khác cỡ chụp)
+    /// bằng GPU máy chính. Trả `Ok(None)` khi driver không nhận đường GPU để
+    /// người gọi quay về đường CPU; lỗi GPU giữa chừng cũng lùi về CPU một lần
+    /// rồi thôi (không làm rớt khung).
+    pub fn read_nv12_gpu_into(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        out_w: u32,
+        out_h: u32,
+        out: &mut Vec<u8>,
+    ) -> BackendResult<Option<(u32, u32)>> {
+        if self.nv12_gpu_broken {
+            return Ok(None);
+        }
+        // Chỉ dùng GPU khi cần đổi cỡ (vd 1080p -> 720p của hồ sơ "Tiết kiệm
+        // máy chính"): đo bản release trên Iris Xe thấy đường GPU cùng cỡ
+        // 1080p chậm hơn đường CPU (7,3 so với 6,3 ms/khung), còn khi scale
+        // thì GPU nhanh hơn hẳn vì không phải đọc BGRA 8,3 MB và scale CPU.
+        // Cùng cỡ để đường CPU `Nv12Reader` (AVX2) làm như cũ.
+        if out_w == self.width && out_h == self.height {
+            return Ok(None);
+        }
+        let want_in = (self.width, self.height);
+        let stale = match &self.nv12_gpu {
+            Some(g) => {
+                g.in_size() != want_in
+                    || g.out_size() != (out_w, out_h)
+                    || !g.matches_source(texture)
+            }
+            None => true,
+        };
+        if stale {
+            match BgraToNv12Gpu::new(
+                &self.device,
+                &self.context,
+                texture,
+                self.width,
+                self.height,
+                out_w,
+                out_h,
+            ) {
+                Ok(g) => self.nv12_gpu = Some(g),
+                Err(e) => {
+                    cap_log(&format!("duong GPU BGRA->NV12 khong dung duoc: {e}"));
+                    self.nv12_gpu_broken = true;
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(g) = &mut self.nv12_gpu else {
+            return Ok(None);
+        };
+        match g.convert(&self.context, out) {
+            Ok(dims) => Ok(Some(dims)),
+            Err(e) => {
+                cap_log(&format!("duong GPU BGRA->NV12 loi - chuyen ve CPU: {e}"));
+                self.nv12_gpu = None;
+                self.nv12_gpu_broken = true;
+                Ok(None)
+            }
+        }
+    }
+
     /// Sao chép khung đang giữ sang texture riêng để `ReleaseFrame()` được gọi
     /// ngay (không giữ khóa của Desktop Duplication). Texture đích được dùng
     /// lại giữa các khung cùng kích thước/định dạng.
@@ -226,7 +296,9 @@ impl DxgiCapture {
         let reuse = self.owned.as_ref().is_some_and(|(_, k)| *k == key);
         if !reuse {
             desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = Default::default();
+            // Cờ render target để texture này làm được đầu vào của
+            // ID3D11VideoProcessor (đường GPU BGRA -> NV12 của máy chính).
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
             desc.CPUAccessFlags = Default::default();
             desc.MiscFlags = Default::default();
             desc.MipLevels = 1;

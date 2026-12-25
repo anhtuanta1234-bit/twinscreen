@@ -5,10 +5,24 @@
 
 use std::time::Instant;
 
+use windows::Win32::Foundation::TRUE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::core::Interface;
 
 use crate::capture::DxgiCapture;
 use crate::decode::MfH264Decoder;
@@ -548,6 +562,300 @@ unsafe fn y_row_sse2(src: *const u8, dst: *mut u8, w: usize) {
     if col < w {
         unsafe { y_row_scalar(src.add(col * 4), dst.add(col), w - col) };
     }
+}
+
+/// Đổi màu (và scale nếu cần) BGRA -> NV12 bằng GPU máy chính qua
+/// `ID3D11VideoProcessor`, rồi chỉ đọc NV12 về CPU.
+///
+/// Trước đây máy chính phải đọc toàn bộ BGRA 8,3 MB (1080p) về CPU rồi chuyển
+/// đổi từng điểm ảnh bằng AVX2. Với hồ sơ nhỏ hơn còn tệ hơn: đọc đủ BGRA
+/// 1080p, scale bằng CPU rồi mới đổi màu. Nay GPU làm cả đổi màu lẫn scale còn
+/// CPU chỉ copy NV12 (3,1 MB ở 1080p, 1,38 MB ở 720p) vào bộ đệm gửi encoder.
+/// Driver không nhận đường GPU thì `DxgiCapture` tự quay về đường CPU cũ.
+pub struct BgraToNv12Gpu {
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    /// Texture BGRA nguồn (do capture sở hữu) — tạo input view trực tiếp trên
+    /// nó để khỏi phải chép thêm 8,3 MB BGRA trên GPU mỗi khung.
+    src_tex: ID3D11Texture2D,
+    processor: ID3D11VideoProcessor,
+    in_view: ID3D11VideoProcessorInputView,
+    out_view: ID3D11VideoProcessorOutputView,
+    out_tex: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+}
+
+impl BgraToNv12Gpu {
+    pub fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> BackendResult<Self> {
+        if in_w < 2
+            || in_h < 2
+            || out_w < 2
+            || out_h < 2
+            || !out_w.is_multiple_of(2)
+            || !out_h.is_multiple_of(2)
+        {
+            return Err(BackendError::Message(
+                "TS-PIPE-030 cỡ hình không hợp lệ cho đường GPU".into(),
+            ));
+        }
+        let video_device: ID3D11VideoDevice = device
+            .cast()
+            .map_err(|e| BackendError::Message(format!("TS-PIPE-031 video device: {e}")))?;
+        let video_context: ID3D11VideoContext = context
+            .cast()
+            .map_err(|e| BackendError::Message(format!("TS-PIPE-032 video context: {e}")))?;
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: in_w,
+            InputHeight: in_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: out_w,
+            OutputHeight: out_h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumr =
+            unsafe { video_device.CreateVideoProcessorEnumerator(&content) }.map_err(|e| {
+                BackendError::Message(format!("TS-PIPE-033 video processor enumerator: {e}"))
+            })?;
+        let bgra_support =
+            unsafe { enumr.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM) }.unwrap_or(0);
+        let nv12_support =
+            unsafe { enumr.CheckVideoProcessorFormat(DXGI_FORMAT_NV12) }.unwrap_or(0);
+        if bgra_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0
+            || nv12_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0
+        {
+            return Err(BackendError::Message(
+                "TS-PIPE-034 video processor không nhận BGRA -> NV12".into(),
+            ));
+        }
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumr, 0) }
+            .map_err(|e| BackendError::Message(format!("TS-PIPE-035 CreateVideoProcessor: {e}")))?;
+        // Video processor yêu cầu texture đầu vào có cờ render target; capture
+        // tạo texture `owned` với cờ này để dùng thẳng làm đầu vào.
+        let out_tex = create_tex(
+            device,
+            out_w,
+            out_h,
+            DXGI_FORMAT_NV12,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        )?;
+        let staging = create_tex(
+            device,
+            out_w,
+            out_h,
+            DXGI_FORMAT_NV12,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
+        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+        unsafe {
+            video_device.CreateVideoProcessorInputView(src, &enumr, &in_desc, Some(&mut in_view))
+        }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-036 input view: {e}")))?;
+        let in_view = in_view
+            .ok_or_else(|| BackendError::Message("TS-PIPE-036 missing input view".into()))?;
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+        unsafe {
+            video_device.CreateVideoProcessorOutputView(
+                &out_tex,
+                &enumr,
+                &out_desc,
+                Some(&mut out_view),
+            )
+        }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-037 output view: {e}")))?;
+        let out_view = out_view
+            .ok_or_else(|| BackendError::Message("TS-PIPE-037 missing output view".into()))?;
+        // BGRA vào là RGB đầy đủ 0..255; NV12 ra là YCbCr BT.601 dải giới hạn
+        // 16..235, đúng công thức CPU cũ (66/129/25/+16, 112/-74/-38, ...) để
+        // màu không lệch so với trước. Bitfield: Usage bit0, RGB_Range bit1,
+        // YCbCr_Matrix bit2, Nominal_Range bit4..5 (1 = 16..235, 2 = 0..255).
+        let in_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: 2 << 4, // RGB full range 0..255
+        };
+        let out_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: 1 << 4, // YCbCr BT.601 limited 16..235
+        };
+        unsafe {
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_color);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_color);
+        }
+        Ok(Self {
+            video_device,
+            video_context,
+            src_tex: src.clone(),
+            processor,
+            in_view,
+            out_view,
+            out_tex,
+            staging,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+        })
+    }
+
+    pub fn in_size(&self) -> (u32, u32) {
+        (self.in_w, self.in_h)
+    }
+
+    pub fn out_size(&self) -> (u32, u32) {
+        (self.out_w, self.out_h)
+    }
+
+    pub fn matches_source(&self, src: &ID3D11Texture2D) -> bool {
+        self.src_tex == *src
+    }
+
+    /// Đổi màu texture BGRA nguồn sang NV12 và ghi vào `out` (không cấp phát lại
+    /// dung lượng cũ). Chỉ dùng lại được cho cùng texture/cỡ đã dựng.
+    pub fn convert(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        out: &mut Vec<u8>,
+    ) -> BackendResult<(u32, u32)> {
+        let _ = &self.video_device;
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: TRUE,
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: core::mem::ManuallyDrop::new(Some(self.in_view.clone())),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: core::mem::ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        };
+        unsafe {
+            self.video_context
+                .VideoProcessorBlt(&self.processor, &self.out_view, 0, &[stream])
+        }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-038 VideoProcessorBlt: {e}")))?;
+        unsafe { context.CopyResource(&self.staging, &self.out_tex) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(|e| BackendError::Message(format!("TS-PIPE-039 map NV12: {e}")))?;
+        let w = self.out_w as usize;
+        let h = self.out_h as usize;
+        let pitch = mapped.RowPitch as usize;
+        let need = w * h * 3 / 2;
+        out.clear();
+        out.resize(need, 0);
+        let (y_dst, uv_dst) = out.split_at_mut(w * h);
+        if pitch >= w {
+            let src_y = mapped.pData as *const u8;
+            let src_uv = unsafe { src_y.add(pitch * h) };
+            if pitch == w {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_y, y_dst.as_mut_ptr(), w * h);
+                    std::ptr::copy_nonoverlapping(src_uv, uv_dst.as_mut_ptr(), w * (h / 2));
+                }
+            } else {
+                for row in 0..h {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_y.add(row * pitch),
+                            y_dst.as_mut_ptr().add(row * w),
+                            w,
+                        );
+                    }
+                }
+                for row in 0..(h / 2) {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_uv.add(row * pitch),
+                            uv_dst.as_mut_ptr().add(row * w),
+                            w,
+                        );
+                    }
+                }
+            }
+        }
+        unsafe { context.Unmap(&self.staging, 0) };
+        if pitch < w {
+            return Err(BackendError::Message(format!(
+                "TS-PIPE-040 RowPitch NV12 quá nhỏ: {pitch} < {w}"
+            )));
+        }
+        Ok((self.out_w, self.out_h))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_tex(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE,
+    bind: u32,
+    cpu_access: u32,
+) -> BackendResult<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: usage,
+        BindFlags: bind,
+        CPUAccessFlags: cpu_access,
+        MiscFlags: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .map_err(|e| BackendError::Message(format!("TS-PIPE-041 CreateTexture2D: {e}")))?;
+    tex.ok_or_else(|| BackendError::Message("TS-PIPE-041 missing texture".into()))
 }
 
 /// Đọc texture GPU sang NV12, giữ lại texture staging giữa các khung.
@@ -1597,5 +1905,199 @@ mod openh264_spike {
                 packets.len()
             );
         }
+    }
+
+    /// Đo thật đường BGRA -> NV12 1080p của máy chính: GPU + đọc NV12 về so
+    /// với đường CPU cũ (đọc BGRA 8,3 MB + chuyển màu AVX2). Chạy tay:
+    /// `cargo test -p twinscreen-platform bench_bgra_to_nv12 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "bench: BGRA->NV12 1080p tren GPU may chinh"]
+    fn bench_bgra_to_nv12_gpu_1080p() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .expect("D3D11 device");
+        let device = device.expect("device");
+        let context = context.expect("context");
+        let (w, h) = (1920u32, 1080u32);
+        let bgra = vec![96u8; (w * h * 4) as usize];
+        let tex = create_tex(
+            &device,
+            w,
+            h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        )
+        .expect("tex");
+        unsafe { context.UpdateSubresource(&tex, 0, None, bgra.as_ptr().cast(), w * 4, 0) };
+        // Đường CPU cũ (đọc BGRA 8,3 MB + AVX2).
+        let mut old_reader = Nv12Reader::new();
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            old_reader
+                .read_into(&device, &context, &tex, &mut out)
+                .expect("cpu read");
+        }
+        let n = 30u32;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            old_reader
+                .read_into(&device, &context, &tex, &mut out)
+                .expect("cpu read");
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        // Đường GPU mới: 1080p và 720p.
+        for (ow, oh) in [(1920u32, 1080u32), (1280u32, 720u32)] {
+            let mut conv =
+                BgraToNv12Gpu::new(&device, &context, &tex, w, h, ow, oh).expect("gpu conv");
+            let mut out_gpu = Vec::new();
+            for _ in 0..5 {
+                conv.convert(&context, &mut out_gpu).expect("gpu");
+            }
+            let t1 = Instant::now();
+            for _ in 0..n {
+                conv.convert(&context, &mut out_gpu).expect("gpu");
+            }
+            let gpu_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+            eprintln!(
+                "BENCH BGRA->NV12 {ow}x{oh}: CPU cu {old_ms:.2} ms/khung, GPU moi {gpu_ms:.2} ms/khung"
+            );
+        }
+    }
+
+    /// Đường GPU BGRA -> NV12 của máy chính phải cho màu khớp công thức CPU
+    /// (BT.601 dải giới hạn) và scale được khi cỡ ra khác cỡ chụp. Máy không có
+    /// video processor thì bỏ qua (đường CPU là dự phòng).
+    #[test]
+    fn gpu_bgra_to_nv12_matches_cpu_reference() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        if created.is_err() {
+            eprintln!("bỏ qua: không tạo được thiết bị D3D11");
+            return;
+        }
+        let device = device.expect("device");
+        let context = context.expect("context");
+        let (w, h) = (96u32, 32u32);
+        // 6 mảng màu BGRA rộng 16 điểm ảnh: đen, trắng, xanh dương, xanh lá, đỏ, xám.
+        let patches: [[u8; 4]; 6] = [
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [128, 128, 128, 255],
+        ];
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let p = patches[((x / 16) as usize) % patches.len()];
+                let i = ((y * w + x) * 4) as usize;
+                bgra[i..i + 4].copy_from_slice(&p);
+            }
+        }
+        let tex = create_tex(
+            &device,
+            w,
+            h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        )
+        .expect("tex");
+        unsafe { context.UpdateSubresource(&tex, 0, None, bgra.as_ptr().cast(), w * 4, 0) };
+        let mut gpu = match BgraToNv12Gpu::new(&device, &context, &tex, w, h, w, h) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("bỏ qua: {e}");
+                return;
+            }
+        };
+        let mut got = Vec::new();
+        gpu.convert(&context, &mut got).expect("convert");
+        let mut want = vec![0u8; (w * h * 3 / 2) as usize];
+        unsafe {
+            bgra_pitch_to_nv12_into(
+                bgra.as_ptr(),
+                (w * 4) as usize,
+                w as usize,
+                h as usize,
+                &mut want,
+            );
+        }
+        assert_eq!(got.len(), want.len());
+        let mut max_diff = 0i32;
+        for x in (8..w).step_by(16) {
+            let y = 8u32;
+            let yi = (y * w + x) as usize;
+            let uvi = (w * h + (y / 2) * w + x) as usize;
+            let d_y = (got[yi] as i32 - want[yi] as i32).abs();
+            let d_u = (got[uvi] as i32 - want[uvi] as i32).abs();
+            let d_v = (got[uvi + 1] as i32 - want[uvi + 1] as i32).abs();
+            max_diff = max_diff.max(d_y).max(d_u).max(d_v);
+            eprintln!(
+                "x={x} gpu=({},{},{}) cpu=({},{},{})",
+                got[yi],
+                got[uvi],
+                got[uvi + 1],
+                want[yi],
+                want[uvi],
+                want[uvi + 1]
+            );
+        }
+        assert!(
+            max_diff <= 6,
+            "GPU BGRA->NV12 lệch CPU quá 6 đơn vị: max_diff={max_diff}"
+        );
+        // Scale 96x32 -> 48x16 (giống 1080p -> 720p): đúng cỡ và ô trắng vẫn trắng.
+        let mut gpu_scaled =
+            BgraToNv12Gpu::new(&device, &context, &tex, w, h, 48, 16).expect("scaled converter");
+        let mut got_scaled = Vec::new();
+        gpu_scaled
+            .convert(&context, &mut got_scaled)
+            .expect("scaled convert");
+        assert_eq!(got_scaled.len(), (48 * 16 * 3 / 2) as usize);
+        // Ô trắng (x gốc 16..32) thành x 8..16, giữa ô là (12, 8) trong 48x16.
+        let white_y = got_scaled[(8 * 48 + 12) as usize];
+        assert!(
+            (white_y as i32 - 235).abs() <= 6,
+            "ô trắng sau scale phải ~235, được {white_y}"
+        );
     }
 }

@@ -2826,6 +2826,84 @@ fn load_cap_decision(
     None
 }
 
+/// Đọc thời gian CPU cộng dồn toàn máy: (idle, kernel, user). Kernel đã gồm
+/// cả thời gian rảnh nên `busy = (kernel + user - idle) / (kernel + user)`.
+fn read_system_times() -> Option<(u64, u64, u64)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetSystemTimes;
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+    let f = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    Some((f(idle), f(kernel), f(user)))
+}
+
+/// Tỉ lệ CPU toàn máy đang bận trong khoảng giữa hai lần đọc (0..1).
+fn system_busy_ratio(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> Option<f32> {
+    let d_idle = cur.0.saturating_sub(prev.0);
+    let d_kernel = cur.1.saturating_sub(prev.1);
+    let d_user = cur.2.saturating_sub(prev.2);
+    let total = d_kernel.saturating_add(d_user);
+    if total == 0 {
+        return None;
+    }
+    let busy = total.saturating_sub(d_idle);
+    Some((busy as f32 / total as f32).clamp(0.0, 1.0))
+}
+
+/// Tự hạ trần nhịp gửi khi CPU toàn máy chính bận vì việc khác (mở nhiều
+/// tab, biên dịch, video...), rồi nâng lại khi rảnh — có trễ để không nhấp nhô.
+///
+/// Không bao giờ hạ dưới 30 fps (đủ mượt để dùng tiếp) và không đụng vào hồ sơ
+/// vốn đã ≤ 30 fps ("Tiết kiệm máy chính"). Hai mẫu liên tiếp (mỗi mẫu lấy ở
+/// cửa sổ thống kê ~2 giây) ≥ 75% mới hạ; ba mẫu liên tiếp ≤ 50% mới nâng.
+struct CpuPressureCap {
+    high: u8,
+    low: u8,
+    capped: bool,
+}
+
+impl CpuPressureCap {
+    fn new() -> Self {
+        Self {
+            high: 0,
+            low: 0,
+            capped: false,
+        }
+    }
+
+    /// Trả `Some(trần mới)` khi cần đổi, `None` khi giữ nguyên.
+    fn observe(&mut self, busy: Option<f32>, base_fps: u32) -> Option<u32> {
+        if base_fps <= 30 {
+            self.high = 0;
+            self.low = 0;
+            self.capped = false;
+            return None;
+        }
+        let b = busy?;
+        if b >= 0.75 {
+            self.high = self.high.saturating_add(1);
+            self.low = 0;
+            if !self.capped && self.high >= 2 {
+                self.capped = true;
+                return Some(30);
+            }
+        } else if b <= 0.50 {
+            self.low = self.low.saturating_add(1);
+            self.high = 0;
+            if self.capped && self.low >= 3 {
+                self.capped = false;
+                return Some(base_fps);
+            }
+        } else {
+            self.high = 0;
+            self.low = 0;
+        }
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_net_send_capture(
     target: &str,
@@ -3178,6 +3256,11 @@ pub(crate) fn run_net_send_capture(
     // Giới hạn nhịp do máy chính quá tải (bên dưới); nhịp thật là min với điều
     // tiết theo phản hồi máy nhận.
     let mut load_fps_cap = fps.max(1);
+    // Trần nhịp theo tải CPU toàn máy chính (xem `CpuPressureCap`): khi người
+    // dùng mở nhiều tab/tác vụ nặng, TwinScreen tự nhường CPU bằng cách hạ 30 fps.
+    let mut cpu_cap = CpuPressureCap::new();
+    let mut cpu_fps_cap = fps.max(1);
+    let mut sys_times_prev = read_system_times();
     // Chặn trần khung chụp theo nhịp mục tiêu: desktop ảo có thể đổi liên tục
     // khi con trỏ di chuyển (TSIN tới 500 lần/giây) nên DDA trả khung nhanh hơn
     // 60 Hz; không chặn thì máy chính gửi 90–120 fps, nghẽn WiFi và làm gói
@@ -3245,7 +3328,7 @@ pub(crate) fn run_net_send_capture(
                 }
             }
         }
-        let target_fps = controller.fps().min(load_fps_cap);
+        let target_fps = controller.fps().min(load_fps_cap).min(cpu_fps_cap);
         // Nhịp gửi được chặn bằng `frame_pacer` sau khi chụp khung (bỏ khung
         // thừa trước khi đọc NV12/nén), KHÔNG ngủ trước AcquireNextFrame để
         // tránh cộng dồn ngủ + chờ vblank làm tụt oan xuống ~30 fps.
@@ -3363,18 +3446,27 @@ pub(crate) fn run_net_send_capture(
                 win_captured += 1;
                 let read: Result<Vec<u8>, String> = match (capture.as_mut(), &frame.payload) {
                     (Some(cap), FramePayload::GpuTexture(tex)) => {
-                        if w == cap_w && h == cap_h {
-                            cap.read_nv12_into(tex, &mut nv12_buf)
-                                .map(|_| std::mem::take(&mut nv12_buf))
-                                .map_err(|e| e.to_string())
-                        } else {
-                            match read_texture_bgra(cap.device(), cap.context(), tex) {
-                                Ok((bgra, _, _)) => {
-                                    let bgra = scale_bgra(&bgra, cap_w, cap_h, w, h);
-                                    bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())
+                        // Ưu tiên GPU máy chính: đổi màu (và scale nếu bật hồ sơ
+                        // 720p) ngay trên GPU, CPU chỉ đọc NV12 về. Driver không
+                        // nhận thì lùi về đường CPU cũ, hình vẫn đúng.
+                        match cap.read_nv12_gpu_into(tex, w, h, &mut nv12_buf) {
+                            Ok(Some(_)) => Ok(std::mem::take(&mut nv12_buf)),
+                            Ok(None) => {
+                                if w == cap_w && h == cap_h {
+                                    cap.read_nv12_into(tex, &mut nv12_buf)
+                                        .map(|_| std::mem::take(&mut nv12_buf))
+                                        .map_err(|e| e.to_string())
+                                } else {
+                                    match read_texture_bgra(cap.device(), cap.context(), tex) {
+                                        Ok((bgra, _, _)) => {
+                                            let bgra = scale_bgra(&bgra, cap_w, cap_h, w, h);
+                                            bgra_to_nv12(&bgra, w, h).map_err(|e| e.to_string())
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    }
                                 }
-                                Err(e) => Err(e.to_string()),
                             }
+                            Err(e) => Err(e.to_string()),
                         }
                     }
                     (_, FramePayload::Cpu(b)) => {
@@ -3527,6 +3619,32 @@ pub(crate) fn run_net_send_capture(
                     ));
                 }
                 load_fps_cap = next_cap;
+            }
+            // Đo CPU toàn máy (tác vụ khác như tab Chrome/Edge) mỗi cửa sổ ~2 giây:
+            // bận kéo dài thì hạ trần về 30 fps, rảnh lại thì nâng về hồ sơ gốc.
+            let sys_now = read_system_times();
+            let busy = match (sys_times_prev, sys_now) {
+                (Some(p), Some(c)) => system_busy_ratio(p, c),
+                _ => None,
+            };
+            sys_times_prev = sys_now;
+            if let Some(new_cap) = cpu_cap.observe(busy, fps) {
+                if new_cap < cpu_fps_cap {
+                    write_encoder_note(&format!(
+                        "may chinh ban (CPU {:.0}%): ha tran gui {} -> {} fps",
+                        busy.unwrap_or(0.0) * 100.0,
+                        cpu_fps_cap,
+                        new_cap
+                    ));
+                } else {
+                    write_encoder_note(&format!(
+                        "may chinh ranh (CPU {:.0}%): nang tran gui {} -> {} fps",
+                        busy.unwrap_or(0.0) * 100.0,
+                        cpu_fps_cap,
+                        new_cap
+                    ));
+                }
+                cpu_fps_cap = new_cap;
             }
             if !SEND_CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
                 let peer = tkrq_peer.lock().ok().and_then(|p| *p);
@@ -4200,6 +4318,44 @@ mod link_tests {
         assert_eq!(load_cap_decision(45, 60, 45, 80, 90, 2.0), None);
         // Sàn 45 khi fps chọn 60: hạ liên tục cũng không xuống dưới 45.
         assert_eq!(load_cap_decision(45, 60, 45, 120, 40, 2.0), None);
+    }
+
+    #[test]
+    fn system_busy_ratio_uses_kernel_plus_user_minus_idle() {
+        // 8 nhân, 1 giây: kernel+user tăng 800, idle tăng 600 -> bận 25%.
+        let prev = (1_000, 1_000, 1_000);
+        let cur = (1_600, 1_500, 1_300);
+        let r = system_busy_ratio(prev, cur).expect("ratio");
+        assert!((r - 0.25).abs() < 1e-4, "r={r}");
+        // Không có thời gian trôi qua -> không kết luận.
+        assert_eq!(system_busy_ratio(prev, prev), None);
+    }
+
+    #[test]
+    fn cpu_pressure_cap_lowers_after_two_busy_samples_and_restores_with_hysteresis() {
+        let mut cap = CpuPressureCap::new();
+        // Một mẫu bận chưa đủ, mẫu thứ hai mới hạ về 30.
+        assert_eq!(cap.observe(Some(0.9), 60), None);
+        assert_eq!(cap.observe(Some(0.85), 60), Some(30));
+        // Đang hạ: mẫu lưng chừng xoá chuỗi đếm; cần 3 mẫu rảnh liên tiếp mới nâng.
+        assert_eq!(cap.observe(Some(0.65), 60), None);
+        assert_eq!(cap.observe(Some(0.4), 60), None);
+        assert_eq!(cap.observe(Some(0.3), 60), None);
+        assert_eq!(cap.observe(Some(0.7), 60), None);
+        assert_eq!(cap.observe(Some(0.4), 60), None);
+        assert_eq!(cap.observe(Some(0.3), 60), None);
+        assert_eq!(cap.observe(Some(0.2), 60), Some(60));
+        // Hồ sơ vốn đã 30 fps ("Tiết kiệm máy chính") thì không can thiệp.
+        let mut eco = CpuPressureCap::new();
+        for _ in 0..5 {
+            assert_eq!(eco.observe(Some(0.99), 30), None);
+        }
+        // Mất mẫu (None) thì không được coi là bận: vẫn cần 2 mẫu bận thật.
+        let mut miss = CpuPressureCap::new();
+        assert_eq!(miss.observe(None, 60), None);
+        assert_eq!(miss.observe(Some(0.95), 60), None);
+        assert_eq!(miss.observe(None, 60), None);
+        assert_eq!(miss.observe(Some(0.95), 60), Some(30));
     }
 }
 
