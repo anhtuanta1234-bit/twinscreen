@@ -979,6 +979,11 @@ fn serve_http_loop(listener: TcpListener) {
                                     // 4 Mbps cho WiFi yếu. Bộ điều tiết vẫn hạ tới 25%
                                     // khi mạng nghẽn rồi tự nâng lại, trần QP cũng nới
                                     // theo bitrate để không vượt băng thông gây mất gói.
+                                    // Hồ sơ "Tiết kiệm máy chính" (v0.2.80): chụp/nén
+                                    // 720p @ 30 fps. Ít điểm ảnh và ít khung hơn nên
+                                    // máy chính nhẹ khoảng 4 lần lúc hình động, đổi
+                                    // lại hình kém nét hơn (máy phụ tự phóng to).
+                                    Some("eco") => (1280u32, 4_000_000u32, 30u32),
                                     Some("smooth") => (1920u32, 4_000_000u32, 60u32),
                                     Some("sharp") => (1920u32, 16_000_000u32, 60u32),
                                     Some("ultra") => (2560u32, 28_000_000u32, 60u32),

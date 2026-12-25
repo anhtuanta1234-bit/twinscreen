@@ -2960,3 +2960,57 @@ và để yên vài giây — máy phụ phải giữ đúng hình màn hình m�
 lại vẫn sáng bình thường; thử cả khi đang mở cửa sổ/video ở màn hình mở rộng rồi rời chuột. Nếu
 còn đen, gửi `%TEMP%\TwinScreen-encoder.log` máy chính và `TwinScreen-decode.log`,
 `TwinScreen-display.log` máy phụ.
+
+## D085 — v0.2.80: giảm tải CPU/RAM máy chính khi vẫn mở rộng kiểu HDMI
+
+**Yêu cầu người dùng:** giữ cách dùng như cắm dây HDMI (máy phụ hiện desktop mở rộng của
+máy chính, chuột/phím hoạt động liền mạch), nhưng máy chính không bị quá tải CPU/RAM để còn chạy
+nhiều tab/tác vụ nặng. Đã giải thích rõ trong hội thoại: không thể chuyển hẳn việc chụp + nén + gửi
+sang máy phụ (muốn vậy phải gửi ảnh thô ~1,5 Gbps ở 1080p60), nên hướng làm là giảm thẳng chi phí
+của máy chính.
+
+**Đã làm:**
+1. **Hồ sơ "Tiết kiệm máy chính" (`quality=eco`):** chụp/nén **1280×720 @ 30 fps, 4 Mbps**
+   (`crates/app/src/server.rs`, thêm lựa chọn trong `crates/app/ui/index.html`). Ít điểm ảnh
+   2,25 lần và ít khung 2 lần so với 1080p60 → giảm mạnh CPU/RAM đệm của máy chính lúc hình động.
+2. **Đường GPU BGRA → NV12 (+ scale) trên máy chính:** `pipeline::BgraToNv12Gpu` dùng
+   `ID3D11VideoProcessor` với texture chụp `owned` làm đầu vào trực tiếp (capture tạo texture này
+   với cờ `D3D11_BIND_RENDER_TARGET`), màu RGB đầy đủ → NV12 BT.601 dải giới hạn giống công thức
+   CPU, chỉ đọc NV12 (3,1 MB ở 1080p, 1,38 MB ở 720p) về CPU thay vì đọc BGRA 8,3 MB + scale +
+   đổi màu trên CPU. `DxgiCapture::read_nv12_gpu_into` tự dựng lại khi đổi texture/cỡ; driver
+   không nhận hoặc lỗi giữa chừng thì ghi chú vào `TwinScreen-capture.log` và quay về đường CPU cũ
+   (`Nv12Reader` AVX2), không rớt khung.
+   - **Đo trên máy phát triển** (i5-1135G7, Iris Xe, bản `--release`, ảnh tổng hợp, phiên v0.2.79
+     đang chạy song song nên số tuyệt đối cao hơn D034; cùng điều kiện cho cả hai đường):
+     - 1920×1080 cùng cỡ: CPU cũ **6,29 ms/khung**, GPU mới **7,30 ms/khung** → **GPU chậm hơn**,
+       nên giữ đường CPU cho cùng cỡ.
+     - 1280×720 (scale từ 1080p): GPU mới **4,49 ms/khung** (đường CPU cũ phải đọc đủ BGRA
+       8,3 MB, scale bằng CPU và cấp phát lại 8,3 MB mỗi khung nên chậm hơn nhiều; chưa đo số cụ
+       thể của đường cũ ở 720p) → dùng GPU cho mọi trường hợp phải scale.
+   - Test `gpu_bgra_to_nv12_matches_cpu_reference`: màu GPU lệch CPU ≤ 2 đơn vị trên 6 mảng màu
+     (đen/trắng/xanh/đỏ/xám) và scale 96×32 → 48×16 cho ô trắng ~235; máy không có video
+     processor thì test bỏ qua (đường CPU là dự phòng).
+3. **Tự điều tiết theo CPU toàn máy chính (`CpuPressureCap`):** đọc `GetSystemTimes` mỗi cửa sổ
+   thống kê ~2 giây. Nếu CPU toàn máy bận ≥ 75% hai mẫu liên tiếp (mở nhiều tab, biên dịch...) thì
+   hạ trần nhịp gửi 60 → 30 fps; nếu ≤ 50% ba mẫu liên tiếp thì nâng lại hồ sơ gốc. Hồ sơ vốn đã
+   ≤ 30 fps (`eco`) không bị can thiệp; mất mẫu (`None`) không bị coi là bận; có ghi chú
+   `may chinh ban ... ha tran gui` / `may chinh ranh ... nang tran gui` vào
+   `TwinScreen-encoder.log`. Hàm thuần `system_busy_ratio` + `CpuPressureCap::observe` có test.
+4. Bump phiên bản 0.2.80 (`Cargo.toml`, `Cargo.lock`, `crates/app/ui/index.html`).
+
+**Chưa làm / giới hạn trung thực:**
+- Chưa làm zero-copy texture GPU thẳng vào MFT mã hoá phần cứng (bỏ hẳn đọc NV12 về CPU); đó là
+  bước tiếp theo nếu vẫn cần nhẹ hơn nữa, rủi ro phụ thuộc driver cao hơn.
+- `remember_last_frame` vẫn chép 3,1 MB mỗi khung (ở 720p còn 1,38 MB) và MFT vẫn chép NV12 vào
+  bộ đệm mẫu; chưa tối ưu trong bản này.
+- Chưa đo lại mức tiết kiệm CPU/RAM thật của hai máy trong phiên dùng thật (chỉ đo bench đơn lẻ
+  từng chặng và test đơn vị); chưa có log máy phụ 192.168.1.170 hiện tại.
+
+**[CẦN NGƯỜI TEST]** hai máy thật, cập nhật **cả hai máy** lên v0.2.80:
+1. Chọn hồ sơ "Tiết kiệm máy chính" → kết nối Extend → máy phụ vẫn hiện desktop mở rộng, chữ hơi
+   mềm hơn nhưng đúng màu; xem `TwinScreen-capture.log` máy chính không có dòng
+   `duong GPU BGRA->NV12 ...` lặp lại (lỗi) — nếu có thì app vẫn chạy bằng đường CPU.
+2. Mở nhiều tab/tác vụ nặng trên máy chính đến khi CPU toàn máy ≥ 75% vài giây → log báo hạ
+   60 → 30 fps, máy chính đỡ giật; tắt bớt tab, sau ~6 giây log báo nâng lại 60 fps.
+3. So sánh CPU/RAM tiến trình TwinScreen và độ giật của máy chính giữa hồ sơ Cân bằng và Tiết kiệm
+   máy chính khi mở cùng số tab; gửi log nếu màu bị lệch hoặc đường GPU lỗi.
