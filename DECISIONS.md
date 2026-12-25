@@ -2917,3 +2917,46 @@ Windows tự nạp lại với `count=1`.
 `Virtual Display Driver` trạng thái OK (như đã sửa) và `vdd_settings.xml` có `<count>1</count>`;
 kết nối → máy chính Extend 2 màn hình, máy phụ là màn hình ảo; dừng/đóng app → chỉ 1 màn hình
 PC screen only; không phát sinh event crash `mttvdd.dll` mới; kết nối lại nhiều lần vẫn Extend.
+
+
+## D084 — v0.2.79: hết lỗi máy phụ tối/đen khi chuột rời màn hình mở rộng
+
+**Bối cảnh / yêu cầu người dùng:** khi rê con trỏ chuột trên máy chính quay lại màn hình
+chính thì màn hình mở rộng/máy phụ bị tối/đen; rê chuột vào lại màn hình mở rộng thì sáng lên.
+
+**Nguyên nhân (tìm trong vòng gửi `run_net_send_capture`, `crates/app/src/main.rs`):**
+- Bản sao khung tĩnh `last_nv12` dùng để phát lại khi desktop ảo đứng yên chỉ được cập nhật khi
+  `last_nv12.is_none() || last_sent_at.elapsed() >= 2 giây`. Nhưng `last_sent_at` được đặt lại sau
+  MỖI khung, nên lúc đang gửi liên tục (cách nhau ~16 ms) điều kiện `>= 2 giây` không bao giờ đúng:
+  `last_nv12` bị đóng băng ở khung ĐẦU TIÊN của phiên.
+- Khung đầu tiên đó thường là khung đen/trống ngay lúc màn hình ảo vừa bật Extend (hoặc khung nền
+  tối tạm Y=32 nếu 8 giây đầu chưa có khung). Khi chuột ở màn hình chính, desktop ảo đứng yên nên
+  Desktop Duplication không trả khung mới (`next_frame()` trả `Ok(None)`); vòng gửi phát lại
+  `last_nv12` mỗi 2 giây → máy nhận nhận và vẽ đúng khung đen cũ đó. Chuột vào lại màn hình mở rộng
+  làm desktop ảo đổi → có khung thật mới → máy phụ sáng lại. Đúng triệu chứng người dùng mô tả.
+- `solid_sent` (cờ chỉ phát khung nền tối tạm một lần) cũng không được đặt lại khi đã có khung thật
+  hay khi đổi kích thước.
+
+**Quyết định:**
+1. Thêm hàm thuần `remember_last_frame(&mut Option<Vec<u8>>, &[u8])`: cập nhật bản sao khung thật
+   GẦN NHẤT ở MỌI khung được xử lý (kể cả khi khoảng cách giữa hai khung nhỏ hơn 2 giây), tái dùng
+   dung lượng `Vec` cũ để không cấp phát lại, và là bản sao độc lập với bộ đệm nguồn. Thêm test
+   `remember_last_frame_replaces_stale_frame_every_time`.
+2. `solid_sent` được đặt lại `false` khi đọc được khung thật và khi đổi kích thước (reset
+   `last_nv12`), để khung nền tạm chỉ dùng đúng lúc chưa có hình.
+3. Giữ nguyên nhịp phát lại khung tĩnh 2 giây và các phần capture/encode/decode khác (không đổi
+   hành vi mạng, topology hay driver).
+4. Bump phiên bản 0.2.79 (`Cargo.toml`, `Cargo.lock`, `crates/app/ui/index.html`).
+
+**Hệ quả / giới hạn trung thực:** đã kiểm test đơn vị của hàm lưu khung và toàn bộ gate; chưa tự
+tái hiện được lỗi đen/sáng trên hai máy thật vì không có log máy phụ 192.168.1.170 và không truy
+cập được máy phụ. Log máy chính vẫn ghi nhận vòng xin IDR (`TKRQ`) và bỏ khung khi hàng đợi giải mã
+tràn trong lúc hình chuyển động mạnh — đó là vấn đề trơn/trễ riêng, không phải nguyên nhân màn hình
+đen khi desktop tĩnh, chưa sửa trong bản này.
+
+**[CẦN NGƯỜI TEST]** trên hai máy thật, cập nhật **cả hai máy** lên v0.2.79: kết nối để máy chính
+Extend và máy phụ hiện màn hình mở rộng; rê chuột vào màn hình mở rộng rồi quay lại màn hình chính
+và để yên vài giây — máy phụ phải giữ đúng hình màn hình mở rộng gần nhất (không tối/đen), rê vào
+lại vẫn sáng bình thường; thử cả khi đang mở cửa sổ/video ở màn hình mở rộng rồi rời chuột. Nếu
+còn đen, gửi `%TEMP%\TwinScreen-encoder.log` máy chính và `TwinScreen-decode.log`,
+`TwinScreen-display.log` máy phụ.
